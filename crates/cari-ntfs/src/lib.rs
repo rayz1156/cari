@@ -2,6 +2,8 @@
 //! panics) and, on Windows, access to live volumes.
 
 pub mod assemble;
+#[cfg(windows)]
+pub mod journal;
 pub mod mft_map;
 pub mod record;
 pub mod runlist;

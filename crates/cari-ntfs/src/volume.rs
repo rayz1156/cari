@@ -69,7 +69,14 @@ pub struct VolumeDesc {
 // ---------------------------------------------------------------- handles
 
 /// An owned Win32 handle, closed on drop.
-struct Handle(HANDLE);
+pub(crate) struct Handle(HANDLE);
+
+// SAFETY: a kernel handle may be used from any thread. Every call made
+// through it here is synchronous and passes its file offset explicitly, so
+// concurrent use (parallel `stat_by_frn`) shares no hidden state.
+unsafe impl Send for Handle {}
+// SAFETY: as above; `&Handle` only hands out the raw value to Win32 calls.
+unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -124,13 +131,13 @@ fn open_path(path: &str, access: u32, share: u32, flags: u32) -> io::Result<Hand
 }
 
 /// A zeroed, page-aligned byte buffer for raw volume reads.
-struct AlignedBuf {
+pub(crate) struct AlignedBuf {
     ptr: NonNull<u8>,
     layout: Layout,
 }
 
 impl AlignedBuf {
-    fn new(len: usize) -> io::Result<Self> {
+    pub(crate) fn new(len: usize) -> io::Result<Self> {
         let layout = Layout::from_size_align(len.max(1), BUF_ALIGN)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // SAFETY: the layout has a non-zero size.
@@ -139,7 +146,7 @@ impl AlignedBuf {
         Ok(Self { ptr, layout })
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: the allocation is `layout.size()` initialised bytes owned
         // by `self`, borrowed mutably through `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
@@ -227,7 +234,7 @@ unsafe fn device_io(
 }
 
 /// A control code whose output is one plain C struct.
-fn ioctl_out<O: Copy>(h: &Handle, code: u32, out: &mut O) -> io::Result<()> {
+pub(crate) fn ioctl_out<O: Copy>(h: &Handle, code: u32, out: &mut O) -> io::Result<()> {
     // SAFETY: no input; `out` is a live `O`, written as raw bytes, and every
     // bit pattern is valid for the plain-data structs used here.
     let n = unsafe { device_io(h, code, null(), 0, (out as *mut O).cast(), size_of::<O>())? };
@@ -241,7 +248,12 @@ fn ioctl_out<O: Copy>(h: &Handle, code: u32, out: &mut O) -> io::Result<()> {
 }
 
 /// A control code with one plain C struct in and a byte buffer out.
-fn ioctl_in_buf<I: Copy>(h: &Handle, code: u32, inp: &I, out: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn ioctl_in_buf<I: Copy>(
+    h: &Handle,
+    code: u32,
+    inp: &I,
+    out: &mut [u8],
+) -> io::Result<usize> {
     // SAFETY: `inp` is a live `I`; `out` is valid for its length.
     unsafe {
         device_io(
@@ -491,6 +503,11 @@ impl NtfsVolume {
 
     pub fn info(&self) -> VolumeInfo {
         self.info.clone()
+    }
+
+    /// The raw volume handle, for the journal control codes.
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.volume
     }
 
     /// The root directory's file reference as the file system reports it.

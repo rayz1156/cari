@@ -158,3 +158,29 @@ fn scan_time_and_count() {
         enumerated.len()
     );
 }
+
+#[test]
+#[ignore = "needs an elevated terminal"]
+fn journal_sees_a_new_file() {
+    use cari_ntfs::journal;
+
+    let vol = open_c();
+    let start = journal::query(&vol).expect("query journal");
+    println!("journal {:016X} next {}", start.journal_id, start.next_usn);
+    let name = format!("cari-journal-{}.tmp", std::process::id());
+    let path = std::env::temp_dir().join(&name);
+    std::fs::write(&path, b"x").unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let (next, records) = journal::read(&vol, start.clone(), false).expect("read journal");
+    println!("{} records, next {}", records.len(), next.next_usn);
+    assert_eq!(next.journal_id, start.journal_id);
+    assert!(next.next_usn > start.next_usn);
+    assert!(
+        records.iter().any(|r| r.name == name),
+        "new file not in the journal"
+    );
+    // Nothing more after the position just returned.
+    let (_, again) = journal::read(&vol, next, false).expect("read journal again");
+    assert!(again.iter().all(|r| r.name != name));
+}
