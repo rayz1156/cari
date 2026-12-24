@@ -6,6 +6,7 @@ pub mod i18n;
 pub mod index;
 pub mod model;
 pub mod persist;
+pub mod privacy;
 pub mod query;
 pub mod search;
 

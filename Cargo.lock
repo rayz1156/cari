@@ -79,6 +79,7 @@ dependencies = [
 name = "cari-win"
 version = "0.1.0"
 dependencies = [
+ "cari-core",
  "windows-sys",
 ]
 
