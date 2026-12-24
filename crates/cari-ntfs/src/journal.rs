@@ -1,8 +1,8 @@
 //! The USN change journal of an NTFS volume: where it stands, and the
 //! records written since a saved position.
 //!
-//! Every control code goes through the safe wrappers in `volume`; nothing
-//! here is `unsafe`.
+//! Every control code goes through the safe wrappers in `volume`; the only
+//! `unsafe` here zero-initialises plain windows-sys structs.
 
 use std::io;
 
