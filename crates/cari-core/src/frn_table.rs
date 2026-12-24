@@ -85,7 +85,8 @@ impl FrnTable {
         }
     }
 
-    /// Every registered slot of `frn` (more than one for hard links).
+    /// Every registered slot of `frn` (more than one for hard links), in
+    /// unspecified order.
     pub(crate) fn find(&self, frn: u64, entries: &[Entry]) -> SmallVec<[u32; 2]> {
         let mask = self.mask();
         let mut out = SmallVec::new();

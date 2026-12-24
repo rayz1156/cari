@@ -1,11 +1,11 @@
 //! Parallel search over one or more `VolumeIndex`es.
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use fixedbitset::FixedBitSet;
-use memchr::memmem::Finder;
+use memchr::memmem::{self, Finder};
 use rayon::prelude::*;
 use regex::Regex;
 
@@ -68,7 +68,8 @@ enum Compiled<'q> {
     And(Vec<Compiled<'q>>),
     Or(Vec<Compiled<'q>>),
     Not(Box<Compiled<'q>>),
-    Text { finder: Finder<'q>, in_path: bool },
+    /// Boxed: a `Finder` is far larger than the other variants.
+    Text { finder: Box<Finder<'q>>, in_path: bool },
     Wild { re: &'q Regex, in_path: bool },
     Regex { re: &'q Regex, in_path: bool },
     Ext(&'q [String]),
@@ -86,10 +87,10 @@ impl<'q> Compiled<'q> {
             Node::Not(n) => Compiled::Not(Box::new(Self::new(n))),
             Node::Term(t) => match t {
                 Term::Text { needle, in_path } => Compiled::Text {
-                    finder: Finder::new(needle.as_bytes()),
+                    finder: Box::new(Finder::new(needle.as_bytes())),
                     in_path: *in_path,
                 },
-                Term::Wild { re, in_path } => Compiled::Wild { re, in_path: *in_path },
+                Term::Wild { re, in_path, .. } => Compiled::Wild { re, in_path: *in_path },
                 Term::Regex { re, in_path } => Compiled::Regex { re, in_path: *in_path },
                 Term::Ext(e) => Compiled::Ext(e),
                 Term::Size(c) => Compiled::Size(*c),
@@ -197,7 +198,7 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
         return SearchResult { hits: Vec::new(), total: 0, cancelled: false };
     };
     let compiled = Compiled::new(root);
-    let prefilter = prefilter_needle(root).map(|n| Finder::new(n.as_bytes()));
+    let prefilter = prefilter_needle(root).map(Prefilter::new);
     // Slot of each volume root, to recognise root-level `$` names.
     let roots: Vec<Option<u32>> = indexes
         .iter()
@@ -247,8 +248,10 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
                 }
             };
             match &prefilter {
-                Some(finder) => scan_arena(ix, finder, start, end, &mut visit),
-                None => (start..end).for_each(&mut visit),
+                Some(p) if p.covers(ix, start, end) => {
+                    scan_arena(ix, &p.finder, start, end, &mut visit)
+                }
+                _ => (start..end).for_each(&mut visit),
             }
             out
         })
@@ -260,22 +263,64 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
     SearchResult { hits, total, cancelled: cancelled.load(AtomicOrdering::Relaxed) }
 }
 
-/// A name needle every match must contain: the root itself, or the longest
-/// such needle among the children of a top-level AND. Scanning the name arena
-/// for it touches far less memory than testing every entry.
-fn prefilter_needle(root: &Node) -> Option<&str> {
-    fn text(n: &Node) -> Option<&str> {
-        match n {
-            Node::Term(Term::Text { needle, in_path: false }) if !needle.is_empty() => {
-                Some(needle.as_str())
+/// A substring every matching lowercased name contains, searched for in the
+/// name arena so that only candidate entries are evaluated. Scanning the arena
+/// touches far less memory than testing every entry.
+struct Prefilter {
+    finder: Finder<'static>,
+    /// The needle came from a wildcard and contains `s`, which the regex also
+    /// matches as U+017F (long s); `to_lowercase` leaves that one unchanged.
+    long_s: bool,
+}
+
+/// A needle and whether the case-insensitive regex can match it as U+017F.
+type Needle<'q> = (Cow<'q, str>, bool);
+
+impl Prefilter {
+    fn new((needle, long_s): Needle) -> Self {
+        Prefilter { finder: Finder::new(needle.as_bytes()).into_owned(), long_s }
+    }
+
+    /// False if the slots `start..end` may hold matches lacking the needle, so
+    /// each must be evaluated.
+    fn covers(&self, ix: &VolumeIndex, start: u32, end: u32) -> bool {
+        !self.long_s || memmem::find(chunk_arena(ix, start, end), "\u{17f}".as_bytes()).is_none()
+    }
+}
+
+/// The needle to prefilter with: from the root itself, or the longest among the
+/// children of a top-level AND. Only terms matched against the name qualify.
+fn prefilter_needle(root: &Node) -> Option<Needle<'_>> {
+    fn needle(n: &Node) -> Option<Needle<'_>> {
+        let Node::Term(term) = n else {
+            return None;
+        };
+        let found: Needle = match term {
+            Term::Text { needle, in_path: false } => (needle.as_str().into(), false),
+            Term::Wild { literal, in_path: false, .. } => {
+                (literal.as_str().into(), literal.contains('s'))
             }
-            _ => None,
-        }
+            // A single extension implies the name contains `.ext`.
+            Term::Ext(exts) if exts.len() == 1 => (format!(".{}", exts[0]).into(), false),
+            _ => return None,
+        };
+        (!found.0.is_empty()).then_some(found)
     }
     match root {
-        Node::And(v) => v.iter().filter_map(text).max_by_key(|n| n.len()),
-        n => text(n),
+        Node::And(v) => v.iter().filter_map(needle).max_by_key(|n| n.0.len()),
+        n => needle(n),
     }
+}
+
+/// The part of the lowercased-name arena holding the names of `start..end`.
+fn chunk_arena(ix: &VolumeIndex, start: u32, end: u32) -> &[u8] {
+    let chunk = &ix.entries()[start as usize..end as usize];
+    let (Some(first), Some(last)) = (chunk.first(), chunk.last()) else {
+        return &[];
+    };
+    let arena = ix.lower_arena().as_bytes();
+    let hi = (last.lower_off as usize + last.lower_len as usize).min(arena.len());
+    &arena[(first.lower_off as usize).min(hi)..hi]
 }
 
 /// Call `visit` for each slot in `start..end` whose lowercased name contains
@@ -288,19 +333,20 @@ fn scan_arena(
     visit: &mut impl FnMut(u32),
 ) {
     let chunk = &ix.entries()[start as usize..end as usize];
-    let (Some(first), Some(last)) = (chunk.first(), chunk.last()) else {
+    let Some(first) = chunk.first() else {
         return;
     };
-    let arena = ix.lower_arena().as_bytes();
-    let hi = (last.lower_off as usize + last.lower_len as usize).min(arena.len());
+    let names = chunk_arena(ix, start, end);
+    // Arena offset of `names[0]`; match offsets below are absolute.
+    let base = first.lower_off as usize;
     let needle_len = finder.needle().len();
     let name_end = |e: &Entry| e.lower_off as usize + e.lower_len as usize;
-    let mut pos = first.lower_off as usize;
-    while pos < hi {
-        let Some(rel) = finder.find(&arena[pos..hi]) else {
+    let mut pos = 0;
+    while pos < names.len() {
+        let Some(rel) = finder.find(&names[pos..]) else {
             return;
         };
-        let at = pos + rel;
+        let at = base + pos + rel;
         // First slot whose name ends after the match start.
         let s = chunk.partition_point(|e| name_end(e) <= at);
         let Some(e) = chunk.get(s) else {
@@ -308,58 +354,115 @@ fn scan_arena(
         };
         if e.lower_off as usize <= at && at + needle_len <= name_end(e) {
             visit(start + s as u32);
-            pos = name_end(e);
+            pos = name_end(e) - base;
         } else {
-            pos = at + 1;
+            pos = at - base + 1;
         }
     }
 }
 
-/// Keep only the first `limit` hits in sort order, sorted.
+/// Ordering key of a hit that needs no path.
+#[derive(Clone, Copy)]
+struct Key<'a> {
+    /// Size or modification time, as an order-preserving `u64`; 0 by name.
+    primary: u64,
+    name: &'a str,
+    hit: Hit,
+}
+
+/// Above this many items, sorting and path building use all threads.
+const PARALLEL: usize = 4096;
+
+/// Keep only the first `limit` hits in sort order, sorted. Full paths are
+/// needed only to order hits whose other keys are equal, so they are built once
+/// each, and only for equal groups that reach into the first `limit`.
 fn top_sorted(hits: &mut Vec<Hit>, indexes: &[&VolumeIndex], opts: &SearchOptions) {
     let limit = opts.limit;
     if limit == 0 {
         hits.clear();
         return;
     }
-    let dir = |o: Ordering| if opts.descending { o.reverse() } else { o };
+    let descending = opts.descending;
     if opts.sort == SortKey::Path {
-        // Paths are costly; build each once.
-        let mut keyed: Vec<(String, Hit)> = hits
-            .drain(..)
-            .map(|h| (indexes[h.vol as usize].full_path(h.idx).to_lowercase(), h))
-            .collect();
-        let cmp = |a: &(String, Hit), b: &(String, Hit)| {
-            dir(a.0.cmp(&b.0)).then((a.1.vol, a.1.idx).cmp(&(b.1.vol, b.1.idx)))
-        };
-        if keyed.len() > limit {
-            keyed.select_nth_unstable_by(limit - 1, cmp);
-            keyed.truncate(limit);
-        }
-        keyed.sort_unstable_by(cmp);
-        hits.extend(keyed.into_iter().map(|(_, h)| h));
+        let all = std::mem::take(hits);
+        *hits = first_by_path(&all, |h| *h, indexes, limit, descending);
         return;
     }
-    let cmp = |a: &Hit, b: &Hit| {
-        let (ia, ib) = (indexes[a.vol as usize], indexes[b.vol as usize]);
-        let (ea, eb) = (ia.entry(a.idx), ib.entry(b.idx));
+
+    let key = |&hit: &Hit| {
+        let ix = indexes[hit.vol as usize];
         let primary = match opts.sort {
-            SortKey::Size => ea.size.cmp(&eb.size),
-            SortKey::Modified => ea.mtime.cmp(&eb.mtime),
-            _ => Ordering::Equal,
+            SortKey::Size => ix.entry(hit.idx).size,
+            // Flip the sign bit so that negative times sort first.
+            SortKey::Modified => (ix.entry(hit.idx).mtime as u64) ^ (1 << 63),
+            SortKey::Name | SortKey::Path => 0,
         };
-        let by_name = ia.lower_name(a.idx).cmp(ib.lower_name(b.idx));
-        dir(primary.then(by_name)).then_with(|| {
-            // Equal names: break the tie by path, then by position.
-            dir(ia.full_path(a.idx).to_lowercase().cmp(&ib.full_path(b.idx).to_lowercase()))
-                .then((a.vol, a.idx).cmp(&(b.vol, b.idx)))
-        })
+        Key { primary, name: ix.lower_name(hit.idx), hit }
     };
-    if hits.len() > limit {
-        hits.select_nth_unstable_by(limit - 1, cmp);
-        hits.truncate(limit);
+    let order = |a: &Key, b: &Key| {
+        let o = a.primary.cmp(&b.primary).then_with(|| a.name.cmp(b.name));
+        if descending { o.reverse() } else { o }
+    };
+    let mut keys: Vec<Key> = hits.par_iter().map(key).collect();
+    if keys.len() > limit {
+        keys.select_nth_unstable_by(limit - 1, order);
+        // Keep everything up to and including the group tied at the cutoff.
+        let cutoff = keys[limit - 1];
+        keys.retain(|k| order(k, &cutoff).is_le());
     }
-    hits.sort_unstable_by(cmp);
+    if keys.len() > PARALLEL {
+        keys.par_sort_unstable_by(order);
+    } else {
+        keys.sort_unstable_by(order);
+    }
+
+    hits.clear();
+    for tied in keys.chunk_by(|a, b| order(a, b).is_eq()) {
+        let want = limit - hits.len();
+        if want == 0 {
+            break;
+        }
+        match tied {
+            [only] => hits.push(only.hit),
+            _ => hits.extend(first_by_path(tied, |k| k.hit, indexes, want, descending)),
+        }
+    }
+}
+
+/// The first `limit` of `items` ordered by lowercased full path, then by
+/// position (which `descending` does not reverse). Each path is built once.
+fn first_by_path<T: Sync>(
+    items: &[T],
+    hit: impl Fn(&T) -> Hit + Sync,
+    indexes: &[&VolumeIndex],
+    limit: usize,
+    descending: bool,
+) -> Vec<Hit> {
+    let keyed = |item: &T| {
+        let h = hit(item);
+        (indexes[h.vol as usize].full_path(h.idx).to_lowercase(), h)
+    };
+    let order = |a: &(String, Hit), b: &(String, Hit)| {
+        let o = a.0.cmp(&b.0);
+        let o = if descending { o.reverse() } else { o };
+        o.then((a.1.vol, a.1.idx).cmp(&(b.1.vol, b.1.idx)))
+    };
+    let parallel = items.len() > PARALLEL;
+    let mut paths: Vec<(String, Hit)> = if parallel {
+        items.par_iter().map(keyed).collect()
+    } else {
+        items.iter().map(keyed).collect()
+    };
+    if paths.len() > limit {
+        paths.select_nth_unstable_by(limit - 1, order);
+        paths.truncate(limit);
+    }
+    if paths.len() > PARALLEL {
+        paths.par_sort_unstable_by(order);
+    } else {
+        paths.sort_unstable_by(order);
+    }
+    paths.into_iter().map(|(_, h)| h).collect()
 }
 
 #[cfg(test)]
@@ -518,8 +621,8 @@ mod tests {
         assert!(matches(&ix, ix.find(40)[0], &n));
     }
     #[test] fn needle_straddling_two_names_is_not_a_match() {
-        // Arena is "baaab" + "aa" + "xa"+"ay": "aa" straddles "ba|aab" and "aa|xa" only
-        // when the neighbours are not matches themselves.
+        // The arena is ba|aab|xa|ay. "aa" straddles "ba|aab" and "xa|ay", and
+        // only "aab" contains it.
         let ix = VolumeIndex::build(vol(), vec![
             raw(5, 5, ".", true, 0, 0),
             raw(1, 5, "ba", false, 0, 0),
@@ -555,6 +658,95 @@ mod tests {
                 assert_eq!(got, want, "needle {needle:?}, round {round}");
             }
             ix.compact();
+        }
+    }
+    /// Every query's hits must equal evaluating `matches` on every entry.
+    fn assert_agrees_with_brute_force(ix: &VolumeIndex, queries: &[&str]) {
+        for &query in queries {
+            let node = q(query).root.unwrap();
+            let want: Vec<u32> = ix
+                .iter_live()
+                .filter(|&i| ix.is_searchable(i) && matches(ix, i, &node))
+                .collect();
+            let mut got: Vec<u32> = run_with(ix, query, |_| {}).hits.iter().map(|h| h.idx).collect();
+            got.sort();
+            assert_eq!(got, want, "query {query:?}");
+        }
+    }
+    #[test] fn wildcard_prefilter_agrees_with_brute_force() {
+        let names = [
+            "Laporan.PDF", "a.pdf.bak", "lap", "xlapx", "STRASSE.txt", "cla\u{17f}s.txt",
+            "\u{212a}elvin.txt", "\u{130}stanbul.txt", "\u{39f}\u{394}\u{39f}\u{3a3}.doc", "caf\u{c9}-menu.js",
+            "ab", "ba", "index.js", "pdf",
+        ];
+        let mut raws = vec![raw(5, 5, ".", true, 0, 0)];
+        raws.extend(names.iter().zip(10..).map(|(n, frn)| raw(frn, 5, n, false, 0, 0)));
+        let ix = VolumeIndex::build(vol(), raws);
+        assert_agrees_with_brute_force(&ix, &[
+            "*lap*", "*.pdf", "*.PDF*", "l?p", "*ss*", "*s.txt", "s*", "k*", "*istanbul*", "i*",
+            "*\u{3bf}\u{3b4}\u{3bf}*", "*.doc", "caf?-menu*", "caf\u{e9}*", "*a*b*", "*?*", "ext:pdf", "ext:js",
+            "ext:txt laporan", "*.js index",
+        ]);
+        // The long s is a case variant of `s` for the regex.
+        assert_eq!(run_with(&ix, "cla*s*", |_| {}).total, 1);
+        assert_eq!(run_with(&ix, "*ass.txt", |_| {}).total, 1);
+    }
+    #[test] fn limit_zero_counts_without_hits() {
+        let r = run_with(&fixture(), "ext:pdf", |o| o.limit = 0);
+        assert!(r.hits.is_empty());
+        assert_eq!(r.total, 3);
+    }
+    #[test] fn descending_name() {
+        let ix = fixture();
+        let r = run_with(&ix, "ext:pdf", |o| o.descending = true);
+        assert_eq!(names(&ix, &r), ["kecil.pdf", "data.pdf", "besar.pdf"]);
+    }
+    #[test] fn sort_modified_handles_negative_times() {
+        let at = |frn, name, mtime| RawEntry { mtime, ..raw(frn, 5, name, false, 0, 0) };
+        let ix = VolumeIndex::build(vol(), vec![
+            raw(5, 5, ".", true, 0, 0),
+            at(1, "new", 20),
+            at(2, "before-1601", -5),
+            at(3, "old", 10),
+        ]);
+        let r = run_with(&ix, "file:", |o| o.sort = SortKey::Modified);
+        assert_eq!(names(&ix, &r), ["before-1601", "old", "new"]);
+        let r = run_with(&ix, "file:", |o| { o.sort = SortKey::Modified; o.descending = true; });
+        assert_eq!(names(&ix, &r), ["new", "old", "before-1601"]);
+    }
+    /// Large tied groups, cut at every kind of boundary, against a plain sort.
+    #[test] fn tied_names_across_the_limit_match_a_full_sort() {
+        let mut raws = vec![raw(5, 5, ".", true, 0, 0)];
+        for d in 0..50u64 {
+            raws.push(raw(100 + d, 5, &format!("Dir{}", (d * 37) % 50), true, 0, 0));
+        }
+        for i in 0..6000u64 {
+            let name = ["index.js", "Index.JS", "a.js", "z.js"][usize::from(i >= 5000) * 2 + (i % 2) as usize];
+            raws.push(raw(1000 + i, 100 + i % 50, name, false, i % 3, 0));
+        }
+        let ix = VolumeIndex::build(vol(), raws);
+        for sort in [SortKey::Name, SortKey::Size, SortKey::Path] {
+            for descending in [false, true] {
+                let mut want: Vec<u32> = run_with(&ix, "ext:js", |_| {}).hits.iter().map(|h| h.idx).collect();
+                want.sort_by(|&a, &b| {
+                    let key = |i: u32| {
+                        let size = if sort == SortKey::Size { ix.entry(i).size } else { 0 };
+                        let name = if sort == SortKey::Path { "" } else { ix.lower_name(i) };
+                        (size, name, ix.full_path(i).to_lowercase())
+                    };
+                    let o = key(a).cmp(&key(b));
+                    (if descending { o.reverse() } else { o }).then(a.cmp(&b))
+                });
+                for limit in [1, 499, 500, 1000, 4999, 5000, 5001, usize::MAX] {
+                    let r = run_with(&ix, "ext:js", |o| {
+                        o.sort = sort;
+                        o.descending = descending;
+                        o.limit = limit;
+                    });
+                    let got: Vec<u32> = r.hits.iter().map(|h| h.idx).collect();
+                    assert_eq!(got, want[..limit.min(want.len())], "{sort:?} {descending} {limit}");
+                }
+            }
         }
     }
     #[test] fn not_and_or() {

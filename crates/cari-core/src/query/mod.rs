@@ -32,7 +32,9 @@ pub enum Term {
     /// Lowercased substring; matched against the name, or the full path if `in_path`.
     Text { needle: String, in_path: bool },
     /// Wildcard (`*`, `?`) anchored to the whole name (or path), case-insensitive.
-    Wild { re: Regex, in_path: bool },
+    /// `literal` is the longest ASCII run between wildcards, lowercased (empty
+    /// if none); `search` uses it to skip names that cannot match.
+    Wild { re: Regex, literal: String, in_path: bool },
     /// `/.../`, case-insensitive.
     Regex { re: Regex, in_path: bool },
     /// Lowercase extensions without the dot.
@@ -310,6 +312,16 @@ fn build_regex(pattern: &str, pos: usize, anchored_wild: bool) -> Result<Regex, 
         .map_err(|e| ParseError { pos, kind: ParseErrorKind::BadRegex(e.to_string().lines().next().unwrap_or_default().to_string()) })
 }
 
+/// The longest run of ASCII characters free of `*` and `?`, lowercased.
+/// Non-ASCII characters end a run because the regex folds case differently
+/// from `str::to_lowercase` for some of them.
+fn longest_literal(glob: &str) -> String {
+    glob.split(|c: char| c == '*' || c == '?' || !c.is_ascii())
+        .max_by_key(|run| run.len())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 /// A Text or Wild term. Empty text yields no term. A `\` in the text, or
 /// `force_path`, sets `in_path`.
 fn text_term(pos: usize, text: &str, glob: bool, force_path: bool) -> Result<Option<Node>, ParseError> {
@@ -328,7 +340,8 @@ fn text_term(pos: usize, text: &str, glob: bool, force_path: bool) -> Result<Opt
         }
         pat.push('$');
         let re = build_regex(&pat, pos, true)?;
-        Ok(Some(Node::Term(Term::Wild { re, in_path })))
+        let literal = longest_literal(text);
+        Ok(Some(Node::Term(Term::Wild { re, literal, in_path })))
     } else {
         Ok(Some(Node::Term(Term::Text { needle: text.to_lowercase(), in_path })))
     }
@@ -355,6 +368,12 @@ mod tests {
     #[test] fn empty_is_none() { assert!(p("   ").root.is_none()); }
     #[test] fn and_or_precedence() { assert!(matches!(p("a b|c").root, Some(Node::And(ref v)) if v.len()==2 && matches!(v[1], Node::Or(_)))); }
     #[test] fn not_and_phrase() { assert!(matches!(p("!\"laporan akhir\"").root, Some(Node::Not(_)))); }
+    #[test] fn wildcard_literal_is_longest_ascii_run() {
+        for (query, want) in [("*LaP*", "lap"), ("a?bcd*ef", "bcd"), ("*.pdf", ".pdf"), ("café-menu*", "-menu"), ("*?*", "")] {
+            let Some(Node::Term(Term::Wild { literal, .. })) = p(query).root else { panic!("{query}") };
+            assert_eq!(literal, want, "{query}");
+        }
+    }
     #[test] fn wildcard_anchored() { let Some(Node::Term(Term::Wild{re,..})) = p("*.pdf").root else { panic!() }; assert!(re.is_match("a.pdf")); assert!(!re.is_match("a.pdf.bak")); }
     #[test] fn ext_list_aliases() { assert!(matches!(p("jenis:PDF;.docx").root, Some(Node::Term(Term::Ext(ref v))) if v==&["pdf","docx"])); }
     #[test] fn size_units_and_range() {

@@ -245,7 +245,8 @@ impl VolumeIndex {
         &self.lowers
     }
 
-    /// All slots for a FRN (more than one for hard links).
+    /// All slots for a FRN (more than one for hard links), in unspecified
+    /// order.
     pub fn find(&self, frn: u64) -> SmallVec<[u32; 2]> {
         self.by_frn.find(frn, &self.entries)
     }

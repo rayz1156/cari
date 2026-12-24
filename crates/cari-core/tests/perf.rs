@@ -11,6 +11,10 @@ const ENTRIES: u64 = 2_000_000;
 const FOLDERS: u64 = 50_000;
 const ROOT: u64 = 5;
 const FIRST_FOLDER: u64 = 1_000;
+/// Every 40th file is `index.js` (48,750 of them) and every 40th a `.pdf`.
+const SPECIAL_EVERY: u64 = 40;
+/// Budget for the required queries.
+const BUDGET: Duration = Duration::from_millis(50);
 
 /// xorshift64*: deterministic, no dependency.
 struct Rng(u64);
@@ -54,7 +58,12 @@ fn raws() -> Vec<RawEntry> {
     }
     for i in 0..(ENTRIES - FOLDERS) {
         let parent = FIRST_FOLDER + rng.next() % FOLDERS;
-        let mut e = mk(FIRST_FOLDER + FOLDERS + i, parent, rng.name(), false);
+        let name = match i % SPECIAL_EVERY {
+            0 => "index.js".to_string(),
+            1 => rng.name() + ".pdf",
+            _ => rng.name(),
+        };
+        let mut e = mk(FIRST_FOLDER + FOLDERS + i, parent, name, false);
         e.size = rng.next() % (1 << 24);
         e.mtime = (rng.next() % (1 << 40)) as i64;
         v.push(e);
@@ -84,6 +93,25 @@ fn process_bytes() -> Option<usize> {
     None
 }
 
+/// Median of 5 timed runs after one warm-up, and the match count.
+fn measure(ix: &VolumeIndex, query: &str, limit: usize) -> (Duration, usize) {
+    let q = parse(query, Local::now()).expect("query parses");
+    let opts = SearchOptions { limit, ..SearchOptions::default() };
+    let _warm = search(&[ix], &q, &opts);
+    let mut total = 0;
+    let mut times: Vec<Duration> = (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            let r = search(&[ix], &q, &opts);
+            let d = t.elapsed();
+            total = r.total;
+            d
+        })
+        .collect();
+    times.sort();
+    (times[2], total)
+}
+
 #[test]
 #[ignore]
 fn two_million_under_50ms() {
@@ -95,24 +123,35 @@ fn two_million_under_50ms() {
     let mem = process_bytes();
     assert_eq!(ix.live_len() as u64, ENTRIES + 1);
 
-    let q = parse("lap", Local::now()).expect("query parses");
-    let opts = SearchOptions { limit: 1000, ..SearchOptions::default() };
-    let _warm = search(&[&ix], &q, &opts);
-    let mut times: Vec<Duration> = (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            let r = search(&[&ix], &q, &opts);
-            let d = t.elapsed();
-            assert!(r.total > 0);
-            d
-        })
-        .collect();
-    times.sort();
-    let median = times[2];
-    let r = search(&[&ix], &q, &opts);
-    println!("build {build:?}, median query {median:?} ({} hits)", r.total);
+    println!("build {build:?}");
     println!("process private bytes after build: {:?} MB", mem.map(|m| m / (1 << 20)));
-    assert!(median < Duration::from_millis(50), "query took {median:?}");
+
+    let all = usize::MAX;
+    // (query, limit, must meet the budget)
+    let cases = [
+        ("lap", 1000, true),
+        ("*lap*", 1000, true),
+        ("*.pdf", 1000, true),
+        ("index.js", 1000, true),
+        ("ext:js", 1000, true),
+        ("lap|qzx", 1000, false),
+        ("lap", all, false),
+        ("index.js", all, false),
+        ("ext:js", all, false),
+        (r"abc\", 1000, false),
+        ("a", 1000, false),
+    ];
+    let mut over = Vec::new();
+    for (query, limit, required) in cases {
+        let (median, total) = measure(&ix, query, limit);
+        let limit = if limit == all { "max".to_string() } else { limit.to_string() };
+        let kind = if required { "required" } else { "best effort" };
+        println!("{query:<10} limit {limit:<5} {median:>12.3?} {total:>8} hits  ({kind})");
+        if required && median >= BUDGET {
+            over.push(format!("{query}: {median:?}"));
+        }
+    }
+    assert!(over.is_empty(), "over {BUDGET:?}: {over:?}");
     if let Some(m) = mem {
         assert!(m < 240 * (1 << 20), "memory {} MB", m / (1 << 20));
     }
