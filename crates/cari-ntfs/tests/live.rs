@@ -70,6 +70,8 @@ fn scan_c_root_is_record_5() {
     let info = vol.info();
     assert_eq!(info.root, "C:\\");
     assert_eq!(info.root_frn & REC_NO_MASK, 5, "{:#x}", info.root_frn);
+    // Record 5 read from the $MFT and the file system's id for C:\ agree.
+    assert_eq!(info.root_frn, vol.root_file_id().unwrap());
     let entries = vol.scan_mft(&|_, _| {}).unwrap();
     let roots: Vec<_> = entries.iter().filter(|e| e.frn == info.root_frn).collect();
     assert_eq!(roots.len(), 1);

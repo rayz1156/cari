@@ -479,24 +479,24 @@ impl NtfsVolume {
             geo,
             mft_start_lcn,
         };
-        // Record 5 carries the sequence number the index must match; the
-        // root's file id is the same reference, read another way.
+        // Record 5 carries the sequence number the index must match. The
+        // root's file id is the same 64-bit reference read another way; a
+        // mismatch would mean a wrong $MFT read (see `root_file_id`).
         vol.info.root_frn = match vol.root_record() {
-            Ok(frn) => {
-                // Both are the root's 64-bit reference; a mismatch would mean
-                // the $MFT read is wrong (stale or misplaced record 5).
-                if let Ok(id) = file_reference(&vol.root_dir) {
-                    debug_assert_eq!(frn, id, "record 5 and the root's file id differ");
-                }
-                frn
-            }
-            Err(_) => file_reference(&vol.root_dir)?,
+            Ok(frn) => frn,
+            Err(_) => vol.root_file_id()?,
         };
         Ok(vol)
     }
 
     pub fn info(&self) -> VolumeInfo {
         self.info.clone()
+    }
+
+    /// The root directory's file reference as the file system reports it.
+    /// It should equal `info().root_frn`, which is read from `$MFT` record 5.
+    pub fn root_file_id(&self) -> io::Result<u64> {
+        file_reference(&self.root_dir)
     }
 
     /// Reads every `$MFT` record and joins them into entries. Damaged records
