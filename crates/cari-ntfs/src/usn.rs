@@ -22,6 +22,10 @@ const META_CHANGE: u32 = DATA_OVERWRITE | DATA_EXTEND | DATA_TRUNCATION | BASIC_
 
 const ATTR_DIRECTORY: u32 = 0x10;
 
+/// Far more than a healthy journal leaves open. Beyond it the old names are
+/// dropped; renames then rely on the single-link fallback.
+const MAX_PENDING: usize = 65_536;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsnRecord {
     pub frn: u64,
@@ -191,40 +195,56 @@ pub fn apply_usn(
     pending: &mut PendingRenames,
 ) {
     for rec in recs {
-        // The volume root is never created, renamed or deleted.
-        let is_root = rec.frn == ix.info().root_frn;
-        if !is_root {
-            if rec.reason & FILE_DELETE != 0 {
-                pending.0.remove(&rec.frn);
-                if !ix.remove_link(rec.frn, rec.parent_frn, &rec.name) {
-                    remove_stale_link(ix, rec);
-                }
-                continue;
-            }
-            // The new name arrives in a later record; this one may also carry
-            // accumulated bits such as FILE_CREATE, but with the old name.
-            if rec.reason & RENAME_OLD_NAME != 0 {
-                pending
-                    .0
-                    .insert(rec.frn, (rec.parent_frn, rec.name.clone()));
-                continue;
-            }
-            if rec.reason & RENAME_NEW_NAME != 0 {
-                rename(ix, rec, stat, pending);
-            } else if rec.reason & (FILE_CREATE | HARD_LINK_CHANGE) != 0
-                && ix.find_link(rec.frn, rec.parent_frn, &rec.name).is_none()
-            {
-                let meta = current_meta(ix, rec, stat);
-                insert(ix, rec, meta);
-            }
+        apply_record(ix, rec, stat, pending);
+        // Nothing more follows for this handle, so no new name is coming.
+        if rec.reason & CLOSE != 0 {
+            pending.0.remove(&rec.frn);
         }
-        if rec.reason & CLOSE != 0
-            && rec.reason & META_CHANGE != 0
-            && !ix.find(rec.frn).is_empty()
-            && let Some(meta) = stat(rec.frn)
+    }
+}
+
+fn apply_record(
+    ix: &mut VolumeIndex,
+    rec: &UsnRecord,
+    stat: &mut dyn FnMut(u64) -> Option<Meta>,
+    pending: &mut PendingRenames,
+) {
+    // The volume root is never created, renamed or deleted.
+    let is_root = rec.frn == ix.info().root_frn;
+    if !is_root {
+        if rec.reason & FILE_DELETE != 0 {
+            pending.0.remove(&rec.frn);
+            if !ix.remove_link(rec.frn, rec.parent_frn, &rec.name) {
+                remove_stale_link(ix, rec);
+            }
+            return;
+        }
+        // The new name arrives in a later record; this one may also carry
+        // accumulated bits such as FILE_CREATE, but with the old name.
+        if rec.reason & RENAME_OLD_NAME != 0 {
+            pending
+                .0
+                .insert(rec.frn, (rec.parent_frn, rec.name.clone()));
+            if pending.len() > MAX_PENDING {
+                pending.0.clear();
+            }
+            return;
+        }
+        if rec.reason & RENAME_NEW_NAME != 0 {
+            rename(ix, rec, stat, pending);
+        } else if rec.reason & (FILE_CREATE | HARD_LINK_CHANGE) != 0
+            && ix.find_link(rec.frn, rec.parent_frn, &rec.name).is_none()
         {
-            ix.update_meta(rec.frn, &meta);
+            let meta = current_meta(ix, rec, stat);
+            insert(ix, rec, meta);
         }
+    }
+    if rec.reason & CLOSE != 0
+        && rec.reason & META_CHANGE != 0
+        && !ix.find(rec.frn).is_empty()
+        && let Some(meta) = stat(rec.frn)
+    {
+        ix.update_meta(rec.frn, &meta);
     }
 }
 
@@ -244,7 +264,9 @@ fn rename(
     let applied = ix
         .find_link(rec.frn, rec.parent_frn, &rec.name)
         .is_some_and(|s| ix.name(s) == rec.name);
-    if !removed && !applied {
+    // With HARD_LINK_CHANGE accumulated, this name may be a new second link,
+    // so the existing one is not stale.
+    if !removed && !applied && rec.reason & HARD_LINK_CHANGE == 0 {
         remove_stale_link(ix, rec);
     }
     insert(ix, rec, meta);

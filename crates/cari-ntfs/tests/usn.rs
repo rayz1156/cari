@@ -502,3 +502,51 @@ fn journal_state_is_left_to_the_caller() {
     apply(&mut ix, &[rec(F, A, "x", CREATE)], None);
     assert_eq!(ix.usn, None);
 }
+
+#[test]
+fn new_name_with_hard_link_change_keeps_the_single_link() {
+    let mut ix = index(vec![file(F, A, "x.txt")]);
+    apply(&mut ix, &[rec(F, B, "y.txt", NEW | HARDLINK | CLOSE)], None);
+    assert_eq!(paths(&ix), [r"C:\A\x.txt", r"C:\B\y.txt"]);
+}
+
+#[test]
+fn close_drops_the_pending_old_name() {
+    let mut ix = index(vec![file(F, A, "x.txt")]);
+    for reason in [OLD | CLOSE, EXTEND | CLOSE] {
+        let recs = [rec(F, A, "x.txt", OLD), rec(F, A, "x.txt", reason)];
+        assert!(apply(&mut ix, &recs, None).is_empty());
+    }
+    // A CLOSE of another file leaves it alone.
+    let recs = [rec(F, A, "x.txt", OLD), rec(F2, A, "lain", CLOSE)];
+    assert_eq!(apply(&mut ix, &recs, None).len(), 1);
+}
+
+#[test]
+fn pending_renames_are_capped() {
+    let mut ix = index(vec![]);
+    let olds: Vec<UsnRecord> = (0..65_537u64).map(|i| rec(1000 + i, A, "x", OLD)).collect();
+    assert_eq!(apply(&mut ix, &olds[..65_536], None).len(), 65_536);
+    assert!(apply(&mut ix, &olds, None).is_empty());
+}
+
+#[test]
+fn pending_old_name_carries_over_to_the_next_call() {
+    let mut ix = index(vec![file(F, A, "x.txt"), file(F, B, "y.txt")]);
+    let mut pending = PendingRenames::default();
+    apply_usn(
+        &mut ix,
+        &[rec(F, A, "x.txt", OLD)],
+        &mut |_| None,
+        &mut pending,
+    );
+    assert_eq!(pending.len(), 1);
+    apply_usn(
+        &mut ix,
+        &[rec(F, A, "z.txt", NEW)],
+        &mut |_| None,
+        &mut pending,
+    );
+    assert_eq!(paths(&ix), [r"C:\A\z.txt", r"C:\B\y.txt"]);
+    assert!(pending.is_empty());
+}
