@@ -7,8 +7,9 @@ pub enum Lang {
     En,
 }
 
-/// Message identifiers. Templates may contain `{pos}` and `{detail}` placeholders,
-/// which the caller substitutes.
+/// Message identifiers. Templates may contain placeholders in braces (`{pos}`,
+/// `{detail}`, `{n}`, `{total}`, `{ms}`, `{root}`, `{age}`), which the caller
+/// substitutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg {
     ErrUnclosedQuote,
@@ -18,6 +19,41 @@ pub enum Msg {
     ErrUnknownField,
     ErrDangling,
     ErrTooComplex,
+    /// Search summary: `{n}` shown, `{total}` matched, `{ms}` milliseconds.
+    Summary,
+    /// Appended to [`Msg::Summary`] when a volume's index may be out of date.
+    SummaryStale,
+    /// Heading of the suggestions after a search that found nothing.
+    DidYouMean,
+    ModeFast,
+    ModeSlow,
+    /// The index may be missing recent changes.
+    Stale,
+    /// The index is up to date.
+    Current,
+    /// `{n}` entries in a volume's index.
+    Entries,
+    /// Age `{age}` of a volume's index file.
+    IndexAge,
+    /// The volume has no index file.
+    NoIndexFile,
+    AgeSeconds,
+    AgeMinutes,
+    AgeHours,
+    AgeDays,
+    /// Volume `{root}` could not be loaded: `{detail}`.
+    ErrLoad,
+    /// Volume `{root}` loaded with a problem: `{detail}`.
+    Warning,
+    /// The index of `{root}` could not be saved: `{detail}`.
+    ErrSave,
+    ErrNoVolumes,
+    /// Writing the results failed: `{detail}`.
+    ErrOutput,
+    /// The registry's profile list was read only in part.
+    WarnProfilesIncomplete,
+    /// The current account's SID is unknown, so every user folder is hidden.
+    WarnUnknownUser,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -48,6 +84,56 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::En, Msg::ErrDangling) => {
             "Incomplete query at position {pos}: operator or field has no value"
+        }
+        (Lang::Ms, Msg::Summary) => "{n} daripada {total} hasil ({ms} ms)",
+        (Lang::En, Msg::Summary) => "{n} of {total} results ({ms} ms)",
+        (Lang::Ms, Msg::SummaryStale) => " · mod perlahan, hasil mungkin lapuk",
+        (Lang::En, Msg::SummaryStale) => " · slow mode, results may be stale",
+        (Lang::Ms, Msg::DidYouMean) => "Mungkin maksud anda:",
+        (Lang::En, Msg::DidYouMean) => "Did you mean:",
+        (Lang::Ms, Msg::ModeFast) => "laju",
+        (Lang::En, Msg::ModeFast) => "fast",
+        (Lang::Ms, Msg::ModeSlow) => "perlahan",
+        (Lang::En, Msg::ModeSlow) => "slow",
+        (Lang::Ms, Msg::Stale) => "lapuk",
+        (Lang::En, Msg::Stale) => "stale",
+        (Lang::Ms, Msg::Current) => "terkini",
+        (Lang::En, Msg::Current) => "current",
+        (Lang::Ms, Msg::Entries) => "{n} entri",
+        (Lang::En, Msg::Entries) => "{n} entries",
+        (Lang::Ms, Msg::IndexAge) => "indeks {age}",
+        (Lang::En, Msg::IndexAge) => "index {age}",
+        (Lang::Ms, Msg::NoIndexFile) => "tiada fail indeks",
+        (Lang::En, Msg::NoIndexFile) => "no index file",
+        (Lang::Ms, Msg::AgeSeconds) => "{n} saat",
+        (Lang::En, Msg::AgeSeconds) => "{n} s",
+        (Lang::Ms, Msg::AgeMinutes) => "{n} minit",
+        (Lang::En, Msg::AgeMinutes) => "{n} min",
+        (Lang::Ms, Msg::AgeHours) => "{n} jam",
+        (Lang::En, Msg::AgeHours) => "{n} h",
+        (Lang::Ms, Msg::AgeDays) => "{n} hari",
+        (Lang::En, Msg::AgeDays) => "{n} d",
+        (Lang::Ms, Msg::ErrLoad) => "{root}: tidak dapat dimuatkan: {detail}",
+        (Lang::En, Msg::ErrLoad) => "{root}: could not be loaded: {detail}",
+        (Lang::Ms, Msg::Warning) => "{root}: amaran: {detail}",
+        (Lang::En, Msg::Warning) => "{root}: warning: {detail}",
+        (Lang::Ms, Msg::ErrSave) => "{root}: indeks tidak dapat disimpan: {detail}",
+        (Lang::En, Msg::ErrSave) => "{root}: the index could not be saved: {detail}",
+        (Lang::Ms, Msg::ErrNoVolumes) => "Tiada volum dapat dimuatkan",
+        (Lang::En, Msg::ErrNoVolumes) => "No volume could be loaded",
+        (Lang::Ms, Msg::ErrOutput) => "Hasil tidak dapat ditulis: {detail}",
+        (Lang::En, Msg::ErrOutput) => "Could not write the results: {detail}",
+        (Lang::Ms, Msg::WarnProfilesIncomplete) => {
+            "Amaran: senarai profil pengguna tidak dapat dibaca sepenuhnya; profil yang disimpan di luar folder Users mungkin tidak disembunyikan"
+        }
+        (Lang::En, Msg::WarnProfilesIncomplete) => {
+            "Warning: the list of user profiles could not be read in full; profiles kept outside the Users folder may not be hidden"
+        }
+        (Lang::Ms, Msg::WarnUnknownUser) => {
+            "Amaran: akaun semasa tidak dapat dikenal pasti; semua folder pengguna disembunyikan"
+        }
+        (Lang::En, Msg::WarnUnknownUser) => {
+            "Warning: the current account could not be identified; every user folder is hidden"
         }
     }
 }

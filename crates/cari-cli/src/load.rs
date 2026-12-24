@@ -130,16 +130,30 @@ pub fn load_volume(
     load_volume_in(desc, &paths::data_dir()?, elevated, force_rescan)
 }
 
-/// Loads every mounted volume in parallel. A volume that fails is reported
-/// with its root and does not stop the others.
+/// Test-only override of the volumes: folders separated as in `PATH`. When
+/// set and not empty, [`load_all`] indexes these folders instead of the
+/// mounted volumes, always by walking them (slow mode), so tests never touch
+/// a real volume. It is not a user setting.
+pub const ROOTS_ENV: &str = "CARI_ROOTS";
+
+/// Loads every mounted volume in parallel, or the folders in
+/// [`ROOTS_ENV`] when it is set. A volume that fails is reported with its
+/// root and does not stop the others.
 pub fn load_all(force_rescan: bool) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
-    match paths::data_dir() {
-        Ok(dir) => load_all_in(&dir, force_rescan),
-        Err(e) => (Vec::new(), vec![("data folder".to_string(), e.into())]),
+    let dir = match paths::data_dir() {
+        Ok(dir) => dir,
+        Err(e) => return (Vec::new(), vec![("data folder".to_string(), e.into())]),
+    };
+    match std::env::var_os(ROOTS_ENV).filter(|r| !r.is_empty()) {
+        Some(roots) => {
+            let roots: Vec<PathBuf> = std::env::split_paths(&roots).collect();
+            load_roots_in(&dir, &roots, force_rescan)
+        }
+        None => load_all_in(&dir, force_rescan),
     }
 }
 
-/// [`load_all`] with index files in `data_dir`.
+/// [`load_all`] with index files in `data_dir`, for the mounted volumes.
 pub fn load_all_in(
     data_dir: &Path,
     force_rescan: bool,
@@ -148,7 +162,26 @@ pub fn load_all_in(
         Ok(v) => v,
         Err(e) => return (Vec::new(), vec![("volumes".to_string(), e.into())]),
     };
-    let elevated = cari_win::is_elevated();
+    load_each(data_dir, &volumes, cari_win::is_elevated(), force_rescan)
+}
+
+/// [`load_all`] with index files in `data_dir`, for `roots` walked as if
+/// each were a volume (see [`ROOTS_ENV`]).
+pub fn load_roots_in(
+    data_dir: &Path,
+    roots: &[PathBuf],
+    force_rescan: bool,
+) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
+    let volumes: Vec<VolumeDesc> = roots.iter().map(|r| folder_desc(r)).collect();
+    load_each(data_dir, &volumes, false, force_rescan)
+}
+
+fn load_each(
+    data_dir: &Path,
+    volumes: &[VolumeDesc],
+    elevated: bool,
+    force_rescan: bool,
+) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
     let results: Vec<(String, Result<LoadedVolume, LoadError>)> = volumes
         .par_iter()
         .map(|d| {
@@ -165,6 +198,30 @@ pub fn load_all_in(
         }
     }
     (loaded, errors)
+}
+
+/// A folder described as a volume: its absolute path with a trailing
+/// backslash is the root, and the serial (which names the index file) is a
+/// hash of that path, ignoring case.
+fn folder_desc(folder: &Path) -> VolumeDesc {
+    let mut root = std::path::absolute(folder)
+        .unwrap_or_else(|_| folder.to_path_buf())
+        .display()
+        .to_string();
+    if !root.ends_with('\\') {
+        root.push('\\');
+    }
+    // FNV-1a, 32 bits: stable across runs and builds.
+    let serial = root.to_lowercase().bytes().fold(0x811C_9DC5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    VolumeDesc {
+        guid_path: root.clone(),
+        mount_points: vec![root],
+        serial,
+        fs_name: "folder".into(),
+        removable: false,
+    }
 }
 
 fn load_volume_in(
@@ -1009,6 +1066,37 @@ mod tests {
             volume_root(&desc(&[r"C:\mnt\usb\"], "NTFS")),
             r"C:\mnt\usb\"
         );
+    }
+
+    #[test]
+    fn folder_root_ends_in_a_backslash_and_its_serial_ignores_case() {
+        let a = folder_desc(Path::new(r"C:\Data\Uji"));
+        assert_eq!(volume_root(&a), r"C:\Data\Uji\");
+        assert_eq!(a.fs_name, "folder");
+        let b = folder_desc(Path::new(r"c:\data\uji\"));
+        assert_eq!(a.serial, b.serial);
+        assert_ne!(a.serial, folder_desc(Path::new(r"C:\Data\Lain")).serial);
+    }
+
+    #[test]
+    fn roots_are_walked_even_when_ntfs() {
+        let t = Temp::new("roots");
+        let tree = t.0.join("pokok");
+        std::fs::create_dir_all(tree.join("Dokumen")).unwrap();
+        std::fs::write(tree.join("Dokumen").join("nota.txt"), b"x").unwrap();
+        let data = t.0.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let (loaded, errors) = load_roots_in(&data, &[tree.clone(), t.0.join("tiada")], false);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].0.ends_with("tiada\\"), "{}", errors[0].0);
+        let v = &loaded[0];
+        assert_eq!(v.mode, Mode::Slow);
+        assert_eq!(v.index.info().root, format!("{}\\", tree.display()));
+        let paths: Vec<String> = v.index.iter_live().map(|s| v.index.full_path(s)).collect();
+        let want = tree.join("Dokumen").join("nota.txt").display().to_string();
+        assert!(paths.contains(&want), "{paths:?}");
     }
 
     #[test]
