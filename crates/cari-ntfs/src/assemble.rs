@@ -25,7 +25,15 @@ pub fn assemble(mut records: Vec<MftRecord>) -> Vec<RawEntry> {
     // By base record, then by own number, so input order does not matter.
     extensions.sort_by_key(|e| (base_rec_no(e), e.rec_no));
 
-    let mut out = Vec::with_capacity(records.len());
+    // Sized by links, not records, so hard links never force a reallocation.
+    // The extra one is for a root without a name.
+    let links = records
+        .iter()
+        .chain(&extensions)
+        .flat_map(|r| &r.names)
+        .filter(|n| is_link(n))
+        .count();
+    let mut out = Vec::with_capacity(links + 1);
     for mut record in records {
         merge_extensions(&mut record, &mut extensions);
         push_entries(record, &mut out);
@@ -59,7 +67,9 @@ fn merge_extensions(base: &mut MftRecord, extensions: &mut [MftRecord]) {
 
 fn push_entries(record: MftRecord, out: &mut Vec<RawEntry>) {
     let frn = record.frn();
-    let is_dir = record.is_dir;
+    let is_root = record.rec_no == ROOT_REC_NO;
+    // A root not flagged as a directory would orphan the whole volume.
+    let is_dir = record.is_dir || is_root;
     let size = if is_dir {
         0
     } else {
@@ -79,7 +89,7 @@ fn push_entries(record: MftRecord, out: &mut Vec<RawEntry>) {
         attrs,
     };
 
-    if record.rec_no == ROOT_REC_NO {
+    if is_root {
         out.push(entry(frn, ".".to_string()));
         return;
     }
@@ -90,11 +100,16 @@ fn push_entries(record: MftRecord, out: &mut Vec<RawEntry>) {
     );
 }
 
+/// Whether a name is a path of its own, not just the DOS alias of one.
+fn is_link(name: &FileName) -> bool {
+    matches!(name.namespace, NS_POSIX | NS_WIN32 | NS_WIN32_AND_DOS)
+}
+
 /// Drops DOS-only aliases, then keeps one name per (parent, lowercase name),
 /// preferring a Win32 name over a POSIX one, else the earliest. The survivors
 /// keep their order.
 fn unique_links(mut names: Vec<FileName>) -> Vec<FileName> {
-    names.retain(|n| matches!(n.namespace, NS_POSIX | NS_WIN32 | NS_WIN32_AND_DOS));
+    names.retain(is_link);
     if names.len() < 2 {
         return names;
     }

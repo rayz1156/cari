@@ -282,3 +282,47 @@ fn volume_index_accepts_the_assembled_root() {
     assert!(!ix.is_searchable(slot(ROOT)));
     assert_eq!(ix.full_path(slot(ROOT)), "C:\\");
 }
+
+#[test]
+fn same_name_under_different_parents_is_two_links() {
+    let other = 41 | 1 << 48;
+    for (first, second) in [("same.txt", "same.txt"), ("Fail.txt", "fail.txt")] {
+        let r = named(
+            rec(40, 1),
+            &[name(ROOT, WIN32, first), name(other, WIN32, second)],
+        );
+        assert_eq!(links(&assemble(vec![r])), [(ROOT, first), (other, second)]);
+    }
+}
+
+#[test]
+fn each_base_gets_only_its_own_extensions() {
+    let (a, b, c) = (rec(40, 1), rec(50, 2), rec(60, 1));
+    // Its base (record 30) is absent, so it sorts before every valid group.
+    let orphan = named(ext(90, &rec(30, 1)), &[name(ROOT, WIN32, "orphan")]);
+    let ea = named(ext(91, &a), &[name(ROOT, WIN32, "a")]);
+    // Same base record number as `b`, but from its previous use.
+    let stale = named(ext(92, &rec(50, 1)), &[name(ROOT, WIN32, "stale")]);
+    let eb = named(ext(93, &b), &[name(ROOT, WIN32, "b")]);
+    let ec = named(ext(94, &c), &[name(ROOT, WIN32, "c")]);
+
+    let out = assemble(vec![ec, a, eb, b, stale, c, ea, orphan]);
+    let got: Vec<(u64, &str)> = out.iter().map(|e| (e.frn, e.name.as_str())).collect();
+    assert_eq!(
+        got,
+        [
+            (40 | 1 << 48, "a"),
+            (50 | 2 << 48, "b"),
+            (60 | 1 << 48, "c")
+        ]
+    );
+}
+
+#[test]
+fn root_is_a_directory_whatever_its_flag_says() {
+    let mut root = named(rec(5, 5), &[name(ROOT, WIN32_DOS, ".")]);
+    root.data_size = Some(99);
+    let out = assemble(vec![root]);
+    assert!(out[0].is_dir);
+    assert_eq!(out[0].size, 0);
+}
