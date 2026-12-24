@@ -148,7 +148,15 @@ fn scan_time_and_count() {
     println!("skipped: {}", stats.skipped());
     assert_eq!(last.get().0, last.get().1, "progress must end at the total");
     assert_eq!(stats.records, last.get().1);
-    assert!(elapsed.as_secs_f64() < 10.0, "scan took {elapsed:?}");
+    // Spec §8: < 10 s for a C: of 1–2 million files. Scale the budget
+    // for bigger volumes (10 s per 2 million entries). Run this test alone
+    // (`--test-threads=1`): other tests here scan C: too and share the disk.
+    let budget = 10.0 * (entries.len() as f64 / 2_000_000.0).max(1.0);
+    assert!(
+        elapsed.as_secs_f64() < budget,
+        "scan took {elapsed:?} for {} entries (budget {budget:.0} s)",
+        entries.len()
+    );
 
     let start = Instant::now();
     let enumerated = vol.enum_usn_data().unwrap();

@@ -240,10 +240,10 @@ try {
 
     # ------------------------------------------------------------ populate
     Write-Host 'Mengisi volum / populating the volume...'
-    $R = $script:Root
+    $VhdRoot = $script:Root
     $n = 0
     for ($d = 0; $d -lt 200; $d++) {
-        $dir = Join-Path $R ('f{0:D3}' -f $d)
+        $dir = Join-Path $VhdRoot ('f{0:D3}' -f $d)
         [void][IO.Directory]::CreateDirectory($dir)
         for ($k = 0; $k -lt 25; $k++) {
             New-TextFile (Join-Path $dir ('file{0:D4}.txt' -f $n))
@@ -254,11 +254,11 @@ try {
     $e = [string][char]0xE9
     $unicodeName = 'R' + $e + 'sum' + $e + ' ' + [char]0x65E5 + [char]0x672C + ' ' +
         [char]::ConvertFromUtf32(0x1F600) + '.txt'
-    $unicodePath = Join-Path $R $unicodeName
+    $unicodePath = Join-Path $VhdRoot $unicodeName
     New-TextFile $unicodePath
 
     # A path of exactly 300 characters: X:\ + 4 folders of 50 + a file name.
-    $longPath = $R.TrimEnd('\')
+    $longPath = $VhdRoot.TrimEnd('\')
     for ($s = 1; $s -le 4; $s++) {
         $longPath += '\' + ('seg{0}-' -f $s) + ('a' * 45)
         [void][IO.Directory]::CreateDirectory('\\?\' + $longPath)
@@ -267,16 +267,16 @@ try {
     $longPath += $stem + ('p' * (300 - $longPath.Length - $stem.Length - 4)) + '.txt'
     New-TextFile ('\\?\' + $longPath)
 
-    [void][IO.Directory]::CreateDirectory((Join-Path $R 'keras'))
-    $hard1 = Join-Path $R 'keras\pertama.txt'
-    $hard2 = Join-Path $R 'keras\kedua.txt'
+    [void][IO.Directory]::CreateDirectory((Join-Path $VhdRoot 'keras'))
+    $hard1 = Join-Path $VhdRoot 'keras\pertama.txt'
+    $hard2 = Join-Path $VhdRoot 'keras\kedua.txt'
     New-TextFile $hard1
     $hl = Invoke-Tool "$env:SystemRoot\System32\fsutil.exe" @('hardlink', 'create', $hard2, $hard1)
 
-    $bigPath = Join-Path $R 'besar.bin'
+    $bigPath = Join-Path $VhdRoot 'besar.bin'
     $big = Invoke-Tool "$env:SystemRoot\System32\fsutil.exe" @('file', 'createnew', $bigPath, '52428800')
 
-    $loopDir = Join-Path $R 'gelung'
+    $loopDir = Join-Path $VhdRoot 'gelung'
     [void][IO.Directory]::CreateDirectory($loopDir)
     New-TextFile (Join-Path $loopDir 'dalam-gelung.txt')
     $jn = Invoke-Tool "$env:SystemRoot\System32\cmd.exe" @('/c', 'mklink', '/J', (Join-Path $loopDir 'balik'), $loopDir)
@@ -292,7 +292,7 @@ try {
     Write-Host 'cari indeks-semula (semua volum / every volume)...'
     $r = Invoke-Cari @('indeks-semula')
     $st = Invoke-Cari @('status')
-    $vhdLine = @($st.Out -split "`r?`n" | Where-Object { $_.StartsWith($R, [StringComparison]::OrdinalIgnoreCase) })
+    $vhdLine = @($st.Out -split "`r?`n" | Where-Object { $_.StartsWith($VhdRoot, [StringComparison]::OrdinalIgnoreCase) })
     $ok = ($r.Code -eq 0) -and (Test-Path -LiteralPath $script:IndexFile) -and
         (@(Get-VhdProblems $r).Count -eq 0) -and ($vhdLine.Count -eq 1) -and
         ($vhdLine[0] -match '\bNTFS\b') -and ($vhdLine[0] -match '\bfast\b')
@@ -300,7 +300,7 @@ try {
         "exit $($r.Code), $($r.Ms) ms; status: $($vhdLine -join ' | '); $((Get-VhdProblems $r) -join ' | ')"
 
     # ------------------------------------------------------------ 2 ext:txt
-    $r = Invoke-Cari @('cari', 'ext:txt', $R, '--json', '--limit', '0')
+    $r = Invoke-Cari @('cari', 'ext:txt', $VhdRoot, '--json', '--limit', '0')
     $hits = @(Get-VhdHits $r)
     $paths = @($hits | ForEach-Object { $_.path })
     Add-Result 'ext:txt count' (($r.Code -eq 0) -and ($hits.Count -eq $expectedTxt)) `
@@ -310,16 +310,16 @@ try {
     Add-Result 'hard link: both paths listed' $ok "$hard1, $hard2"
 
     # ------------------------------------------------------------ 3 size
-    $r = Invoke-Cari @('cari', 'size:>40mb', $R, '--json')
+    $r = Invoke-Cari @('cari', 'size:>40mb', $VhdRoot, '--json')
     $hits = @(Get-VhdHits $r)
     $ok = ($r.Code -eq 0) -and ($hits.Count -eq 1) -and ($hits[0].path -eq $bigPath) -and ($hits[0].size -eq 52428800)
     Add-Result 'size:>40mb finds the 50 MB file' $ok "got $(@($hits | ForEach-Object { "$($_.path) ($($_.size))" }) -join ', ')"
 
     # ------------------------------------------------------------ 4 Unicode
-    $r = Invoke-Cari @('cari', ([string][char]0x65E5 + [char]0x672C), $R, '--json')
+    $r = Invoke-Cari @('cari', ([string][char]0x65E5 + [char]0x672C), $VhdRoot, '--json')
     $hits = @(Get-VhdHits $r)
     $upper = 'R' + [char]0xC9 + 'SUM' + [char]0xC9
-    $r2 = Invoke-Cari @('cari', $upper, $R, '--json')
+    $r2 = Invoke-Cari @('cari', $upper, $VhdRoot, '--json')
     $hits2 = @(Get-VhdHits $r2)
     $ok = ($r.Code -eq 0) -and ($hits.Count -eq 1) -and ($hits[0].path -eq $unicodePath) -and
         ($hits2.Count -eq 1) -and ($hits2[0].path -eq $unicodePath)
@@ -327,16 +327,16 @@ try {
         "CJK: $($hits.Count) hit(s), upper-case: $($hits2.Count) hit(s)"
 
     # ------------------------------------------------------------ 5 long path
-    $r = Invoke-Cari @('cari', 'panjang-e2e', $R, '--json')
+    $r = Invoke-Cari @('cari', 'panjang-e2e', $VhdRoot, '--json')
     $hits = @(Get-VhdHits $r)
     $ok = ($r.Code -eq 0) -and ($hits.Count -eq 1) -and ($hits[0].path -ceq $longPath) -and ($longPath.Length -eq 300)
     Add-Result '300-character path found and printed exactly' $ok "length $($longPath.Length), $($hits.Count) hit(s)"
 
     # ------------------------------------------------------------ 6 junction
-    $r = Invoke-Cari @('cari', 'dalam-gelung', $R, '--json', '--limit', '0')
+    $r = Invoke-Cari @('cari', 'dalam-gelung', $VhdRoot, '--json', '--limit', '0')
     $hits = @(Get-VhdHits $r)
     # path: matches the full path, so this is everything under the folder.
-    $r2 = Invoke-Cari @('cari', 'path:gelung', $R, '--json', '--limit', '0')
+    $r2 = Invoke-Cari @('cari', 'path:gelung', $VhdRoot, '--json', '--limit', '0')
     $hits2 = @(Get-VhdHits $r2)
     # gelung, gelung\balik, gelung\dalam-gelung.txt: nothing seen through the junction.
     $ok = ($r.Code -eq 0) -and ($hits.Count -eq 1) -and ($hits2.Count -eq 3)
@@ -347,37 +347,37 @@ try {
     $meta = @('$mft', '$logfile', '$extend', '$usnjrnl', '$bitmap')
     $shownDefault = @()
     foreach ($m in $meta) {
-        $r = Invoke-Cari @('cari', $m, $R, '--json', '--limit', '0')
+        $r = Invoke-Cari @('cari', $m, $VhdRoot, '--json', '--limit', '0')
         if ($r.Code -eq 2) { $shownDefault += "$m (exit 2: $($r.Err.Trim()))" }
         $shownDefault += @(Get-VhdHits $r | ForEach-Object { $_.path })
     }
     Add-Result 'NTFS metadata hidden by default' ($shownDefault.Count -eq 0) ($shownDefault -join ', ')
 
-    $r = Invoke-Cari @('cari', '$mft', $R, '--json', '--semua', '--sistem')
+    $r = Invoke-Cari @('cari', '$mft', $VhdRoot, '--json', '--semua', '--sistem')
     $hits = @(Get-VhdHits $r)
-    $r2 = Invoke-Cari @('cari', '$logfile', $R, '--json', '--semua', '--sistem')
+    $r2 = Invoke-Cari @('cari', '$logfile', $VhdRoot, '--json', '--semua', '--sistem')
     $hits2 = @(Get-VhdHits $r2)
-    $ok = ($r.Code -eq 0) -and (@($hits | Where-Object { $_.path -eq ($R + '$MFT') }).Count -eq 1) -and
-        ($r2.Code -eq 0) -and (@($hits2 | Where-Object { $_.path -eq ($R + '$LogFile') }).Count -eq 1)
+    $ok = ($r.Code -eq 0) -and (@($hits | Where-Object { $_.path -eq ($VhdRoot + '$MFT') }).Count -eq 1) -and
+        ($r2.Code -eq 0) -and (@($hits2 | Where-Object { $_.path -eq ($VhdRoot + '$LogFile') }).Count -eq 1)
     Add-Result 'NTFS metadata shown with --semua --sistem' $ok `
         "`$mft exit $($r.Code): $(@($hits | ForEach-Object { $_.path }) -join ', '); `$logfile exit $($r2.Code): $(@($hits2 | ForEach-Object { $_.path }) -join ', ')"
 
     # ------------------------------------------------------------ 8 catch-up
     # A few changes stay below the 5,000-record save threshold (load.rs), so
     # the journal is replayed and the index file must not be rewritten.
-    $renOld = Join-Path $R 'f000\file0000.txt'
-    $renNew = Join-Path $R 'f000\dinamai-semula.txt'
-    $deleted = Join-Path $R 'f001\file0025.txt'
-    $created = Join-Path $R 'baharu-e2e.txt'
+    $renOld = Join-Path $VhdRoot 'f000\file0000.txt'
+    $renNew = Join-Path $VhdRoot 'f000\dinamai-semula.txt'
+    $deleted = Join-Path $VhdRoot 'f001\file0025.txt'
+    $created = Join-Path $VhdRoot 'baharu-e2e.txt'
     Rename-Item -LiteralPath $renOld -NewName 'dinamai-semula.txt'
     Remove-Item -LiteralPath $deleted
     New-TextFile $created
     $before = Get-IndexTime
 
-    $rNew = Invoke-Cari @('cari', 'baharu-e2e', $R, '--json')
-    $rRen = Invoke-Cari @('cari', 'dinamai-semula', $R, '--json')
-    $rOld = Invoke-Cari @('cari', 'file0000.txt', $R, '--json')
-    $rDel = Invoke-Cari @('cari', 'file0025.txt', $R, '--json')
+    $rNew = Invoke-Cari @('cari', 'baharu-e2e', $VhdRoot, '--json')
+    $rRen = Invoke-Cari @('cari', 'dinamai-semula', $VhdRoot, '--json')
+    $rOld = Invoke-Cari @('cari', 'file0000.txt', $VhdRoot, '--json')
+    $rDel = Invoke-Cari @('cari', 'file0025.txt', $VhdRoot, '--json')
     $after = Get-IndexTime
     $ok = (@(Get-VhdHits $rNew | Where-Object { $_.path -eq $created }).Count -eq 1) -and
         (@(Get-VhdHits $rRen | Where-Object { $_.path -eq $renNew }).Count -eq 1) -and
@@ -400,15 +400,15 @@ try {
     for ($i = 0; $i -lt 60 -and (Get-Journal); $i++) { Start-Sleep -Milliseconds 500 }
     $gone = -not (Get-Journal)
     # A change made while there is no journal: only a rescan can see it.
-    $noJournal = Join-Path $R 'tanpa-jurnal.txt'
+    $noJournal = Join-Path $VhdRoot 'tanpa-jurnal.txt'
     New-TextFile $noJournal
     $expectedTxt += 1
     Start-Sleep -Milliseconds 1100
     $before = Get-IndexTime
-    $r = Invoke-Cari @('cari', 'baharu-e2e', $R, '--json')
+    $r = Invoke-Cari @('cari', 'baharu-e2e', $VhdRoot, '--json')
     $after = Get-IndexTime
-    $rNj = Invoke-Cari @('cari', 'tanpa-jurnal', $R, '--json')
-    $rAll = Invoke-Cari @('cari', 'ext:txt', $R, '--json', '--limit', '0')
+    $rNj = Invoke-Cari @('cari', 'tanpa-jurnal', $VhdRoot, '--json')
+    $rAll = Invoke-Cari @('cari', 'ext:txt', $VhdRoot, '--json', '--limit', '0')
     $count = @(Get-VhdHits $rAll).Count
     $ok = ($del.Code -eq 0) -and $gone -and ($r.Code -eq 0) -and ($after -ne $before) -and
         (@(Get-VhdHits $r | Where-Object { $_.path -eq $created }).Count -eq 1) -and
@@ -422,15 +422,15 @@ try {
     # record is past the saved position, then cari must rescan (no catch-up
     # is possible), exit 0, and show correct results without a warning.
     $mk = Invoke-Tool "$env:SystemRoot\System32\fsutil.exe" @('usn', 'createjournal', 'm=1048576', 'a=131072', "$($script:Letter):")
-    $null = Invoke-Cari @('cari', 'baharu-e2e', $R, '--json')   # index position on the resized journal
+    $null = Invoke-Cari @('cari', 'baharu-e2e', $VhdRoot, '--json')   # index position on the resized journal
     $j0 = Get-Journal
-    $churnDir = Join-Path $R 'kocak'
+    $churnDir = Join-Path $VhdRoot 'kocak'
     [void][IO.Directory]::CreateDirectory($churnDir)
     # Changes whose journal records the wrap discards: a catch-up from the
     # saved position cannot see them, only a rescan can.
     $beforeWrap = Join-Path $churnDir 'sebelum-balut.txt'
     New-TextFile $beforeWrap
-    $goneBeforeWrap = Join-Path $R 'f002\file0050.txt'
+    $goneBeforeWrap = Join-Path $VhdRoot 'f002\file0050.txt'
     Remove-Item -LiteralPath $goneBeforeWrap
     $padA = 'a' * 200
     $padB = 'b' * 200
@@ -452,11 +452,11 @@ try {
     New-TextFile $marker
     Start-Sleep -Milliseconds 1100
     $before = Get-IndexTime
-    $r = Invoke-Cari @('cari', 'selepas-balut', $R, '--json')
+    $r = Invoke-Cari @('cari', 'selepas-balut', $VhdRoot, '--json')
     $after = Get-IndexTime
-    $rBw = Invoke-Cari @('cari', 'sebelum-balut', $R, '--json')
-    $rGw = Invoke-Cari @('cari', 'file0050.txt', $R, '--json')
-    $rAll = Invoke-Cari @('cari', 'ext:txt', $R, '--json', '--limit', '0')
+    $rBw = Invoke-Cari @('cari', 'sebelum-balut', $VhdRoot, '--json')
+    $rGw = Invoke-Cari @('cari', 'file0050.txt', $VhdRoot, '--json')
+    $rAll = Invoke-Cari @('cari', 'ext:txt', $VhdRoot, '--json', '--limit', '0')
     $count = @(Get-VhdHits $rAll).Count
     # sebelum-balut and selepas-balut added, file0050 deleted; churn files gone.
     $expectedTxt = $expectedTxt + 1 + 1 - 1
