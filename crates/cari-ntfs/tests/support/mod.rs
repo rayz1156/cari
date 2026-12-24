@@ -186,3 +186,86 @@ fn put16(b: &mut [u8], off: usize, v: u16) {
 fn align8(n: usize) -> usize {
     n.div_ceil(8) * 8
 }
+
+/// Builds a `FSCTL_READ_USN_JOURNAL` style output buffer.
+pub struct UsnBufBuilder {
+    buf: Vec<u8>,
+}
+
+/// Fields of one synthetic USN record.
+#[derive(Clone)]
+pub struct Usn {
+    pub frn: u64,
+    pub parent: u64,
+    pub usn: i64,
+    pub timestamp: i64,
+    pub reason: u32,
+    pub attrs: u32,
+    pub name: String,
+}
+
+impl UsnBufBuilder {
+    pub fn new(next_usn: i64) -> Self {
+        Self {
+            buf: next_usn.to_le_bytes().to_vec(),
+        }
+    }
+
+    pub fn v2(mut self, r: &Usn) -> Self {
+        let name = utf16le(&r.name);
+        let len = align8(60 + name.len());
+        let mut b = vec![0u8; len];
+        b[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        put16(&mut b, 4, 2);
+        b[8..16].copy_from_slice(&r.frn.to_le_bytes());
+        b[16..24].copy_from_slice(&r.parent.to_le_bytes());
+        b[24..32].copy_from_slice(&r.usn.to_le_bytes());
+        b[32..40].copy_from_slice(&r.timestamp.to_le_bytes());
+        b[40..44].copy_from_slice(&r.reason.to_le_bytes());
+        b[52..56].copy_from_slice(&r.attrs.to_le_bytes());
+        put16(&mut b, 56, name.len() as u16);
+        put16(&mut b, 58, 60);
+        b[60..60 + name.len()].copy_from_slice(&name);
+        self.buf.extend(b);
+        self
+    }
+
+    /// `frn_hi` / `parent_hi` are the high halves of the 128-bit ids.
+    pub fn v3(mut self, r: &Usn, frn_hi: u64, parent_hi: u64) -> Self {
+        let name = utf16le(&r.name);
+        let len = align8(76 + name.len());
+        let mut b = vec![0u8; len];
+        b[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        put16(&mut b, 4, 3);
+        b[8..16].copy_from_slice(&r.frn.to_le_bytes());
+        b[16..24].copy_from_slice(&frn_hi.to_le_bytes());
+        b[24..32].copy_from_slice(&r.parent.to_le_bytes());
+        b[32..40].copy_from_slice(&parent_hi.to_le_bytes());
+        b[40..48].copy_from_slice(&r.usn.to_le_bytes());
+        b[48..56].copy_from_slice(&r.timestamp.to_le_bytes());
+        b[56..60].copy_from_slice(&r.reason.to_le_bytes());
+        b[68..72].copy_from_slice(&r.attrs.to_le_bytes());
+        put16(&mut b, 72, name.len() as u16);
+        put16(&mut b, 74, 76);
+        b[76..76 + name.len()].copy_from_slice(&name);
+        self.buf.extend(b);
+        self
+    }
+
+    /// A record of an arbitrary major version, `len` bytes long.
+    pub fn other(mut self, major: u16, len: usize) -> Self {
+        let mut b = vec![0xEE; len];
+        b[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        put16(&mut b, 4, major);
+        self.buf.extend(b);
+        self
+    }
+
+    pub fn build(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+fn utf16le(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+}

@@ -342,18 +342,14 @@ impl VolumeIndex {
         let is_root = raw.frn == self.info.root_frn;
         // The same link (frn, parent, name) is never stored twice.
         if is_root {
-            if let Some(r) = self.root {
+            // A removed root is not returned: a fresh slot replaces it.
+            if let Some(r) = self.root
+                && self.entries[r as usize].flags & flags::DELETED == 0
+            {
                 return r;
             }
-        } else {
-            let lower = raw.name.to_lowercase();
-            if let Some(&s) = self
-                .find(raw.frn)
-                .iter()
-                .find(|&&s| self.lower_name(s) == lower && self.link_in(s, raw.parent_frn))
-            {
-                return s;
-            }
+        } else if let Some(s) = self.find_link(raw.frn, raw.parent_frn, &raw.name) {
+            return s;
         }
         // Resolve before registering the FRN so a directory cannot be its
         // own parent.
@@ -365,7 +361,7 @@ impl VolumeIndex {
         let idx = self.push_entry(&raw);
         self.by_frn.insert(raw.frn, idx, &self.entries);
         self.live += 1;
-        if is_root && self.root.is_none() {
+        if is_root {
             self.root = Some(idx);
         }
         let reachable = match parent {
@@ -387,16 +383,19 @@ impl VolumeIndex {
         idx
     }
 
+    /// The slot of the hard link `frn` that lives in directory `parent_frn`
+    /// under `name` (compared case-insensitively).
+    pub fn find_link(&self, frn: u64, parent_frn: u64, name: &str) -> Option<u32> {
+        let lower = name.to_lowercase();
+        self.find(frn)
+            .into_iter()
+            .find(|&s| self.lower_name(s) == lower && self.link_in(s, parent_frn))
+    }
+
     /// Remove the hard link `frn` that lives in directory `parent_frn` under
     /// `name` (compared case-insensitively). Returns whether one was removed.
     pub fn remove_link(&mut self, frn: u64, parent_frn: u64, name: &str) -> bool {
-        let lower = name.to_lowercase();
-        let Some(slot) = self
-            .find(frn)
-            .iter()
-            .copied()
-            .find(|&s| self.lower_name(s) == lower && self.link_in(s, parent_frn))
-        else {
+        let Some(slot) = self.find_link(frn, parent_frn, name) else {
             return false;
         };
         self.tombstone(slot);
@@ -866,6 +865,17 @@ mod tests {
         assert!(!ix.remove_link(50, 998, "lost.txt"));
         assert!(ix.remove_link(51, 998, "lost.txt"));
         assert_eq!(ix.live_len(), 2);
+    }
+    #[test] fn insert_revives_removed_root() {
+        let mut ix = base();
+        ix.remove_frn(5);
+        assert!(!ix.is_searchable(ix.find(40)[0]));
+        let r = ix.insert(raw(5,5,".",true));
+        assert_eq!(ix.find(5).as_slice(), &[r]);
+        assert_eq!(ix.entry(r).flags & flags::DELETED, 0);
+        assert_eq!(ix.live_len(), 4);
+        assert!(ix.is_searchable(ix.find(40)[0]));
+        assert_eq!(ix.full_path(ix.find(40)[0]), r"C:\Users\Siti\Laporan LNPT.docx");
     }
     #[test] fn long_path_over_260() {
         let mut v = vec![raw(5,5,".",true)];
