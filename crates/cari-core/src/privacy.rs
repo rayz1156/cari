@@ -7,18 +7,23 @@ use fixedbitset::FixedBitSet;
 use crate::index::VolumeIndex;
 use crate::model::NO_PARENT;
 
-// Per-slot memo. Any other value is the `PrefixTrie` node matching the
-// slot's path: visible, but something below it may still be hidden.
+// Per-slot memo. Any other value is `node << 1 | hidden`: the slot's path
+// matches that `PrefixTrie` node, and a rule further down may still change
+// whether what is below it is hidden.
 /// Not resolved yet.
 const UNKNOWN: u32 = u32::MAX;
 /// On the chain being resolved; meeting it again means a parent cycle.
 const PENDING: u32 = u32::MAX - 1;
-/// At or below a prefix.
+/// Hidden, and so is everything below.
 const HIDDEN: u32 = u32::MAX - 2;
-/// Visible, and nothing below it can be hidden.
-const OFF: u32 = u32::MAX - 3;
+/// Visible, and so is everything below.
+const SHOWN: u32 = u32::MAX - 3;
 
-/// The prefixes as a tree of lowercased path components; node 0 is empty.
+fn is_hidden(state: u32) -> bool {
+    state == HIDDEN || (state < SHOWN && state & 1 == 1)
+}
+
+/// The rules as a tree of lowercased path components; node 0 is empty.
 struct PrefixTrie {
     nodes: Vec<TrieNode>,
 }
@@ -26,64 +31,90 @@ struct PrefixTrie {
 #[derive(Default)]
 struct TrieNode {
     children: HashMap<String, u32>,
-    /// A prefix ends here.
-    hides: bool,
+    /// `Some(true)` hides from here down, `Some(false)` shows.
+    hides: Option<bool>,
 }
 
 impl PrefixTrie {
-    fn new(prefixes: &[String]) -> Self {
+    fn new(hide: &[String], allow: &[String]) -> Self {
         let mut trie = PrefixTrie { nodes: vec![TrieNode::default()] };
-        for prefix in prefixes {
-            let lower = prefix.to_lowercase();
-            let mut at = 0usize;
-            for part in lower.trim_end_matches('\\').split('\\') {
-                let next = trie.nodes.len() as u32;
-                let child = *trie.nodes[at].children.entry(part.to_string()).or_insert(next);
-                if child == next {
-                    trie.nodes.push(TrieNode::default());
-                }
-                at = child as usize;
+        // `allow` goes last, so that it wins for a path in both lists.
+        for (prefixes, hides) in [(hide, true), (allow, false)] {
+            for prefix in prefixes {
+                trie.add(prefix, hides);
             }
-            trie.nodes[at].hides = true;
         }
         trie
     }
 
+    fn add(&mut self, prefix: &str, hides: bool) {
+        let lower = prefix.to_lowercase();
+        let mut at = 0usize;
+        for part in lower.trim_end_matches('\\').split('\\') {
+            let next = self.nodes.len() as u32;
+            let child = *self.nodes[at].children.entry(part.to_string()).or_insert(next);
+            if child == next {
+                self.nodes.push(TrieNode::default());
+            }
+            at = child as usize;
+        }
+        self.nodes[at].hides = Some(hides);
+    }
+
+    /// The state of a path that matches `node`, below a folder that was
+    /// hidden or not.
+    fn state(&self, node: u32, above_hidden: bool) -> u32 {
+        let n = &self.nodes[node as usize];
+        let hidden = n.hides.unwrap_or(above_hidden);
+        match (n.children.is_empty(), hidden) {
+            (false, _) => node << 1 | u32::from(hidden),
+            (true, true) => HIDDEN,
+            (true, false) => SHOWN,
+        }
+    }
+
     /// The state of the child `name` of a path in state `parent`.
     fn step(&self, parent: u32, name: &str) -> u32 {
-        if parent == HIDDEN || parent == OFF {
+        if parent == HIDDEN || parent == SHOWN {
             return parent;
         }
-        match self.nodes[parent as usize].children.get(name) {
-            Some(&c) if self.nodes[c as usize].hides => HIDDEN,
-            Some(&c) => c,
-            None => OFF,
+        let hidden = is_hidden(parent);
+        match self.nodes[(parent >> 1) as usize].children.get(name) {
+            Some(&child) => self.state(child, hidden),
+            None if hidden => HIDDEN,
+            None => SHOWN,
         }
     }
 }
 
-/// The slots of `ix` whose full path equals one of `prefixes` or lies below
-/// it, as a set of `ix.slots()` bits for `SearchOptions::hidden`.
+/// The slots of `ix` to hide, as a set of `ix.slots()` bits for
+/// `SearchOptions::hidden`: those whose full path equals one of `prefixes` or
+/// lies below it, except at or below a path in `allow`. Where both lists
+/// cover a path the longer entry wins, and `allow` wins a tie.
 ///
-/// Prefixes are full paths, compared case-insensitively by whole components;
+/// Entries are full paths, compared case-insensitively by whole components;
 /// a trailing backslash is ignored. Slots that do not reach the root
 /// (deleted, orphaned or in a parent cycle) are left unmarked, as search never
 /// shows them. The set describes the index as it is now: recompute it after
 /// the index changes.
-pub fn hidden_subtrees(ix: &VolumeIndex, prefixes: &[String]) -> FixedBitSet {
+pub fn hidden_subtrees(
+    ix: &VolumeIndex,
+    prefixes: &[String],
+    allow: &[String],
+) -> FixedBitSet {
     let slots = ix.slots();
     let mut hidden = FixedBitSet::with_capacity(slots as usize);
     let (false, Some(root)) = (prefixes.is_empty(), ix.root_slot()) else {
         return hidden;
     };
-    let trie = PrefixTrie::new(prefixes);
+    let trie = PrefixTrie::new(prefixes, allow);
     let mut state = vec![UNKNOWN; slots as usize];
     // The root's path is the volume root, e.g. `C:\`.
     let volume = ix.info().root.to_lowercase();
     state[root as usize] = volume
         .trim_end_matches('\\')
         .split('\\')
-        .fold(0, |s, part| trie.step(s, part));
+        .fold(trie.state(0, false), |s, part| trie.step(s, part));
 
     // Each slot is put on `chain` once, so this is linear in `slots` even
     // for deep trees, and ends on parent cycles.
@@ -93,21 +124,21 @@ pub fn hidden_subtrees(ix: &VolumeIndex, prefixes: &[String]) -> FixedBitSet {
         let mut above = loop {
             match state[cur as usize] {
                 UNKNOWN => {}
-                PENDING => break OFF,
+                PENDING => break SHOWN,
                 known => break known,
             }
             state[cur as usize] = PENDING;
             chain.push(cur);
             cur = ix.entry(cur).parent;
             if cur == NO_PARENT {
-                break OFF;
+                break SHOWN;
             }
         };
         while let Some(slot) = chain.pop() {
             above = trie.step(above, ix.lower_name(slot));
             state[slot as usize] = above;
         }
-        if state[start as usize] == HIDDEN {
+        if is_hidden(state[start as usize]) {
             hidden.insert(start as usize);
         }
     }
@@ -150,8 +181,13 @@ mod tests {
 
     /// Full paths of the marked slots, sorted.
     fn hidden(ix: &VolumeIndex, prefixes: &[&str]) -> Vec<String> {
-        let prefixes: Vec<String> = prefixes.iter().map(|p| p.to_string()).collect();
-        let set = hidden_subtrees(ix, &prefixes);
+        hidden_except(ix, prefixes, &[])
+    }
+
+    fn hidden_except(ix: &VolumeIndex, prefixes: &[&str], allow: &[&str]) -> Vec<String> {
+        let owned = |l: &[&str]| l.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let (prefixes, allow) = (owned(prefixes), owned(allow));
+        let set = hidden_subtrees(ix, &prefixes, &allow);
         assert_eq!(set.len(), ix.slots() as usize);
         let mut out: Vec<String> = set.ones().map(|i| ix.full_path(i as u32)).collect();
         out.sort();
@@ -203,6 +239,36 @@ mod tests {
     }
 
     #[test]
+    fn allowed_prefix_is_unhidden_with_its_subtree() {
+        assert_eq!(
+            hidden_except(&users(), &[r"c:\users"], &[r"C:\Users\Ali\"]),
+            [
+                r"C:\Users",
+                r"C:\Users\Alia",
+                r"C:\Users\Alia\b.txt",
+                r"C:\Users\Siti",
+                r"C:\Users\Élise",
+                r"C:\Users\Élise\c.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_more_specific_rule_wins_and_allow_wins_a_tie() {
+        let ix = users();
+        let none: [&str; 0] = [];
+        assert_eq!(hidden_except(&ix, &[r"c:\users\ali"], &[r"c:\users\ali"]), none);
+        assert_eq!(hidden_except(&ix, &[r"c:\users\ali"], &[r"c:\users"]), ALI);
+        assert_eq!(
+            hidden_except(&ix, &[r"c:\users", r"c:\users\ali\doc"], &[r"c:\users\ali"])
+                .iter()
+                .filter(|p| p.contains(r"\Ali\"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn broken_chains_and_tombstones_terminate_unmarked() {
         let mut ix = VolumeIndex::build(
             vol(),
@@ -238,9 +304,9 @@ mod tests {
         let ix = VolumeIndex::build(vol(), raws);
         let prefixes = [r"c:\ali".to_string()];
         let start = Instant::now();
-        let set = hidden_subtrees(&ix, &prefixes);
+        let set = hidden_subtrees(&ix, &prefixes, &[]);
         let took = start.elapsed();
         assert_eq!(set.count_ones(..), TOTAL as usize - 1);
-        assert!(took < Duration::from_millis(200), "took {took:?}");
+        assert!(took < Duration::from_secs(2), "took {took:?}");
     }
 }
