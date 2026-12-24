@@ -26,6 +26,7 @@
 //! index, so the caller builds them after loading, from
 //! [`LoadedVolume::index`].
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -131,9 +132,10 @@ pub fn load_volume(
 }
 
 /// Test-only override of the volumes: folders separated as in `PATH`. When
-/// set and not empty, [`load_all`] indexes these folders instead of the
-/// mounted volumes, always by walking them (slow mode), so tests never touch
-/// a real volume. It is not a user setting.
+/// set, [`load_all`] indexes these folders instead of the mounted volumes,
+/// always by walking them (slow mode), so tests never touch a real volume.
+/// Empty entries are ignored; set but naming no folder, it loads nothing and
+/// reports an error, never the real volumes. It is not a user setting.
 pub const ROOTS_ENV: &str = "CARI_ROOTS";
 
 /// Loads every mounted volume in parallel, or the folders in
@@ -144,13 +146,29 @@ pub fn load_all(force_rescan: bool) -> (Vec<LoadedVolume>, Vec<(String, LoadErro
         Ok(dir) => dir,
         Err(e) => return (Vec::new(), vec![("data folder".to_string(), e.into())]),
     };
-    match std::env::var_os(ROOTS_ENV).filter(|r| !r.is_empty()) {
-        Some(roots) => {
-            let roots: Vec<PathBuf> = std::env::split_paths(&roots).collect();
-            load_roots_in(&dir, &roots, force_rescan)
-        }
-        None => load_all_in(&dir, force_rescan),
+    load_all_with(&dir, std::env::var_os(ROOTS_ENV), force_rescan)
+}
+
+/// [`load_all`] with index files in `data_dir` and `roots_env` as the value
+/// of [`ROOTS_ENV`].
+fn load_all_with(
+    data_dir: &Path,
+    roots_env: Option<OsString>,
+    force_rescan: bool,
+) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
+    match roots_env {
+        Some(env) => load_roots_in(data_dir, &roots_from(&env), force_rescan),
+        None => load_all_in(data_dir, force_rescan),
     }
+}
+
+/// The folders named in a [`ROOTS_ENV`] value, without empty or blank
+/// entries (`"X;"` splits into `X` and an empty path, which would resolve
+/// to the current drive's root).
+fn roots_from(env: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(env)
+        .filter(|p| !p.to_string_lossy().trim().is_empty())
+        .collect()
 }
 
 /// [`load_all`] with index files in `data_dir`, for the mounted volumes.
@@ -172,8 +190,21 @@ pub fn load_roots_in(
     roots: &[PathBuf],
     force_rescan: bool,
 ) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
-    let volumes: Vec<VolumeDesc> = roots.iter().map(|r| folder_desc(r)).collect();
-    load_each(data_dir, &volumes, false, force_rescan)
+    if roots.is_empty() {
+        let e = io::Error::new(io::ErrorKind::InvalidInput, "names no folder");
+        return (Vec::new(), vec![(ROOTS_ENV.to_string(), e.into())]);
+    }
+    let mut volumes = Vec::new();
+    let mut bad = Vec::new();
+    for r in roots {
+        match folder_desc(r) {
+            Ok(d) => volumes.push(d),
+            Err(e) => bad.push((r.display().to_string(), e.into())),
+        }
+    }
+    let (loaded, mut errors) = load_each(data_dir, &volumes, false, force_rescan);
+    errors.append(&mut bad);
+    (loaded, errors)
 }
 
 fn load_each(
@@ -202,12 +233,16 @@ fn load_each(
 
 /// A folder described as a volume: its absolute path with a trailing
 /// backslash is the root, and the serial (which names the index file) is a
-/// hash of that path, ignoring case.
-fn folder_desc(folder: &Path) -> VolumeDesc {
-    let mut root = std::path::absolute(folder)
-        .unwrap_or_else(|_| folder.to_path_buf())
-        .display()
-        .to_string();
+/// hash of that path, ignoring case. An error when the path cannot be made
+/// absolute (an empty path, for one).
+fn folder_desc(folder: &Path) -> io::Result<VolumeDesc> {
+    if folder.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty folder path",
+        ));
+    }
+    let mut root = std::path::absolute(folder)?.display().to_string();
     if !root.ends_with('\\') {
         root.push('\\');
     }
@@ -215,13 +250,13 @@ fn folder_desc(folder: &Path) -> VolumeDesc {
     let serial = root.to_lowercase().bytes().fold(0x811C_9DC5_u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
     });
-    VolumeDesc {
+    Ok(VolumeDesc {
         guid_path: root.clone(),
         mount_points: vec![root],
         serial,
         fs_name: "folder".into(),
         removable: false,
-    }
+    })
 }
 
 fn load_volume_in(
@@ -1070,12 +1105,69 @@ mod tests {
 
     #[test]
     fn folder_root_ends_in_a_backslash_and_its_serial_ignores_case() {
-        let a = folder_desc(Path::new(r"C:\Data\Uji"));
+        let a = folder_desc(Path::new(r"C:\Data\Uji")).unwrap();
         assert_eq!(volume_root(&a), r"C:\Data\Uji\");
         assert_eq!(a.fs_name, "folder");
-        let b = folder_desc(Path::new(r"c:\data\uji\"));
+        let b = folder_desc(Path::new(r"c:\data\uji\")).unwrap();
         assert_eq!(a.serial, b.serial);
-        assert_ne!(a.serial, folder_desc(Path::new(r"C:\Data\Lain")).serial);
+        assert_ne!(
+            a.serial,
+            folder_desc(Path::new(r"C:\Data\Lain")).unwrap().serial
+        );
+    }
+
+    #[test]
+    fn empty_roots_entries_are_dropped() {
+        let t = Temp::new("roots-empty-entries");
+        let tmp = t.0.display().to_string();
+        for env in [
+            format!("{tmp};"),
+            format!(";{tmp}"),
+            format!("{tmp};;{tmp}"),
+        ] {
+            let roots = roots_from(std::ffi::OsStr::new(&env));
+            assert!(!roots.is_empty(), "{env}");
+            assert!(roots.iter().all(|r| *r == t.0), "{env}: {roots:?}");
+        }
+        assert!(roots_from(std::ffi::OsStr::new("")).is_empty());
+        assert!(roots_from(std::ffi::OsStr::new(";;")).is_empty());
+    }
+
+    #[test]
+    fn trailing_separator_walks_only_the_given_folder() {
+        let t = Temp::new("roots-trailing");
+        let tree = t.0.join("pokok");
+        std::fs::create_dir_all(&tree).unwrap();
+        let data = t.0.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let env = format!("{};", tree.display());
+
+        let (loaded, errors) = load_all_with(&data, Some(env.into()), false);
+        assert!(errors.is_empty(), "{errors:?}");
+        let roots: Vec<&str> = loaded
+            .iter()
+            .map(|v| v.index.info().root.as_str())
+            .collect();
+        assert_eq!(roots, [format!("{}\\", tree.display())]);
+    }
+
+    #[test]
+    fn set_but_empty_roots_load_nothing_and_never_the_real_volumes() {
+        let t = Temp::new("roots-blank");
+        for env in ["", ";", " ;;"] {
+            let (loaded, errors) = load_all_with(&t.0, Some(env.into()), false);
+            // The real volumes would load at least the system drive.
+            assert!(loaded.is_empty(), "{env:?}");
+            assert_eq!(errors.len(), 1, "{env:?}");
+            assert_eq!(errors[0].0, ROOTS_ENV);
+        }
+        // No index file was written for any volume.
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn folder_desc_refuses_an_empty_path() {
+        assert!(folder_desc(Path::new("")).is_err());
     }
 
     #[test]

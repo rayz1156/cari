@@ -74,16 +74,41 @@ pub fn err_line(line: &str) {
 }
 
 /// `t(lang, m)` with each `(placeholder, value)` substituted; placeholders
-/// are named without braces.
+/// are named without braces. One pass over the template: text inside a
+/// value is never substituted, and unknown placeholders stay as written.
 pub fn msg(lang: Lang, m: Msg, args: &[(&str, &str)]) -> String {
-    args.iter().fold(t(lang, m).to_string(), |s, (k, v)| {
-        s.replace(&format!("{{{k}}}"), v)
-    })
+    let mut rest = t(lang, m);
+    let mut out = String::with_capacity(rest.len());
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let value = after.find('}').and_then(|close| {
+            let name = &after[..close];
+            let (_, v) = args.iter().find(|(k, _)| *k == name)?;
+            Some((*v, close))
+        });
+        match value {
+            Some((v, close)) => {
+                out.push_str(v);
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A FILETIME as RFC 3339 UTC to the second, e.g. `2026-12-24T08:30:00Z`.
-/// `None` past the year 9999, which RFC 3339 cannot write.
+/// `None` for zero or less (the time is unknown) and past the year 9999,
+/// which RFC 3339 cannot write.
 pub fn rfc3339(filetime: i64) -> Option<String> {
+    if filetime <= 0 {
+        return None;
+    }
     let secs = filetime.div_euclid(TICKS_PER_SEC) - FILETIME_TO_UNIX_SECS;
     let nanos = filetime.rem_euclid(TICKS_PER_SEC) * 100;
     let nanos = u32::try_from(nanos).ok()?;
@@ -249,8 +274,24 @@ mod tests {
         let unix = 1_798_101_000_i64;
         let ft = (unix + FILETIME_TO_UNIX_SECS) * TICKS_PER_SEC + 1234;
         assert_eq!(rfc3339(ft).as_deref(), Some("2026-12-24T08:30:00Z"));
-        assert_eq!(rfc3339(0).as_deref(), Some("1601-01-01T00:00:00Z"));
+        // Zero or negative: the time is unknown.
+        assert_eq!(rfc3339(0), None);
+        assert_eq!(rfc3339(-5), None);
+        assert_eq!(rfc3339(1).as_deref(), Some("1601-01-01T00:00:00Z"));
         assert_eq!(rfc3339(i64::MAX), None);
+    }
+
+    #[test]
+    fn placeholders_in_values_are_not_substituted_again() {
+        let s = msg(
+            Lang::En,
+            Msg::Warning,
+            &[("root", r"C:\{detail}\"), ("detail", "{root} gone")],
+        );
+        assert_eq!(s, r"C:\{detail}\: warning: {root} gone");
+        // Unknown placeholders and stray braces stay as they are.
+        let s = msg(Lang::En, Msg::ErrOutput, &[("root", "x")]);
+        assert_eq!(s, "Could not write the results: {detail}");
     }
 
     #[test]

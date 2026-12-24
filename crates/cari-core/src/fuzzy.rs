@@ -17,13 +17,15 @@ const MIN_TERM: usize = 3;
 /// differ only in case are listed once. An extension on `term` is ignored.
 ///
 /// `hidden` is `SearchOptions::hidden`: `hidden[i]` belongs to `indexes[i]`
-/// and a missing entry hides nothing. Otherwise considers the entries `search`
-/// shows by default.
+/// and a missing entry hides nothing. `show_system` is
+/// `SearchOptions::show_system`. Otherwise considers the entries `search`
+/// shows.
 pub fn suggest(
     indexes: &[&VolumeIndex],
     term: &str,
     max: usize,
     hidden: &[Option<&FixedBitSet>],
+    show_system: bool,
 ) -> Vec<String> {
     let term = term.to_lowercase();
     let term: Vec<char> = stem(&term).chars().collect();
@@ -45,7 +47,7 @@ pub fn suggest(
                 }
                 let lower = ix.lower_name(idx);
                 let dist = scratch.distance(&term, stem(lower))?;
-                is_visible(ix, idx, root, hidden, false).then(|| (dist, lower, ix.name(idx)))
+                is_visible(ix, idx, root, hidden, show_system).then(|| (dist, lower, ix.name(idx)))
             },
         )
         .flatten_iter());
@@ -145,58 +147,58 @@ mod tests {
     #[test]
     fn finds_near_miss() {
         let ix = index(&["laporan.pdf", "gambar.png"]);
-        assert_eq!(suggest(&[&ix], "lapran", 5, &[]), ["laporan.pdf"]);
-        assert_eq!(suggest(&[&ix], "LAPRAN", 5, &[]), ["laporan.pdf"]);
+        assert_eq!(suggest(&[&ix], "lapran", 5, &[], false), ["laporan.pdf"]);
+        assert_eq!(suggest(&[&ix], "LAPRAN", 5, &[], false), ["laporan.pdf"]);
     }
 
     #[test]
     fn short_term_and_zero_max_give_nothing() {
         let ix = index(&["ab.txt", "abc.txt"]);
-        assert!(suggest(&[&ix], "ab", 5, &[]).is_empty());
-        assert!(suggest(&[&ix], "abc", 0, &[]).is_empty());
+        assert!(suggest(&[&ix], "ab", 5, &[], false).is_empty());
+        assert!(suggest(&[&ix], "abc", 0, &[], false).is_empty());
         // Three bytes but one char: still too short.
-        assert!(suggest(&[&index(&["报.txt"])], "报", 5, &[]).is_empty());
+        assert!(suggest(&[&index(&["报.txt"])], "报", 5, &[], false).is_empty());
     }
 
     #[test]
     fn distance_limit_is_two() {
         let ix = index(&["laporan.pdf"]);
-        assert_eq!(suggest(&[&ix], "lapor", 5, &[]), ["laporan.pdf"]);
-        assert!(suggest(&[&ix], "lapo", 5, &[]).is_empty());
-        assert!(suggest(&[&ix], "laporanxyz", 5, &[]).is_empty());
-        assert!(suggest(&[&ix], "lxpxrxn", 5, &[]).is_empty());
+        assert_eq!(suggest(&[&ix], "lapor", 5, &[], false), ["laporan.pdf"]);
+        assert!(suggest(&[&ix], "lapo", 5, &[], false).is_empty());
+        assert!(suggest(&[&ix], "laporanxyz", 5, &[], false).is_empty());
+        assert!(suggest(&[&ix], "lxpxrxn", 5, &[], false).is_empty());
     }
 
     #[test]
     fn transposition_counts_once() {
         let ix = index(&["laporan.pdf"]);
-        assert_eq!(suggest(&[&ix], "lpaoran", 5, &[]), ["laporan.pdf"]);
+        assert_eq!(suggest(&[&ix], "lpaoran", 5, &[], false), ["laporan.pdf"]);
         // Two swaps are distance 2; plain Levenshtein would make this 4.
-        assert_eq!(suggest(&[&ix], "lpaoarn", 5, &[]), ["laporan.pdf"]);
+        assert_eq!(suggest(&[&ix], "lpaoarn", 5, &[], false), ["laporan.pdf"]);
     }
 
     #[test]
     fn ordered_by_distance_then_name_and_capped() {
         let ix = index(&["kertas2.txt", "kerta.txt", "Zertas.txt", "kertas.txt", "Bertas.txt"]);
         let all = ["kertas.txt", "Bertas.txt", "kerta.txt", "kertas2.txt", "Zertas.txt"];
-        assert_eq!(suggest(&[&ix], "kertas", 10, &[]), all);
-        assert_eq!(suggest(&[&ix], "kertas", 2, &[]), all[..2]);
+        assert_eq!(suggest(&[&ix], "kertas", 10, &[], false), all);
+        assert_eq!(suggest(&[&ix], "kertas", 2, &[], false), all[..2]);
     }
 
     #[test]
     fn stem_is_name_without_last_extension() {
         let ix = index(&["arkib.tar.gz", ".gitignore", "tanpaext"]);
-        assert_eq!(suggest(&[&ix], "arkib.tar.zip", 5, &[]), ["arkib.tar.gz"]);
-        assert_eq!(suggest(&[&ix], ".gitignor", 5, &[]), [".gitignore"]);
-        assert_eq!(suggest(&[&ix], "tanpaex", 5, &[]), ["tanpaext"]);
+        assert_eq!(suggest(&[&ix], "arkib.tar.zip", 5, &[], false), ["arkib.tar.gz"]);
+        assert_eq!(suggest(&[&ix], ".gitignor", 5, &[], false), [".gitignore"]);
+        assert_eq!(suggest(&[&ix], "tanpaex", 5, &[], false), ["tanpaext"]);
     }
 
     #[test]
     fn non_ascii_is_compared_by_char() {
         let ix = index(&["Ñandú.txt", "报告书.docx"]);
-        assert_eq!(suggest(&[&ix], "nandu", 5, &[]), ["Ñandú.txt"]);
-        assert_eq!(suggest(&[&ix], "ÑANDÚ", 5, &[]), ["Ñandú.txt"]);
-        assert_eq!(suggest(&[&ix], "报告画", 5, &[]), ["报告书.docx"]);
+        assert_eq!(suggest(&[&ix], "nandu", 5, &[], false), ["Ñandú.txt"]);
+        assert_eq!(suggest(&[&ix], "ÑANDÚ", 5, &[], false), ["Ñandú.txt"]);
+        assert_eq!(suggest(&[&ix], "报告画", 5, &[], false), ["报告书.docx"]);
     }
 
     #[test]
@@ -211,8 +213,8 @@ mod tests {
             raw(42, 31, "lain.pdf", false),
         ]);
         let b = index(&["Laporan.pdf"]);
-        assert_eq!(suggest(&[&a, &b], "laporn", 5, &[]), ["Laporan.pdf"]);
-        assert_eq!(suggest(&[&a, &b], "lainn", 5, &[]), ["lain.pdf"]);
+        assert_eq!(suggest(&[&a, &b], "laporn", 5, &[], false), ["Laporan.pdf"]);
+        assert_eq!(suggest(&[&a, &b], "lainn", 5, &[], false), ["lain.pdf"]);
     }
 
     #[test]
@@ -231,7 +233,12 @@ mod tests {
         ]);
         ix.remove_frn(101);
         // `$` hides a name at the root only.
-        assert_eq!(suggest(&[&ix], "rahsia", 10, &[]), ["rahsia5.txt", "$rahsia9"]);
+        assert_eq!(suggest(&[&ix], "rahsia", 10, &[], false), ["rahsia5.txt", "$rahsia9"]);
+        // With system entries shown (`--sistem`), as `search` shows them.
+        assert_eq!(
+            suggest(&[&ix], "rahsia", 10, &[], true),
+            ["$rahsia", "rahsia3.txt", "rahsia5.txt", "$rahsia9"]
+        );
         assert_eq!(ix.full_path(ix.find(106)[0]), r"C:\Dalam\$rahsia9");
     }
 
@@ -251,18 +258,18 @@ mod tests {
         }
         // The second volume has no entry, so nothing of it is hidden.
         let hidden = [Some(&bits)];
-        assert_eq!(suggest(&[&a, &b], "rahsia", 10, &hidden), ["rahsia2.txt", "rahsia3.txt"]);
+        assert_eq!(suggest(&[&a, &b], "rahsia", 10, &hidden, false), ["rahsia2.txt", "rahsia3.txt"]);
         let hidden = [None, Some(&bits)];
-        assert_eq!(suggest(&[&b, &a], "rahsia", 10, &hidden), ["rahsia2.txt", "rahsia3.txt"]);
+        assert_eq!(suggest(&[&b, &a], "rahsia", 10, &hidden, false), ["rahsia2.txt", "rahsia3.txt"]);
     }
 
     #[test]
     fn extension_of_term_is_ignored() {
         let ix = index(&["laporan.pdf", ".gitignore"]);
-        assert_eq!(suggest(&[&ix], "lapran.pdf", 5, &[]), ["laporan.pdf"]);
-        assert_eq!(suggest(&[&ix], "LAPRAN.DOCX", 5, &[]), ["laporan.pdf"]);
-        assert_eq!(suggest(&[&ix], ".gitignor", 5, &[]), [".gitignore"]);
+        assert_eq!(suggest(&[&ix], "lapran.pdf", 5, &[], false), ["laporan.pdf"]);
+        assert_eq!(suggest(&[&ix], "LAPRAN.DOCX", 5, &[], false), ["laporan.pdf"]);
+        assert_eq!(suggest(&[&ix], ".gitignor", 5, &[], false), [".gitignore"]);
         // Too short once the extension is gone.
-        assert!(suggest(&[&index(&["abc.txt"])], "ab.txt", 5, &[]).is_empty());
+        assert!(suggest(&[&index(&["abc.txt"])], "ab.txt", 5, &[], false).is_empty());
     }
 }

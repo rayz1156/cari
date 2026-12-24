@@ -180,7 +180,7 @@ mod app {
             if result.total == 0
                 && let Some(term) = suggestion_term(&q)
             {
-                let names = suggest(&indexes, &term, MAX_SUGGESTIONS, &hidden_refs);
+                let names = suggest(&indexes, &term, MAX_SUGGESTIONS, &hidden_refs, args.system);
                 for line in output::suggestions(lang, &names) {
                     err_line(&line);
                 }

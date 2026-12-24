@@ -322,3 +322,54 @@ fn closed_stdout_does_not_panic() {
     assert!(!err.contains("panicked"), "{err}");
     assert_eq!(status.code(), Some(0), "{err}");
 }
+
+#[test]
+fn other_users_recycle_bin_is_hidden_unless_semua() {
+    let f = Fixture::new("privacy");
+    // Not a real account: real SIDs have large random sub-authorities.
+    let bin = f.root.0.join("$Recycle.Bin").join("S-1-5-21-1-2-3-1001");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("rahsia.txt"), b"x").unwrap();
+
+    let o = f.run("en", &["cari", "rahsia"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stdout(&o).is_empty(), "{}", stdout(&o));
+    // Not leaked through "did you mean" either.
+    assert!(!stderr(&o).contains("rahsia.txt"), "{}", stderr(&o));
+
+    let o = f.run("en", &["cari", "rahsia", "--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(stdout(&o).lines().count(), 0, "{}", stdout(&o));
+
+    for flag in ["--semua", "--all"] {
+        let o = f.run("en", &["cari", "rahsia", flag, "--json"]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        assert_eq!(
+            names(&json_lines(&o)),
+            BTreeSet::from(["rahsia.txt".to_string()])
+        );
+    }
+}
+
+#[test]
+fn system_files_are_suggested_only_with_sistem() {
+    let f = Fixture::new("system");
+    let file = f.root.0.join("failsistem.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let ok = Command::new("attrib")
+        .arg("+s")
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+
+    let o = f.run("en", &["cari", "failsistemm"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(!stderr(&o).contains("failsistem.txt"), "{}", stderr(&o));
+
+    let o = f.run("en", &["cari", "failsistemm", "--sistem"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("  failsistem.txt"), "{}", stderr(&o));
+    let o = f.run("en", &["cari", "failsistem", "--system"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
