@@ -71,9 +71,10 @@ pub fn other_profile_dirs(current_sid: &str) -> Vec<String> {
 }
 
 /// What to hide from the user `current_sid` on the volume mounted at `root`
-/// (e.g. `C:\`): every other folder in `<root>Users` and profile elsewhere on
-/// the volume, other users' recycle bins, `System Volume Information` and the
-/// offline files cache. The user's own profile and bin are never hidden.
+/// (e.g. `C:\`): other users' profiles and recycle bins,
+/// `System Volume Information` and the offline files cache. On the system
+/// drive every other folder in `<root>Users` is hidden too. The user's own
+/// profile and bin are never hidden.
 ///
 /// Reads the registry and lists two folders, so call it once per volume, not
 /// per search. A folder that exists but cannot be listed is hidden whole.
@@ -91,6 +92,7 @@ pub fn default_hidden_prefixes(root: &str, current_sid: &str) -> HiddenPaths {
         users: list(&Path::new(root).join("Users")),
         own_profile,
         enumeration_failed: !complete,
+        system_drive: system_drive(),
     };
     hidden_prefixes_from(root, current_sid, &machine)
 }
@@ -184,6 +186,8 @@ struct Machine {
     users: Listing,
     /// Enumerating ProfileList failed, partly or wholly.
     enumeration_failed: bool,
+    /// The drive Windows is on, e.g. `C:`; `None` if unknown.
+    system_drive: Option<String>,
     /// The profile folder of `current_sid`, if known without ProfileList.
     own_profile: Option<String>,
 }
@@ -213,6 +217,16 @@ fn long_path(_path: &str) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn system_drive() -> Option<String> {
+    sys::system_drive()
+}
+
+#[cfg(not(windows))]
+fn system_drive() -> Option<String> {
+    None
+}
+
 /// `default_hidden_prefixes` for what was read from the machine.
 fn hidden_prefixes_from(root: &str, current_sid: &str, machine: &Machine) -> HiddenPaths {
     let profiles = &machine.profiles;
@@ -238,17 +252,25 @@ fn hidden_prefixes_from(root: &str, current_sid: &str, machine: &Machine) -> Hid
             .filter(|sid| !sid.eq_ignore_ascii_case(current_sid))
             .map(|sid| format!("{bins}\\{sid}")),
     );
-    // Also covers leftover folders of deleted accounts and users whose
-    // ProfileList entry is missing or unreadable.
-    hide.extend(
-        machine
-            .users
-            .names()
-            .iter()
-            .map(|name| name.to_lowercase())
-            .filter(|name| !SHARED_USERS_FOLDERS.contains(&name.as_str()))
-            .map(|name| format!("{users}\\{name}")),
-    );
+    // On the system drive `Users` holds profiles, so this also covers
+    // leftover folders of deleted accounts and users whose ProfileList entry
+    // is missing or unreadable. Elsewhere it may hold anyone's files. An
+    // unknown system drive counts as this one.
+    let on_system_drive = machine
+        .system_drive
+        .as_deref()
+        .is_none_or(|drive| folded(drive) == root);
+    if on_system_drive {
+        hide.extend(
+            machine
+                .users
+                .names()
+                .iter()
+                .map(|name| name.to_lowercase())
+                .filter(|name| !SHARED_USERS_FOLDERS.contains(&name.as_str()))
+                .map(|name| format!("{users}\\{name}")),
+        );
+    }
     hide.push(format!("{root}\\system volume information"));
     hide.push(format!("{root}\\windows\\csc"));
 
@@ -264,7 +286,7 @@ fn hidden_prefixes_from(root: &str, current_sid: &str, machine: &Machine) -> Hid
     if matches!(machine.recycle_bins, Listing::Unreadable) {
         hide.push(bins);
     }
-    if matches!(machine.users, Listing::Unreadable) {
+    if on_system_drive && matches!(machine.users, Listing::Unreadable) {
         allow.extend(SHARED_USERS_FOLDERS.map(|name| format!("{users}\\{name}")));
         hide.push(users);
     }
@@ -307,6 +329,20 @@ fn lang_from(env: Option<&str>, langid: u16) -> Lang {
 /// Safe wrappers around the Win32 calls.
 #[cfg(windows)]
 mod sys {
+    /// The drive of the Windows directory, e.g. `C:`.
+    pub(crate) fn system_drive() -> Option<String> {
+        let mut buf = [0u16; 260];
+        // SAFETY: `buf.len()` is the capacity of `buf`.
+        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let dir = buf.get(..len)?;
+        match dir {
+            [letter, colon, ..] if *colon == u16::from(b':') => {
+                Some(String::from_utf16_lossy(&[*letter, *colon]))
+            }
+            _ => None,
+        }
+    }
+
     /// The path with 8.3 names expanded; `None` if Windows cannot resolve it.
     pub(crate) fn long_path(path: &str) -> Option<String> {
         let path = wide(path);
@@ -340,6 +376,7 @@ mod sys {
         GetTokenInformation, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
         RegOpenKeyExW,
@@ -725,6 +762,45 @@ mod tests {
         let m = Machine { recycle_bins: Listing::Unreadable, ..Machine::default() };
         let out = hidden_prefixes_from("C:\\", "", &m);
         assert!(out.allow.is_empty(), "{:?}", out.allow);
+    }
+
+    #[test]
+    fn users_folders_are_hidden_only_on_the_system_drive() {
+        let on = |root: &str, users: Listing| {
+            let m = Machine {
+                users,
+                system_drive: Some("C:".to_string()),
+                ..machine(profiles(&[(ME, r"c:\users\ali"), (OTHER, r"d:\users\abu")]))
+            };
+            hidden_prefixes_from(root, ME, &m)
+        };
+        let users = || listed(&["Ali", "Abu", "Projek"]);
+        assert!(on("c:\\", users()).hide.contains(&r"c:\users\projek".to_string()));
+        assert_eq!(
+            on("D:\\", users()).hide,
+            [
+                r"d:\$recycle.bin\s-1-5-21-1-2-3-1002",
+                r"d:\system volume information",
+                r"d:\users\abu",
+                r"d:\windows\csc",
+            ]
+        );
+        // A folder mounted on the system drive is another volume.
+        let mounted = on("C:\\mnt\\data\\", users()).hide;
+        assert!(!mounted.iter().any(|p| p.contains(r"\users\")), "{mounted:?}");
+
+        assert!(on("C:\\", Listing::Unreadable).hide.contains(&r"c:\users".to_string()));
+        let data = on("D:\\", Listing::Unreadable);
+        assert!(!data.hide.contains(&r"d:\users".to_string()), "{data:?}");
+        assert!(!data.allow.iter().any(|p| p.ends_with("public")), "{data:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_drive_is_found() {
+        let drive = sys::system_drive().expect("system drive");
+        let env = std::env::var("SystemDrive").expect("SystemDrive");
+        assert!(drive.eq_ignore_ascii_case(&env), "{drive}");
     }
 
     #[test]
