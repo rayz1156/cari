@@ -1,6 +1,11 @@
 //! Windows-specific helpers: elevation, user profiles, UI language.
 
+use std::path::Path;
+
 use cari_core::i18n::Lang;
+
+/// Children of `Users` that belong to no single user.
+const SHARED_USERS_FOLDERS: [&str; 4] = ["public", "default", "default user", "all users"];
 
 /// Primary language id of Malay, in any country.
 const LANG_MALAY: u16 = 0x3E;
@@ -50,9 +55,24 @@ pub fn other_profile_dirs(current_sid: &str) -> Vec<String> {
 /// The folders to hide from the user `current_sid` on the volume mounted at
 /// `root` (e.g. `C:\`), for `cari_core::privacy::hidden_subtrees`: other
 /// users' profiles and recycle bins, `System Volume Information` and the
-/// offline files cache.
+/// offline files cache. Reads the registry and lists two folders, so call it
+/// once per volume, not per search.
+///
+/// If ProfileList cannot be read or does not know `current_sid`, every folder
+/// in `<root>Users` is hidden except the shared ones and the user's own.
 pub fn default_hidden_prefixes(root: &str, current_sid: &str) -> Vec<String> {
-    hidden_prefixes_from(root, current_sid, &profile_list())
+    // USERPROFILE describes this process, so it says nothing about the
+    // folder of any other SID.
+    let is_me = current_user_sid().is_ok_and(|me| me.eq_ignore_ascii_case(current_sid));
+    let machine = Machine {
+        profiles: profile_list(),
+        recycle_bins: child_names(&Path::new(root).join("$Recycle.Bin")),
+        users: child_names(&Path::new(root).join("Users")),
+        own_profile: std::env::var_os("USERPROFILE")
+            .filter(|_| is_me)
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+    hidden_prefixes_from(root, current_sid, &machine)
 }
 
 /// Whether the ProfileList key `key` belongs to `sid`. Windows renames the
@@ -90,22 +110,66 @@ fn other_dirs(current_sid: &str, profiles: &[(String, String)]) -> Vec<String> {
     dirs
 }
 
-/// `default_hidden_prefixes` for a given `(SID, profile folder)` list.
+/// The names in `dir`; empty if it cannot be listed. Listing `$Recycle.Bin`
+/// works without elevation, although opening other users' bins does not.
+fn child_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// What `default_hidden_prefixes` reads from the machine.
+#[derive(Default)]
+struct Machine {
+    /// `(SID, profile folder)` from ProfileList.
+    profiles: Vec<(String, String)>,
+    /// Names of the folders in `<root>$Recycle.Bin`.
+    recycle_bins: Vec<String>,
+    /// Names of the children of `<root>Users`.
+    users: Vec<String>,
+    /// The profile folder of `current_sid`, if known without ProfileList.
+    own_profile: Option<String>,
+}
+
+/// `default_hidden_prefixes` for what was read from the machine.
 fn hidden_prefixes_from(
     root: &str,
     current_sid: &str,
-    profiles: &[(String, String)],
+    machine: &Machine,
 ) -> Vec<String> {
+    let profiles = &machine.profiles;
     let root = folded(root);
     let under_root = format!("{root}\\");
     let mut out = other_dirs(current_sid, profiles);
     out.retain(|dir| dir.starts_with(&under_root));
+    // ProfileList names the known accounts; the listing also finds the bins
+    // of deleted ones.
+    let known = profiles.iter().map(|(key, _)| key_sid(key));
+    let listed = machine.recycle_bins.iter().map(|name| name.to_lowercase());
     out.extend(
-        profiles
-            .iter()
-            .filter(|(key, _)| !is_same_user(key, current_sid))
-            .map(|(key, _)| format!("{root}\\$recycle.bin\\{}", key_sid(key))),
+        known
+            .chain(listed)
+            .filter(|sid| !sid.eq_ignore_ascii_case(current_sid))
+            .map(|sid| format!("{root}\\$recycle.bin\\{sid}")),
     );
+    // Without the current user's entry ProfileList cannot be trusted to name
+    // the others, so fail closed.
+    if !profiles.iter().any(|(key, _)| is_same_user(key, current_sid)) {
+        let own = machine.own_profile.as_deref().map(folded);
+        out.extend(
+            machine
+                .users
+                .iter()
+                .map(|name| name.to_lowercase())
+                .filter(|name| !SHARED_USERS_FOLDERS.contains(&name.as_str()))
+                .map(|name| format!("{root}\\users\\{name}")),
+        );
+        out.retain(|dir| Some(dir) != own.as_ref());
+    }
     out.push(format!("{root}\\system volume information"));
     out.push(format!("{root}\\windows\\csc"));
     out.sort_unstable();
@@ -376,7 +440,7 @@ mod tests {
             ("S-1-5-21-1-2-3-1004", ""),
         ]);
         assert_eq!(
-            hidden_prefixes_from("C:\\", ME, &list),
+            hidden_prefixes_from("C:\\", ME, &machine(list)),
             [
                 r"c:\$recycle.bin\s-1-5-21-1-2-3-1002",
                 r"c:\$recycle.bin\s-1-5-21-1-2-3-1003",
@@ -398,7 +462,7 @@ mod tests {
             (&bak, r"c:\users\ali"),
             (OTHER, r"c:\users\temp"),
         ]);
-        let out = hidden_prefixes_from("C:\\", &ME.to_lowercase(), &list);
+        let out = hidden_prefixes_from("C:\\", &ME.to_lowercase(), &machine(list));
         assert_eq!(
             out,
             [
@@ -407,6 +471,104 @@ mod tests {
                 r"c:\windows\csc",
             ]
         );
+    }
+
+    fn machine(profiles: Vec<(String, String)>) -> Machine {
+        Machine { profiles, ..Machine::default() }
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn recycle_bins_of_deleted_accounts_are_hidden() {
+        let m = Machine {
+            recycle_bins: names(&[ME, OTHER, "S-1-5-21-9-9-9-500"]),
+            ..machine(profiles(&[(ME, r"c:\users\ali"), (OTHER, r"c:\users\abu")]))
+        };
+        assert_eq!(
+            hidden_prefixes_from("C:\\", &ME.to_lowercase(), &m),
+            [
+                r"c:\$recycle.bin\s-1-5-21-1-2-3-1002",
+                r"c:\$recycle.bin\s-1-5-21-9-9-9-500",
+                r"c:\system volume information",
+                r"c:\users\abu",
+                r"c:\windows\csc",
+            ]
+        );
+    }
+
+    const USERS: [&str; 7] =
+        ["Ali", "Élise", "Public", "Default", "Default User", "All Users", "Siti"];
+
+    #[test]
+    fn users_folder_is_not_listed_while_profile_list_works() {
+        let m = Machine {
+            users: names(&USERS),
+            own_profile: Some(r"C:\Users\Ali".to_string()),
+            ..machine(profiles(&[(ME, r"c:\users\ali")]))
+        };
+        assert_eq!(
+            hidden_prefixes_from("C:\\", ME, &m),
+            [r"c:\system volume information", r"c:\windows\csc"]
+        );
+    }
+
+    #[test]
+    fn without_profile_list_every_other_users_folder_is_hidden() {
+        // The list is unreadable, or lacks the current user.
+        let lists = [
+            Vec::new(),
+            profiles(&[(OTHER, r"c:\users\siti"), ("S-1-5-18", r"c:\users\ali")]),
+        ];
+        for list in lists {
+            let m = Machine {
+                users: names(&USERS),
+                own_profile: Some("C:\\Users\\Ali\\".to_string()),
+                ..machine(list)
+            };
+            let mut out = hidden_prefixes_from("C:\\", ME, &m);
+            out.retain(|p| !p.contains("$recycle.bin"));
+            assert_eq!(
+                out,
+                [
+                    r"c:\system volume information",
+                    r"c:\users\siti",
+                    r"c:\users\élise",
+                    r"c:\windows\csc",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_known_own_folder_every_users_folder_is_hidden() {
+        let m = Machine { users: names(&["Ali", "Public"]), ..Machine::default() };
+        assert_eq!(
+            hidden_prefixes_from("C:\\", ME, &m),
+            [r"c:\system volume information", r"c:\users\ali", r"c:\windows\csc"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn own_folders_are_not_hidden_on_this_machine() {
+        let me = current_user_sid().expect("token user");
+        let root = format!("{}\\", std::env::var("SystemDrive").expect("SystemDrive"));
+        let hidden = default_hidden_prefixes(&root, &me);
+        let own = folded(&std::env::var("USERPROFILE").expect("USERPROFILE"));
+        assert!(!hidden.contains(&own), "{hidden:?}");
+        assert!(!hidden.iter().any(|p| p.ends_with(&me.to_lowercase())));
+        // Every other bin that exists is hidden.
+        let bins = std::fs::read_dir(format!("{root}$Recycle.Bin")).expect("list bins");
+        for entry in bins {
+            let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+            if !name.eq_ignore_ascii_case(&me) {
+                let bin = folded(&format!("{root}$recycle.bin\\{name}"));
+                assert!(hidden.contains(&bin), "{bin}");
+            }
+        }
     }
 
     #[test]
