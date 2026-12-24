@@ -56,6 +56,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cari-ntfs"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "cc"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
