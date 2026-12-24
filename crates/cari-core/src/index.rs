@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use smallvec::SmallVec;
 
+use crate::frn_table::FrnTable;
 use crate::model::{Entry, Meta, NO_PARENT, RawEntry, UsnState, VolumeInfo, flags};
 
 /// Maximum number of ancestors `full_path` will follow.
@@ -20,7 +21,7 @@ pub struct VolumeIndex {
     names: String,
     /// Lowercased names, addressed by `Entry::lower_off/len`.
     lowers: String,
-    by_frn: HashMap<u64, SmallVec<[u32; 2]>>,
+    by_frn: FrnTable,
     /// Slot of the volume root entry, if the scan contained it.
     root: Option<u32>,
     live: usize,
@@ -41,13 +42,15 @@ impl VolumeIndex {
     /// (hard links are separate entries). Entries whose parent chain does not
     /// reach the root (missing parent, or a cycle) are flagged `ORPHAN`.
     pub fn build(info: VolumeInfo, raws: Vec<RawEntry>) -> VolumeIndex {
+        let name_bytes: usize = raws.iter().map(|r| r.name.len()).sum();
         let mut ix = VolumeIndex {
             info,
             usn: None,
             entries: Vec::with_capacity(raws.len()),
-            names: String::new(),
-            lowers: String::new(),
-            by_frn: HashMap::with_capacity(raws.len()),
+            // Reserved up front so the arenas never over-allocate by doubling.
+            names: String::with_capacity(name_bytes),
+            lowers: String::with_capacity(name_bytes),
+            by_frn: FrnTable::with_capacity(0),
             root: None,
             live: 0,
             pending_children: HashMap::new(),
@@ -57,11 +60,11 @@ impl VolumeIndex {
         for raw in raws {
             let idx = ix.push_entry(&raw);
             parent_frns.push(raw.parent_frn);
-            ix.by_frn.entry(raw.frn).or_default().push(idx);
             if raw.frn == ix.info.root_frn && ix.root.is_none() {
                 ix.root = Some(idx);
             }
         }
+        ix.by_frn = FrnTable::from_entries(&ix.entries, |_| true);
         ix.resolve_parents(&parent_frns);
         ix.recount_children();
         ix.rebuild_pending(&parent_frns);
@@ -148,10 +151,8 @@ impl VolumeIndex {
 
     /// The slot of the directory with this FRN, if any.
     fn dir_slot(&self, frn: u64) -> Option<u32> {
-        self.by_frn
-            .get(&frn)?
-            .iter()
-            .copied()
+        self.find(frn)
+            .into_iter()
             .find(|&s| self.entries[s as usize].flags & flags::DIR != 0)
     }
 
@@ -232,9 +233,21 @@ impl VolumeIndex {
         &self.lowers[e.lower_off as usize..(e.lower_off + e.lower_len) as usize]
     }
 
+    /// All entry slots, deleted ones included.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The lowercased-name arena. Names are appended in slot order and never
+    /// moved (only `compact` rebuilds it, still in slot order), so
+    /// `lower_off` is non-decreasing across slots.
+    pub(crate) fn lower_arena(&self) -> &str {
+        &self.lowers
+    }
+
     /// All slots for a FRN (more than one for hard links).
-    pub fn find(&self, frn: u64) -> &[u32] {
-        self.by_frn.get(&frn).map_or(&[], |v| v.as_slice())
+    pub fn find(&self, frn: u64) -> SmallVec<[u32; 2]> {
+        self.by_frn.find(frn, &self.entries)
     }
 
     /// Full Win32-style path, e.g. `C:\Users\Siti\x.docx`. Follows at most
@@ -310,7 +323,7 @@ impl VolumeIndex {
             self.dir_slot(raw.parent_frn)
         };
         let idx = self.push_entry(&raw);
-        self.by_frn.entry(raw.frn).or_default().push(idx);
+        self.by_frn.insert(raw.frn, idx, &self.entries);
         self.live += 1;
         if is_root && self.root.is_none() {
             self.root = Some(idx);
@@ -352,10 +365,7 @@ impl VolumeIndex {
 
     /// Remove every link of `frn`. Returns how many entries were removed.
     pub fn remove_frn(&mut self, frn: u64) -> usize {
-        let Some(slots) = self.by_frn.get(&frn) else {
-            return 0;
-        };
-        let slots: SmallVec<[u32; 2]> = slots.clone();
+        let slots = self.find(frn);
         for &s in &slots {
             self.tombstone(s);
         }
@@ -364,11 +374,9 @@ impl VolumeIndex {
 
     /// Apply new metadata to every link of `frn`.
     pub fn update_meta(&mut self, frn: u64, meta: &Meta) {
-        let Some(slots) = self.by_frn.get(&frn) else {
-            return;
-        };
+        let slots = self.find(frn);
         let fresh = meta_flags(meta.is_dir, meta.attrs);
-        for &s in slots {
+        for &s in &slots {
             let e = &mut self.entries[s as usize];
             e.size = meta.size;
             e.mtime = meta.mtime;
@@ -417,10 +425,7 @@ impl VolumeIndex {
         self.entries = entries;
         self.names = names;
         self.lowers = lowers;
-        self.by_frn = HashMap::with_capacity(self.entries.len());
-        for (i, e) in self.entries.iter().enumerate() {
-            self.by_frn.entry(e.frn).or_default().push(i as u32);
-        }
+        self.by_frn = FrnTable::from_entries(&self.entries, |_| true);
         self.live = self.entries.len();
         self.recount_children();
         // A removed parent leaves `parent == NO_PARENT`; re-derive which
@@ -450,12 +455,7 @@ impl VolumeIndex {
     fn tombstone(&mut self, slot: u32) {
         let frn = self.entries[slot as usize].frn;
         self.entries[slot as usize].flags |= flags::DELETED;
-        if let Some(v) = self.by_frn.get_mut(&frn) {
-            v.retain(|&mut s| s != slot);
-            if v.is_empty() {
-                self.by_frn.remove(&frn);
-            }
-        }
+        self.by_frn.remove(frn, slot);
         self.live -= 1;
         self.set_parent(slot, NO_PARENT);
         if self.entries[slot as usize].flags & flags::DIR != 0 {

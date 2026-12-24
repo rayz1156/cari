@@ -8,3 +8,9 @@ serde = { version = "1", features = ["derive"] }
 smallvec = { version = "1", features = ["serde"] }
 regex = "1"
 chrono = { version = "=0.4.39", default-features = false, features = ["clock", "std"] }
+rayon = "1"
+memchr = "2"
+fixedbitset = "0.5"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

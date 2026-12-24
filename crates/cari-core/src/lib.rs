@@ -1,9 +1,11 @@
 //! Platform-free index, query language, search and persistence for Cari.
 
+mod frn_table;
 pub mod i18n;
 pub mod index;
 pub mod model;
 pub mod query;
+pub mod search;
 
 pub use index::VolumeIndex;
 pub use model::*;
