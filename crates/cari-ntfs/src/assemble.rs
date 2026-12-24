@@ -2,17 +2,11 @@
 
 use cari_core::model::RawEntry;
 
-use crate::record::{FileName, MftRecord};
-
-const ROOT_REC_NO: u64 = 5;
+use crate::record::{FileName, MftRecord, REC_NO_MASK, ROOT_REC_NO};
 
 const NS_POSIX: u8 = 0;
 const NS_WIN32: u8 = 1;
 const NS_WIN32_AND_DOS: u8 = 3;
-
-/// The record number part of a file reference; the top 16 bits are its
-/// sequence number.
-const REC_NO_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Turns records into index entries, one per hard link, in the order of the
 /// base records.

@@ -146,3 +146,24 @@ fn only_mft_extension_records_keep_their_runs() {
     assert_eq!(extents, [(64, runs)]);
     assert!(recs.iter().all(|r| r.data_runs.is_none()));
 }
+
+#[test]
+fn dos_only_names_are_dropped() {
+    let mut buf = RecordBuilder::new(9, 1)
+        .name(ROOT, 1, "Laporan Tahunan.docx")
+        .name(ROOT, 2, "LAPORA~1.DOC")
+        .name(ROOT, 3, "BOTH.TXT")
+        .name(ROOT, 0, "posix")
+        .build(RL, 512);
+    let mut stats = ScanStats::default();
+    let recs = parse_block(&mut buf, 9, RL, &mut stats);
+    let names: Vec<(u8, &str)> = recs[0]
+        .names
+        .iter()
+        .map(|n| (n.namespace, n.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [(1, "Laporan Tahunan.docx"), (3, "BOTH.TXT"), (0, "posix")]
+    );
+}

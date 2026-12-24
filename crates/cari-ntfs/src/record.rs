@@ -1,5 +1,19 @@
 use crate::runlist::{Run, decode_runlist};
 
+/// NTFS protects every 512 bytes of a record with the update sequence,
+/// whatever the disk's sector size.
+pub(crate) const FIXUP_STRIDE: usize = 512;
+
+/// The record number of the volume's root directory.
+pub(crate) const ROOT_REC_NO: u64 = 5;
+
+/// The record number part of a file reference; the top 16 bits are its
+/// sequence number.
+pub(crate) const REC_NO_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// `$FILE_NAME` namespace of a DOS 8.3 alias that is not a path of its own.
+pub(crate) const NS_DOS: u8 = 2;
+
 #[derive(thiserror::Error, Debug)]
 pub enum RecordError {
     #[error("update sequence mismatch")]

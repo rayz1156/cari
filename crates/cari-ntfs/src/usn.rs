@@ -115,6 +115,102 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Result<(i64, Vec<UsnRecord>), UsnParseErr
     Ok((next, out))
 }
 
+/// What a volume's root normally carries: hidden, system, directory.
+const ROOT_ATTRS: u32 = 0x16;
+
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum UsnEnumError {
+    #[error(transparent)]
+    Parse(#[from] UsnParseError),
+    #[error("FSCTL_ENUM_USN_DATA did not advance")]
+    NoProgress,
+}
+
+/// Collects `FSCTL_ENUM_USN_DATA` output batches into entries: names and
+/// parents only, sizes and times 0, `is_dir` from the attributes.
+///
+/// The root is always the first entry, `{frn: root, parent: root, name: "."}`,
+/// as the `$MFT` scan emits it. If the enumeration lists the root (under any
+/// parent, possibly itself) only its attributes are taken.
+///
+/// The API gives one record per file reference, so a hard-linked file keeps
+/// only one of its paths.
+#[derive(Debug)]
+pub struct UsnEnumeration {
+    root_frn: u64,
+    start: u64,
+    entries: Vec<RawEntry>,
+}
+
+impl UsnEnumeration {
+    pub fn new(root_frn: u64) -> Self {
+        Self {
+            root_frn,
+            start: 0,
+            entries: vec![RawEntry {
+                frn: root_frn,
+                parent_frn: root_frn,
+                name: ".".to_string(),
+                is_dir: true,
+                size: 0,
+                mtime: 0,
+                ctime: 0,
+                attrs: ROOT_ATTRS,
+            }],
+        }
+    }
+
+    /// `StartFileReferenceNumber` for the next call.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Adds one output buffer: the next start reference, then `USN_RECORD`s.
+    /// A next start that does not move forward is an error, so a caller
+    /// looping on [`UsnEnumeration::start`] always ends.
+    pub fn add_buffer(&mut self, buf: &[u8]) -> Result<(), UsnEnumError> {
+        let (next, records) = parse_usn_buffer(buf)?;
+        let next = next as u64;
+        if next <= self.start {
+            return Err(UsnEnumError::NoProgress);
+        }
+        for r in records {
+            if r.frn == self.root_frn {
+                self.entries[0].attrs = r.attrs | ATTR_DIRECTORY;
+                continue;
+            }
+            self.entries.push(RawEntry {
+                frn: r.frn,
+                parent_frn: r.parent_frn,
+                name: r.name,
+                is_dir: r.attrs & ATTR_DIRECTORY != 0,
+                size: 0,
+                mtime: 0,
+                ctime: 0,
+                attrs: r.attrs,
+            });
+        }
+        self.start = next;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Vec<RawEntry> {
+        self.entries
+    }
+}
+
+/// [`UsnEnumeration`] over batches already read.
+pub fn usn_entries<'a>(
+    root_frn: u64,
+    batches: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Vec<RawEntry>, UsnEnumError> {
+    let mut e = UsnEnumeration::new(root_frn);
+    for b in batches {
+        e.add_buffer(b)?;
+    }
+    Ok(e.finish())
+}
+
 fn parse_record(
     r: &[u8],
     layout: &Layout,

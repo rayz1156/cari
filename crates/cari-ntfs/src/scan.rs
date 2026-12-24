@@ -3,17 +3,12 @@
 
 use rayon::prelude::*;
 
-use crate::record::{MftRecord, RecordError, apply_fixup, parse_record};
+use crate::record::{
+    FIXUP_STRIDE, MftRecord, NS_DOS, REC_NO_MASK, RecordError, apply_fixup, parse_record,
+};
 use crate::runlist::Run;
 
-/// The fixup stride: NTFS protects every 512 bytes, whatever the disk's
-/// sector size.
-const FIXUP_STRIDE: usize = 512;
-
 const FLAG_IN_USE: u16 = 0x0001;
-
-/// The record number part of a file reference.
-const REC_NO_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// What a scan saw, record by record. Every record lands in exactly one of
 /// the counters after `records`.
@@ -44,8 +39,8 @@ impl ScanStats {
     }
 }
 
-enum Outcome {
-    Record(Box<MftRecord>),
+/// Why a record was not kept.
+enum Skip {
     Free,
     Zeroed,
     Baad,
@@ -59,7 +54,7 @@ enum Outcome {
 /// a trailing partial record is ignored.
 ///
 /// Only extension records of `$MFT` (base record 0) keep `data_runs`; see
-/// [`take_mft_extents`].
+/// [`take_mft_extents`]. DOS-only (8.3 alias) names are dropped.
 pub fn parse_block(
     buf: &mut [u8],
     first_record: u64,
@@ -67,7 +62,7 @@ pub fn parse_block(
     stats: &mut ScanStats,
 ) -> Vec<MftRecord> {
     // Order-preserving: indexed parallel map, then collect.
-    let outcomes: Vec<Outcome> = buf
+    let outcomes: Vec<Result<MftRecord, Skip>> = buf
         .par_chunks_exact_mut(record_len)
         .enumerate()
         .map(|(i, rec)| classify(rec, first_record + i as u64))
@@ -77,27 +72,27 @@ pub fn parse_block(
     for outcome in outcomes {
         stats.records += 1;
         match outcome {
-            Outcome::Record(r) => {
+            Ok(r) => {
                 stats.in_use += 1;
-                out.push(*r);
+                out.push(r);
             }
-            Outcome::Free => stats.free += 1,
-            Outcome::Zeroed => stats.zeroed += 1,
-            Outcome::Baad => stats.baad += 1,
-            Outcome::BadSignature => stats.bad_signature += 1,
-            Outcome::FixupFailed => stats.fixup_failed += 1,
-            Outcome::BadAttribute => stats.bad_attribute += 1,
+            Err(Skip::Free) => stats.free += 1,
+            Err(Skip::Zeroed) => stats.zeroed += 1,
+            Err(Skip::Baad) => stats.baad += 1,
+            Err(Skip::BadSignature) => stats.bad_signature += 1,
+            Err(Skip::FixupFailed) => stats.fixup_failed += 1,
+            Err(Skip::BadAttribute) => stats.bad_attribute += 1,
         }
     }
     out
 }
 
-fn classify(rec: &mut [u8], rec_no: u64) -> Outcome {
+fn classify(rec: &mut [u8], rec_no: u64) -> Result<MftRecord, Skip> {
     match rec.get(..4) {
         Some(b"FILE") => {}
-        Some(b"BAAD") => return Outcome::Baad,
-        _ if rec.iter().all(|&b| b == 0) => return Outcome::Zeroed,
-        _ => return Outcome::BadSignature,
+        Some(b"BAAD") => return Err(Skip::Baad),
+        _ if rec.iter().all(|&b| b == 0) => return Err(Skip::Zeroed),
+        _ => return Err(Skip::BadSignature),
     }
     // The flags sit in the first sector, before any protected word, so a free
     // record is known before its (possibly stale) fixup is checked.
@@ -105,11 +100,11 @@ fn classify(rec: &mut [u8], rec_no: u64) -> Outcome {
         .get(0x16..0x18)
         .map(|b| u16::from_le_bytes([b[0], b[1]]));
     if flags.is_some_and(|f| f & FLAG_IN_USE == 0) {
-        return Outcome::Free;
+        return Err(Skip::Free);
     }
     // apply_fixup also demands exactly record_len / 512 + 1 sequence words.
     if apply_fixup(rec, FIXUP_STRIDE).is_err() {
-        return Outcome::FixupFailed;
+        return Err(Skip::FixupFailed);
     }
     match parse_record(rec, rec_no) {
         Ok(Some(mut r)) => {
@@ -118,11 +113,13 @@ fn classify(rec: &mut [u8], rec_no: u64) -> Outcome {
                 r.data_runs = None;
                 r.data_lowest_vcn = None;
             }
-            Outcome::Record(Box::new(r))
+            // DOS aliases never become entries; don't hold them until assembly.
+            r.names.retain(|n| n.namespace != NS_DOS);
+            Ok(r)
         }
-        Ok(None) => Outcome::Free,
-        Err(RecordError::FixupMismatch) => Outcome::FixupFailed,
-        Err(RecordError::Truncated | RecordError::BadAttribute { .. }) => Outcome::BadAttribute,
+        Ok(None) => Err(Skip::Free),
+        Err(RecordError::FixupMismatch) => Err(Skip::FixupFailed),
+        Err(RecordError::Truncated | RecordError::BadAttribute { .. }) => Err(Skip::BadAttribute),
     }
 }
 

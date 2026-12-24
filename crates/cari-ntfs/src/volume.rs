@@ -25,30 +25,24 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL, MFT_ENUM_DATA_V0,
-    NTFS_VOLUME_DATA_BUFFER, USN_JOURNAL_DATA_V0,
+    FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_VOLUME_DATA, MFT_ENUM_DATA_V0, NTFS_VOLUME_DATA_BUFFER,
 };
 
 use crate::assemble::assemble;
 use crate::mft_map::{Block, Geometry, LayoutError, MftMap, Segment, mapped_bytes, plan_blocks};
-use crate::record::{MftRecord, RecordError, apply_fixup, parse_record};
+use crate::record::{FIXUP_STRIDE, MftRecord, ROOT_REC_NO, RecordError, apply_fixup, parse_record};
 use crate::runlist::Run;
 use crate::scan::{ScanStats, parse_block, take_mft_extents};
-use crate::usn::parse_usn_buffer;
+use crate::usn::{UsnEnumError, UsnEnumeration};
 
 /// Largest single read of the `$MFT`.
 const MAX_BLOCK: u64 = 8 << 20;
 /// Buffer alignment for raw volume reads; a page satisfies any sector size.
 const BUF_ALIGN: usize = 4096;
-const ROOT_REC_NO: u64 = 5;
-const FIXUP_STRIDE: usize = 512;
 const ENUM_BUF_LEN: usize = 1 << 20;
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_CDROM: u32 = 5;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-/// What the root of an NTFS volume normally carries: hidden, system, directory.
-const ROOT_ATTRS: u32 = 0x16;
 
 #[derive(thiserror::Error, Debug)]
 pub enum ScanError {
@@ -488,7 +482,14 @@ impl NtfsVolume {
         // Record 5 carries the sequence number the index must match; the
         // root's file id is the same reference, read another way.
         vol.info.root_frn = match vol.root_record() {
-            Ok(frn) => frn,
+            Ok(frn) => {
+                // Both are the root's 64-bit reference; a mismatch would mean
+                // the $MFT read is wrong (stale or misplaced record 5).
+                if let Ok(id) = file_reference(&vol.root_dir) {
+                    debug_assert_eq!(frn, id, "record 5 and the root's file id differ");
+                }
+                frn
+            }
             Err(_) => file_reference(&vol.root_dir)?,
         };
         Ok(vol)
@@ -520,6 +521,8 @@ impl NtfsVolume {
 
         let mut buf = AlignedBuf::new(self.block_buf_len())?;
         let mut records: Vec<MftRecord> = Vec::new();
+        // At most one record each; a bogus total just fails to reserve.
+        let _ = records.try_reserve_exact(usize::try_from(total).unwrap_or(usize::MAX));
         let mut stats = ScanStats::default();
         let mut next = 0;
         progress(0, total);
@@ -546,62 +549,36 @@ impl NtfsVolume {
 
     /// Every file and directory through `FSCTL_ENUM_USN_DATA`: names and
     /// parents only, sizes and times 0. Slower than the `$MFT` scan but
-    /// independent of its layout.
+    /// independent of its layout. See [`UsnEnumeration`] for the root.
+    ///
+    /// The API reports one entry per file reference, so a hard-linked file
+    /// keeps only one of its paths; nothing here can recover the others.
+    ///
+    /// The USN range is the whole journal (0 to `i64::MAX`): bounding it by
+    /// the journal's next USN would skip every file changed during the
+    /// enumeration, and a directory skipped that way would orphan its tree.
     pub fn enum_usn_data(&self) -> io::Result<Vec<RawEntry>> {
-        let high_usn = self.next_usn().unwrap_or(i64::MAX);
-        let mut input = MFT_ENUM_DATA_V0 {
-            StartFileReferenceNumber: 0,
-            LowUsn: 0,
-            HighUsn: high_usn,
-        };
-        let root = self.info.root_frn;
-        let mut out = vec![RawEntry {
-            frn: root,
-            parent_frn: root,
-            name: ".".to_string(),
-            is_dir: true,
-            size: 0,
-            mtime: 0,
-            ctime: 0,
-            attrs: ROOT_ATTRS,
-        }];
-        let mut buf = vec![0u8; ENUM_BUF_LEN];
+        let mut enumeration = UsnEnumeration::new(self.info.root_frn);
+        // 8-byte aligned (page aligned in fact), as USN records expect.
+        let mut buf = AlignedBuf::new(ENUM_BUF_LEN)?;
         loop {
-            let n = match ioctl_in_buf(&self.volume, FSCTL_ENUM_USN_DATA, &input, &mut buf) {
+            let input = MFT_ENUM_DATA_V0 {
+                StartFileReferenceNumber: enumeration.start(),
+                LowUsn: 0,
+                HighUsn: i64::MAX,
+            };
+            let out = buf.as_mut_slice();
+            let n = match ioctl_in_buf(&self.volume, FSCTL_ENUM_USN_DATA, &input, out) {
                 Ok(n) => n,
                 Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => break,
                 Err(e) => return Err(e),
             };
-            let (next, records) = parse_usn_buffer(&buf[..n])
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            for r in records {
-                if r.frn == root {
-                    // The root may be listed, possibly as its own parent; it
-                    // is already in `out`, named like the $MFT scan names it.
-                    out[0].attrs = r.attrs | FILE_ATTRIBUTE_DIRECTORY;
-                    continue;
-                }
-                out.push(RawEntry {
-                    frn: r.frn,
-                    parent_frn: r.parent_frn,
-                    name: r.name,
-                    is_dir: r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
-                    size: 0,
-                    mtime: 0,
-                    ctime: 0,
-                    attrs: r.attrs,
-                });
-            }
-            let next = next as u64;
-            if next <= input.StartFileReferenceNumber {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "FSCTL_ENUM_USN_DATA did not advance",
-                ));
-            }
-            input.StartFileReferenceNumber = next;
+            let batch = out.get(..n).ok_or(io::ErrorKind::InvalidData)?;
+            enumeration
+                .add_buffer(batch)
+                .map_err(|e: UsnEnumError| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
-        Ok(out)
+        Ok(enumeration.finish())
     }
 
     /// Size, times and attributes of the file with reference `frn`; `None`
@@ -714,14 +691,6 @@ impl NtfsVolume {
             Some(rec) if rec.is_dir && rec.base.is_none() => Ok(rec.frn()),
             _ => Err(LayoutError::MissingRuns.into()),
         }
-    }
-
-    /// The journal's next USN, if it has one.
-    fn next_usn(&self) -> io::Result<i64> {
-        // SAFETY: plain data; all zero is valid.
-        let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
-        ioctl_out(&self.volume, FSCTL_QUERY_USN_JOURNAL, &mut data)?;
-        Ok(data.NextUsn)
     }
 }
 

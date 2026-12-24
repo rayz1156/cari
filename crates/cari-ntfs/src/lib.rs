@@ -13,4 +13,7 @@ pub mod volume;
 pub use assemble::assemble;
 pub use record::{FileName, MftRecord, RecordError, StdInfo, apply_fixup, parse_record};
 pub use runlist::{Run, decode_runlist};
-pub use usn::{PendingRenames, UsnParseError, UsnRecord, apply_usn, parse_usn_buffer};
+pub use usn::{
+    PendingRenames, UsnEnumError, UsnEnumeration, UsnParseError, UsnRecord, apply_usn,
+    parse_usn_buffer, usn_entries,
+};
