@@ -59,6 +59,7 @@ dependencies = [
 name = "cari-ntfs"
 version = "0.1.0"
 dependencies = [
+ "cari-core",
  "thiserror",
 ]
 
