@@ -1,0 +1,276 @@
+//! Fallback scanner: a parallel directory walk for volumes whose `$MFT`
+//! cannot be read.
+//!
+//! Every unsafe call sits in a small safe function or method; the find handle
+//! is closed by RAII.
+
+#![cfg(windows)]
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::ptr::null;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use cari_core::model::RawEntry;
+use rayon::Scope;
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+};
+
+/// Frn of the root entry, which is also its own parent.
+const ROOT_FRN: u64 = 1;
+const SEP: u16 = b'\\' as u16;
+
+/// Walk the tree under `root` and return one entry per file and directory.
+///
+/// The root itself is frn 1, parent 1, name `"."`; other frns start at 2 and
+/// their order is unspecified. Reparse points (junctions, symlinks, cloud
+/// placeholders) and directories that cannot be listed appear without
+/// children. Paths in `excluded`, and everything under them, are left out
+/// (whole components, ignoring case).
+pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
+    let mut root_entry = RawEntry {
+        frn: ROOT_FRN,
+        parent_frn: ROOT_FRN,
+        name: ".".to_owned(),
+        is_dir: true,
+        size: 0,
+        mtime: 0,
+        ctime: 0,
+        attrs: FILE_ATTRIBUTE_DIRECTORY,
+    };
+    let Ok(path) = verbatim(root) else {
+        return vec![root_entry];
+    };
+    // The trailing backslash matters: `\\?\C:` is the volume, not its root.
+    if let Ok(m) = std::fs::metadata(format!(r"{}\", String::from_utf16_lossy(&path))) {
+        root_entry.mtime = m.last_write_time() as i64;
+        root_entry.ctime = m.creation_time() as i64;
+        root_entry.attrs = m.file_attributes();
+    }
+
+    let walker = Walker {
+        excluded: excluded
+            .iter()
+            .filter_map(|p| verbatim(p).ok())
+            .map(|p| fold(&p))
+            .collect(),
+        next_frn: AtomicU64::new(ROOT_FRN + 1),
+        found: Mutex::new(vec![root_entry]),
+    };
+    let key = fold(&path);
+    let root_excluded = walker.excluded.iter().any(|e| {
+        key.strip_prefix(e.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+    });
+    if !root_excluded {
+        let dir = Dir {
+            frn: ROOT_FRN,
+            path,
+            key,
+        };
+        rayon::scope(|s| walker.list(s, dir));
+    }
+    walker
+        .found
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A directory waiting to be listed.
+struct Dir {
+    frn: u64,
+    /// Verbatim path without a trailing backslash. Kept as UTF-16 so names
+    /// with unpaired surrogates can still be opened.
+    path: Vec<u16>,
+    /// `fold(path)`; left empty below the root when nothing is excluded.
+    key: String,
+}
+
+struct Walker {
+    excluded: HashSet<String>,
+    next_frn: AtomicU64,
+    found: Mutex<Vec<RawEntry>>,
+}
+
+impl Walker {
+    /// Record the children of `dir` and spawn a task for each subdirectory.
+    fn list<'s>(&'s self, scope: &Scope<'s>, dir: Dir) {
+        // An error (access denied, vanished, ...) leaves the directory listed
+        // by its parent, with no children.
+        let Ok((mut find, mut data)) = Find::first(&dir.path) else {
+            return;
+        };
+        let mut batch = Vec::new();
+        loop {
+            self.visit(scope, &dir, &data, &mut batch);
+            // The end of the listing, or an error that cuts it short.
+            if find.next(&mut data).is_err() {
+                break;
+            }
+        }
+        self.found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append(&mut batch);
+    }
+
+    fn visit<'s>(
+        &'s self,
+        scope: &Scope<'s>,
+        dir: &Dir,
+        data: &WIN32_FIND_DATAW,
+        batch: &mut Vec<RawEntry>,
+    ) {
+        let len = data.cFileName.iter().position(|&c| c == 0);
+        let wide = &data.cFileName[..len.unwrap_or(data.cFileName.len())];
+        const DOT: u16 = b'.' as u16;
+        if wide == [DOT] || wide == [DOT, DOT] {
+            return;
+        }
+        let name = String::from_utf16_lossy(wide);
+        let key = if self.excluded.is_empty() {
+            String::new()
+        } else {
+            let key = format!(r"{}\{}", dir.key, name.to_lowercase());
+            if self.excluded.contains(&key) {
+                return;
+            }
+            key
+        };
+
+        let attrs = data.dwFileAttributes;
+        let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let frn = self.next_frn.fetch_add(1, Ordering::Relaxed);
+        batch.push(RawEntry {
+            frn,
+            parent_frn: dir.frn,
+            name,
+            is_dir,
+            size: if is_dir {
+                0
+            } else {
+                u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow)
+            },
+            mtime: ticks(data.ftLastWriteTime),
+            ctime: ticks(data.ftCreationTime),
+            attrs,
+        });
+
+        // Following a reparse point could loop or leave the volume.
+        if is_dir && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            let mut path = Vec::with_capacity(dir.path.len() + 1 + wide.len());
+            path.extend_from_slice(&dir.path);
+            path.push(SEP);
+            path.extend_from_slice(wide);
+            let sub = Dir { frn, path, key };
+            scope.spawn(move |s| self.list(s, sub));
+        }
+    }
+}
+
+fn ticks(t: FILETIME) -> i64 {
+    (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) as i64
+}
+
+/// Comparison form of a verbatim path.
+fn fold(path: &[u16]) -> String {
+    String::from_utf16_lossy(path).to_lowercase()
+}
+
+/// `path` made absolute, in `\\?\` form (no `MAX_PATH` limit), without a
+/// trailing backslash.
+fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    let absolute = std::path::absolute(path)?;
+    let wide: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    let utf16 = |s: &str| OsStr::new(s).encode_wide().collect::<Vec<u16>>();
+    let mut out = if wide.starts_with(&utf16(r"\\?\")) {
+        wide
+    } else if let Some(share) = wide.strip_prefix(utf16(r"\\").as_slice()) {
+        [utf16(r"\\?\UNC\").as_slice(), share].concat()
+    } else {
+        [utf16(r"\\?\").as_slice(), &wide].concat()
+    };
+    while out.last() == Some(&SEP) {
+        out.pop();
+    }
+    Ok(out)
+}
+
+/// A `FindFirstFileExW` search, closed on drop.
+struct Find(HANDLE);
+
+impl Find {
+    /// Start listing `dir` (verbatim, no trailing backslash).
+    fn first(dir: &[u16]) -> io::Result<(Find, WIN32_FIND_DATAW)> {
+        let pattern = [dir, &[SEP, u16::from(b'*'), 0]].concat();
+        // SAFETY: WIN32_FIND_DATAW is plain data, valid when zeroed.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `pattern` is NUL-terminated, `data` is the structure that
+        // FindExInfoBasic fills, and the search filter must be null.
+        let h = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FindExInfoBasic,
+                (&raw mut data).cast(),
+                FindExSearchNameMatch,
+                null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok((Find(h), data))
+        }
+    }
+
+    /// Fetch the next entry into `data`; an error also marks the end.
+    fn next(&mut self, data: &mut WIN32_FIND_DATAW) -> io::Result<()> {
+        // SAFETY: the handle is open and `data` is writable.
+        if unsafe { FindNextFileW(self.0, data) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for Find {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful FindFirstFileExW.
+        unsafe { FindClose(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(p: &str) -> String {
+        String::from_utf16_lossy(&verbatim(Path::new(p)).expect("absolute"))
+    }
+
+    #[test]
+    fn verbatim_forms() {
+        // With the `\*` pattern suffix a drive root becomes `\\?\C:\*`.
+        assert_eq!(v(r"C:\"), r"\\?\C:");
+        assert_eq!(v(r"\\?\C:\"), r"\\?\C:");
+        assert_eq!(v("C:/Users/x/"), r"\\?\C:\Users\x");
+        assert_eq!(v(r"\\server\share\d"), r"\\?\UNC\server\share\d");
+    }
+
+    #[test]
+    fn drive_root_can_be_listed() {
+        let drive = std::env::var("SystemDrive").expect("SystemDrive");
+        let path = verbatim(Path::new(&format!(r"{drive}\"))).expect("absolute");
+        assert!(Find::first(&path).is_ok());
+    }
+}

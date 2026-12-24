@@ -56,6 +56,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cari-fallback"
+version = "0.1.0"
+dependencies = [
+ "cari-core",
+ "rayon",
+ "windows-sys",
+]
+
+[[package]]
 name = "cari-ntfs"
 version = "0.1.0"
 dependencies = [
