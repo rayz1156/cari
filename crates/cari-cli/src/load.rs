@@ -3,7 +3,7 @@
 //!
 //! | Volume | Saved index | Action | Result |
 //! |---|---|---|---|
-//! | NTFS, elevated | same journal, position still held | load, apply the journal, save if anything changed | `Fast` |
+//! | NTFS, elevated | same journal, position still held | load, apply the journal, save after a large catch-up | `Fast` |
 //! | NTFS, elevated | anything else, or `force_rescan` | journal position, then `$MFT` scan (USN enumeration + stat if that fails), save | `Fast` |
 //! | other, or not elevated | present (same serial and root) | load | `Slow`, stale |
 //! | other, or not elevated | absent, or `force_rescan` | walk the folders, save | `Slow` |
@@ -15,6 +15,13 @@
 //! (`apply_usn` is idempotent). Taking the position after the scan would
 //! lose such changes for good.
 //!
+//! **Saving after a catch-up.** Rewriting a large index costs seconds, so a
+//! catch-up saves only when it applied at least [`SAVE_AFTER_RECORDS`]
+//! records, or when the saved position is so far behind that the journal
+//! might discard it before the next run (more than half the journal's
+//! maximum size). Otherwise the next run replays the same records again.
+//! Rescans and walks always save.
+//!
 //! The hidden-path bitsets are not computed here: they are a snapshot of the
 //! index, so the caller builds them after loading, from
 //! [`LoadedVolume::index`].
@@ -25,7 +32,7 @@ use std::path::{Path, PathBuf};
 use cari_core::VolumeIndex;
 use cari_core::model::{FsKind, Meta, RawEntry, UsnState, VolumeInfo};
 use cari_core::persist;
-use cari_ntfs::journal::{self, UsnError};
+use cari_ntfs::journal::{self, JournalState, UsnError};
 use cari_ntfs::usn::{PendingRenames, UsnRecord, apply_usn};
 use cari_ntfs::volume::{NtfsVolume, VolumeDesc, list_volumes};
 use rayon::prelude::*;
@@ -34,6 +41,10 @@ use crate::paths;
 
 /// Frn of the root of a walked volume (`cari_fallback::walk`).
 const WALK_ROOT_FRN: u64 = 1;
+/// A catch-up that applied this many records saves the index.
+pub const SAVE_AFTER_RECORDS: usize = 5_000;
+/// Distance treated as "half the journal" when its size is unknown.
+const UNKNOWN_HALF_JOURNAL: u64 = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -49,9 +60,14 @@ pub struct LoadedVolume {
     /// The index was loaded as saved, without catching up: changes since it
     /// was saved are missing.
     pub stale: bool,
-    /// Saving the index failed. The index is still usable; the next run
-    /// rebuilds it.
+    /// Saving the index failed. The index in memory is complete; the file
+    /// keeps its previous contents (or is absent), so the next run catches
+    /// up from the older file or rescans.
     pub save_error: Option<io::Error>,
+    /// Problems that did not stop loading but degrade it, for the user: the
+    /// journal could not be read (every run will rescan), or the volume
+    /// could not be opened for the fast path (it was walked instead).
+    pub warnings: Vec<String>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -73,7 +89,7 @@ pub trait VolumeSource: Sync {
     /// Every entry, names and parents only, when [`VolumeSource::scan`]
     /// fails.
     fn enumerate(&self) -> Result<Vec<RawEntry>, String>;
-    fn journal(&self) -> Result<UsnState, UsnError>;
+    fn journal(&self) -> Result<JournalState, UsnError>;
     fn read(&self, from: UsnState) -> Result<(UsnState, Vec<UsnRecord>), UsnError>;
     fn stat(&self, frn: u64) -> Option<Meta>;
 }
@@ -91,8 +107,8 @@ impl VolumeSource for NtfsVolume {
         self.enum_usn_data().map_err(|e| e.to_string())
     }
 
-    fn journal(&self) -> Result<UsnState, UsnError> {
-        journal::query(self)
+    fn journal(&self) -> Result<JournalState, UsnError> {
+        journal::query_state(self)
     }
 
     fn read(&self, from: UsnState) -> Result<(UsnState, Vec<UsnRecord>), UsnError> {
@@ -157,24 +173,47 @@ fn load_volume_in(
     elevated: bool,
     force_rescan: bool,
 ) -> Result<LoadedVolume, LoadError> {
+    let open =
+        |root: &str| -> io::Result<Box<dyn VolumeSource>> { Ok(Box::new(NtfsVolume::open(root)?)) };
+    load_volume_with(desc, data_dir, elevated, force_rescan, &open, &walk_root)
+}
+
+/// [`load_volume_in`] with the volume opener and the walker passed in.
+fn load_volume_with(
+    desc: &VolumeDesc,
+    data_dir: &Path,
+    elevated: bool,
+    force_rescan: bool,
+    open: &dyn Fn(&str) -> io::Result<Box<dyn VolumeSource>>,
+    walk: &dyn Fn(&Path) -> io::Result<Vec<RawEntry>>,
+) -> Result<LoadedVolume, LoadError> {
     let path = paths::index_path_in(data_dir, desc.serial);
+    let root = volume_root(desc);
+    let mut warnings = Vec::new();
     if elevated && desc.fs_name.eq_ignore_ascii_case("NTFS") {
-        // A folder-only mount is opened through its GUID path.
-        let root = volume_root(desc);
+        // A folder-only mount is opened through its GUID path, but its index
+        // records the mount point, as a walked one would.
         let open_root = if is_drive_root(&root) {
-            root
+            root.clone()
         } else {
             desc.guid_path.clone()
         };
-        // A volume that cannot be opened raw (locked, or access refused)
-        // still gets the walk.
-        if let Ok(vol) = NtfsVolume::open(&open_root) {
-            return load_fast_with(&vol, &path, force_rescan);
+        match open(&open_root) {
+            Ok(vol) => {
+                let mut info = vol.info();
+                info.root = root;
+                return load_fast_with(vol.as_ref(), info, &path, force_rescan);
+            }
+            // Locked, or access refused: the walk still works.
+            Err(e) => warnings.push(format!("fast mode unavailable ({e}); folders walked")),
         }
     }
     let info = walk_info(desc);
-    let root = PathBuf::from(&info.root);
-    load_slow_with(info, &path, force_rescan, &|| walk_root(&root))
+    let walk_from = PathBuf::from(&info.root);
+    let mut loaded = load_slow_with(info, &path, force_rescan, &|| walk(&walk_from))?;
+    warnings.append(&mut loaded.warnings);
+    loaded.warnings = warnings;
+    Ok(loaded)
 }
 
 /// `cari_fallback::walk`, but an error when the root itself cannot be
@@ -196,18 +235,20 @@ fn is_drive_root(root: &str) -> bool {
     b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
 }
 
-/// Fast path: catch up a saved index, or rescan.
+/// Fast path: catch up a saved index, or rescan. `info` is what the index
+/// records about the volume (its root may differ from `src.info()`).
 fn load_fast_with(
     src: &dyn VolumeSource,
+    info: VolumeInfo,
     path: &Path,
     force_rescan: bool,
 ) -> Result<LoadedVolume, LoadError> {
     if !force_rescan
         && let Ok(mut ix) = persist::load(path)
-        && ix.info() == &src.info()
-        && let Ok(changed) = catch_up(src, &mut ix)
+        && ix.info() == &info
+        && let Ok(save) = catch_up(src, &mut ix)
     {
-        let save_error = if changed {
+        let save_error = if save {
             persist::save(&ix, path).err()
         } else {
             None
@@ -217,25 +258,32 @@ fn load_fast_with(
             mode: Mode::Fast,
             stale: false,
             save_error,
+            warnings: Vec::new(),
         });
     }
-    rescan(src, path)
+    rescan(src, info, path)
 }
 
 /// Applies the journal records written since `ix.usn` and moves `ix.usn`
-/// on. Returns whether any record was applied.
+/// on. Returns whether the index should be saved (see the module docs).
 ///
 /// Reads stop at the journal's end as it was when catching up began, so a
 /// volume that never stops changing cannot keep this going; later changes
 /// wait for the next catch-up.
 fn catch_up(src: &dyn VolumeSource, ix: &mut VolumeIndex) -> Result<bool, UsnError> {
-    let mut state = ix.usn.clone().ok_or(UsnError::NotActive)?;
+    let saved = ix.usn.clone().ok_or(UsnError::NotActive)?;
     let end = src.journal()?;
-    if end.journal_id != state.journal_id {
+    if end.journal_id != saved.journal_id {
         return Err(UsnError::Reset);
     }
+    // Reading from below the oldest record silently starts at the oldest:
+    // the records in between are lost.
+    if saved.next_usn < end.first_usn {
+        return Err(UsnError::Truncated);
+    }
+    let mut state = saved.clone();
     let mut pending = PendingRenames::default();
-    let mut applied = false;
+    let mut applied = 0;
     while state.next_usn < end.next_usn {
         let (next, records) = src.read(state.clone())?;
         if next.journal_id != state.journal_id {
@@ -243,7 +291,7 @@ fn catch_up(src: &dyn VolumeSource, ix: &mut VolumeIndex) -> Result<bool, UsnErr
         }
         if !records.is_empty() {
             apply_usn(ix, &records, &mut |frn| src.stat(frn), &mut pending);
-            applied = true;
+            applied += records.len();
         }
         let moved = next.next_usn > state.next_usn;
         state = next;
@@ -252,13 +300,29 @@ fn catch_up(src: &dyn VolumeSource, ix: &mut VolumeIndex) -> Result<bool, UsnErr
         }
     }
     ix.usn = Some(state);
-    Ok(applied)
+    let half_journal = end.max_size.map_or(UNKNOWN_HALF_JOURNAL, |m| m / 2);
+    let behind = u64::try_from(end.next_usn.saturating_sub(saved.next_usn)).unwrap_or(0);
+    Ok(applied >= SAVE_AFTER_RECORDS || behind > half_journal)
 }
 
 /// A full scan. The journal position is read first; see the module docs.
-/// Without a journal the index has no position and the next run rescans.
-fn rescan(src: &dyn VolumeSource, path: &Path) -> Result<LoadedVolume, LoadError> {
-    let usn = src.journal().ok();
+/// Without a journal the index has no position, the next run rescans, and a
+/// warning says why.
+fn rescan(
+    src: &dyn VolumeSource,
+    info: VolumeInfo,
+    path: &Path,
+) -> Result<LoadedVolume, LoadError> {
+    let mut warnings = Vec::new();
+    let usn = match src.journal() {
+        Ok(j) => Some(j.position()),
+        Err(e) => {
+            warnings.push(format!(
+                "USN journal unavailable ({e}); every run will rescan"
+            ));
+            None
+        }
+    };
     let raws = match src.scan() {
         Ok(raws) => raws,
         Err(_) => {
@@ -267,7 +331,7 @@ fn rescan(src: &dyn VolumeSource, path: &Path) -> Result<LoadedVolume, LoadError
             raws
         }
     };
-    let mut ix = VolumeIndex::build(src.info(), raws);
+    let mut ix = VolumeIndex::build(info, raws);
     ix.usn = usn;
     let save_error = persist::save(&ix, path).err();
     Ok(LoadedVolume {
@@ -275,6 +339,7 @@ fn rescan(src: &dyn VolumeSource, path: &Path) -> Result<LoadedVolume, LoadError
         mode: Mode::Fast,
         stale: false,
         save_error,
+        warnings,
     })
 }
 
@@ -305,19 +370,25 @@ fn load_slow_with(
     let saved = persist::load(path)
         .ok()
         .filter(|ix| ix.info().serial == info.serial && ix.info().root == info.root);
-    let stale = |index| LoadedVolume {
+    let stale = |index, warnings| LoadedVolume {
         index,
         mode: Mode::Slow,
         stale: true,
         save_error: None,
+        warnings,
     };
     if !force_rescan && let Some(ix) = saved {
-        return Ok(stale(ix));
+        return Ok(stale(ix, Vec::new()));
     }
     let raws = match walk() {
         Ok(raws) => raws,
         // Never replace a good index with an empty one.
-        Err(e) => return saved.map(stale).ok_or(LoadError::RootUnreadable(e)),
+        Err(e) => {
+            let warning = format!("the root could not be read ({e}); saved index kept");
+            return saved
+                .map(|ix| stale(ix, vec![warning]))
+                .ok_or(LoadError::RootUnreadable(e));
+        }
     };
     let ix = VolumeIndex::build(info, raws);
     let save_error = persist::save(&ix, path).err();
@@ -326,6 +397,7 @@ fn load_slow_with(
         mode: Mode::Slow,
         stale: false,
         save_error,
+        warnings: Vec::new(),
     })
 }
 
@@ -457,6 +529,9 @@ mod tests {
         /// Journal state before and after the scan ran.
         journal_before: UsnState,
         journal_after: UsnState,
+        first_usn: i64,
+        max_size: Option<u64>,
+        journal_fails: bool,
         scanned: AtomicBool,
         /// Popped in order; when empty, `endless` decides.
         reads: Mutex<VecDeque<ReadResult>>,
@@ -475,6 +550,9 @@ mod tests {
                 forbid_scan: false,
                 journal_before: usn(1, 100),
                 journal_after: usn(1, 100),
+                first_usn: 0,
+                max_size: Some(32 << 20),
+                journal_fails: false,
                 scanned: AtomicBool::new(false),
                 reads: Mutex::new(VecDeque::new()),
                 endless: false,
@@ -516,11 +594,22 @@ mod tests {
             Ok(self.enumerated.clone())
         }
 
-        fn journal(&self) -> Result<UsnState, UsnError> {
-            Ok(if self.scanned() {
-                self.journal_after.clone()
+        fn journal(&self) -> Result<JournalState, UsnError> {
+            if self.journal_fails {
+                return Err(UsnError::Io(io::Error::from(
+                    io::ErrorKind::PermissionDenied,
+                )));
+            }
+            let at = if self.scanned() {
+                &self.journal_after
             } else {
-                self.journal_before.clone()
+                &self.journal_before
+            };
+            Ok(JournalState {
+                journal_id: at.journal_id,
+                first_usn: self.first_usn,
+                next_usn: at.next_usn,
+                max_size: self.max_size,
             })
         }
 
@@ -543,6 +632,10 @@ mod tests {
         }
     }
 
+    fn fast(fake: &Fake, path: &Path, force_rescan: bool) -> Result<LoadedVolume, LoadError> {
+        load_fast_with(fake, fake.info(), path, force_rescan)
+    }
+
     fn searchable(ix: &VolumeIndex, frn: u64) -> bool {
         ix.find(frn).iter().any(|&s| ix.is_searchable(s))
     }
@@ -562,15 +655,109 @@ mod tests {
             .then_read(Ok((usn(1, 200), vec![create(50, 30, "baru.txt", 150)])));
         fake.forbid_scan = true;
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         assert_eq!(v.mode, Mode::Fast);
         assert!(!v.stale);
         assert!(searchable(&v.index, 50));
         assert_eq!(v.index.usn, Some(usn(1, 200)));
-        // Saved with the change and the new position.
+        assert!(v.save_error.is_none());
+        // One record is too few to rewrite the file; the next run replays it.
+        let saved = persist::load(&t.index()).unwrap();
+        assert!(!searchable(&saved, 50));
+        assert_eq!(saved.usn, Some(usn(1, 100)));
+    }
+
+    #[test]
+    fn large_catch_up_saves() {
+        let t = Temp::new("catch-up-large");
+        save_index(&t.index(), usn(1, 100));
+        let records: Vec<UsnRecord> = (0..SAVE_AFTER_RECORDS as u64)
+            .map(|i| create(10_000 + i, 30, &format!("f{i}.txt"), 101 + i as i64))
+            .collect();
+        let mut fake = Fake::new()
+            .journal_at(usn(1, 20_000))
+            .then_read(Ok((usn(1, 20_000), records)));
+        fake.forbid_scan = true;
+
+        let v = fast(&fake, &t.index(), false).unwrap();
+        assert!(!v.stale);
+        let saved = persist::load(&t.index()).unwrap();
+        assert!(searchable(&saved, 10_000));
+        assert_eq!(saved.usn, Some(usn(1, 20_000)));
+    }
+
+    #[test]
+    fn catch_up_far_behind_saves() {
+        let t = Temp::new("catch-up-behind");
+        save_index(&t.index(), usn(1, 100));
+        // 100 → 200 is more than half of a 100-byte journal.
+        let mut fake = Fake::new()
+            .journal_at(usn(1, 200))
+            .then_read(Ok((usn(1, 200), vec![create(50, 30, "baru.txt", 150)])));
+        fake.max_size = Some(100);
+        fake.forbid_scan = true;
+
+        fast(&fake, &t.index(), false).unwrap();
         let saved = persist::load(&t.index()).unwrap();
         assert!(searchable(&saved, 50));
         assert_eq!(saved.usn, Some(usn(1, 200)));
+    }
+
+    #[test]
+    fn position_below_first_usn_rescans() {
+        for saved_at in [0, 50] {
+            let t = Temp::new(&format!("below-first-{saved_at}"));
+            save_index(&t.index(), usn(1, saved_at));
+            let mut fake = Fake::new().journal_at(usn(1, 300));
+            fake.first_usn = 100;
+
+            let v = fast(&fake, &t.index(), false).unwrap();
+            assert!(fake.scanned(), "saved at {saved_at}");
+            assert_eq!(fake.read_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(v.index.usn, Some(usn(1, 300)));
+        }
+    }
+
+    #[test]
+    fn journal_failure_still_indexes_and_warns() {
+        let t = Temp::new("journal-fails");
+        let mut fake = Fake::new();
+        fake.journal_fails = true;
+
+        let v = fast(&fake, &t.index(), false).unwrap();
+        assert!(fake.scanned());
+        assert_eq!(v.mode, Mode::Fast);
+        assert!(searchable(&v.index, 40));
+        assert_eq!(v.index.usn, None);
+        assert!(
+            v.warnings.iter().any(|w| w.contains("journal")),
+            "{:?}",
+            v.warnings
+        );
+    }
+
+    #[test]
+    fn index_without_position_rescans() {
+        let t = Temp::new("no-position");
+        let ix = VolumeIndex::build(ntfs_info(), base_entries());
+        persist::save(&ix, &t.index()).unwrap();
+        let fake = Fake::new();
+
+        let v = fast(&fake, &t.index(), false).unwrap();
+        assert!(fake.scanned());
+        assert_eq!(fake.read_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(v.index.usn, Some(usn(1, 100)));
+    }
+
+    #[test]
+    fn save_failure_is_reported_not_fatal() {
+        let t = Temp::new("save-fails");
+        let path = t.0.join("no-such-folder").join("index-00C0FFEE.bin");
+        let fake = Fake::new();
+
+        let v = fast(&fake, &path, false).unwrap();
+        assert!(v.save_error.is_some());
+        assert!(searchable(&v.index, 40));
     }
 
     #[test]
@@ -580,7 +767,7 @@ mod tests {
         let mut fake = Fake::new().journal_at(usn(2, 300));
         fake.mft = Some([base_entries(), vec![raw(60, 30, "segar.txt", false, 5)]].concat());
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         assert!(fake.scanned());
         assert_eq!(v.mode, Mode::Fast);
         assert!(!v.stale);
@@ -597,7 +784,7 @@ mod tests {
             .journal_at(usn(1, 900))
             .then_read(Err(UsnError::Truncated));
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         assert!(fake.scanned());
         assert!(!v.stale);
         assert_eq!(v.index.usn, Some(usn(1, 900)));
@@ -609,7 +796,7 @@ mod tests {
         std::fs::write(t.index(), b"this is not an index at all").unwrap();
         let fake = Fake::new();
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         assert!(fake.scanned());
         assert_eq!(v.mode, Mode::Fast);
         assert!(!v.stale);
@@ -626,7 +813,7 @@ mod tests {
         // Files changed while the scan ran moved the journal on.
         fake.journal_after = usn(7, 99);
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         assert!(fake.scanned());
         assert_eq!(v.index.usn, Some(usn(7, 10)));
         assert_eq!(persist::load(&t.index()).unwrap().usn, Some(usn(7, 10)));
@@ -638,7 +825,7 @@ mod tests {
         save_index(&t.index(), usn(1, 100));
         let fake = Fake::new().journal_at(usn(1, 100));
 
-        let v = load_fast_with(&fake, &t.index(), true).unwrap();
+        let v = fast(&fake, &t.index(), true).unwrap();
         assert!(fake.scanned());
         assert_eq!(fake.read_calls.load(Ordering::SeqCst), 0);
         assert!(!v.stale);
@@ -657,7 +844,7 @@ mod tests {
             .then_read(Ok((usn(1, 150), Vec::new())));
         fake.forbid_scan = true;
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         assert_eq!(v.mode, Mode::Fast);
         assert!(!v.stale);
         assert_eq!(mtime(&t.index()), before, "index file was rewritten");
@@ -671,7 +858,7 @@ mod tests {
         fake.forbid_scan = true;
         fake.endless = true;
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         // 100 → 200 in steps of 10.
         assert_eq!(fake.read_calls.load(Ordering::SeqCst), 10);
         assert_eq!(v.index.usn, Some(usn(1, 200)));
@@ -698,7 +885,7 @@ mod tests {
             },
         );
 
-        let v = load_fast_with(&fake, &t.index(), false).unwrap();
+        let v = fast(&fake, &t.index(), false).unwrap();
         assert_eq!(v.mode, Mode::Fast);
         let slot = v.index.find(40)[0];
         let e = v.index.entry(slot);
@@ -832,5 +1019,89 @@ mod tests {
         assert_eq!(info.fs, FsKind::Other("exFAT".into()));
         assert_eq!(info.serial, 0xC0FFEE);
         assert_eq!(walk_info(&desc(&["C:\\"], "NTFS")).fs, FsKind::Ntfs);
+    }
+
+    /// `load_volume_with`, recording which roots were opened and walked.
+    fn route(
+        d: &VolumeDesc,
+        dir: &Path,
+        elevated: bool,
+        open_ok: bool,
+    ) -> (Result<LoadedVolume, LoadError>, Vec<String>, Vec<String>) {
+        let opened = Mutex::new(Vec::new());
+        let walked_roots = Mutex::new(Vec::new());
+        let open = |root: &str| -> io::Result<Box<dyn VolumeSource>> {
+            opened.lock().unwrap().push(root.to_string());
+            if !open_ok {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            let mut fake = Fake::new();
+            fake.info.root = root.to_string();
+            Ok(Box::new(fake))
+        };
+        let walk = |root: &Path| -> io::Result<Vec<RawEntry>> {
+            walked_roots
+                .lock()
+                .unwrap()
+                .push(root.display().to_string());
+            Ok(walked())
+        };
+        let r = load_volume_with(d, dir, elevated, false, &open, &walk);
+        (
+            r,
+            opened.into_inner().unwrap(),
+            walked_roots.into_inner().unwrap(),
+        )
+    }
+
+    #[test]
+    fn elevated_ntfs_takes_the_fast_path() {
+        let t = Temp::new("route-fast");
+        let (r, opened, walked) = route(&desc(&["C:\\"], "NTFS"), &t.0, true, true);
+        assert_eq!(r.unwrap().mode, Mode::Fast);
+        assert_eq!(opened, ["C:\\"]);
+        assert!(walked.is_empty());
+    }
+
+    #[test]
+    fn not_elevated_or_not_ntfs_walks() {
+        let t = Temp::new("route-slow");
+        let (r, opened, walked) = route(&desc(&["C:\\"], "NTFS"), &t.0, false, true);
+        assert_eq!(r.unwrap().mode, Mode::Slow);
+        assert!(opened.is_empty());
+        assert_eq!(walked, ["C:\\"]);
+
+        let t = Temp::new("route-fat");
+        let (r, opened, _) = route(&desc(&["G:\\"], "FAT32"), &t.0, true, true);
+        let v = r.unwrap();
+        assert_eq!(v.mode, Mode::Slow);
+        assert_eq!(v.index.info().fs, FsKind::Other("FAT32".into()));
+        assert!(opened.is_empty());
+    }
+
+    #[test]
+    fn open_failure_walks_with_a_warning() {
+        let t = Temp::new("route-open-fails");
+        let (r, opened, walked) = route(&desc(&["C:\\"], "NTFS"), &t.0, true, false);
+        let v = r.unwrap();
+        assert_eq!(v.mode, Mode::Slow);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(walked.len(), 1);
+        assert!(
+            v.warnings.iter().any(|w| w.contains("fast mode")),
+            "{:?}",
+            v.warnings
+        );
+    }
+
+    #[test]
+    fn folder_mount_is_opened_by_guid_but_indexed_by_mount_point() {
+        let t = Temp::new("route-folder");
+        let d = desc(&[r"C:\mnt\usb\"], "NTFS");
+        let (r, opened, _) = route(&d, &t.0, true, true);
+        let v = r.unwrap();
+        assert_eq!(v.mode, Mode::Fast);
+        assert_eq!(opened, [d.guid_path.as_str()]);
+        assert_eq!(v.index.info().root, r"C:\mnt\usb\");
     }
 }

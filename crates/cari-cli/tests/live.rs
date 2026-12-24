@@ -27,14 +27,15 @@ fn report(label: &str, took: Duration, volumes: &[LoadedVolume], dir: &std::path
         let file = cari_cli::paths::index_path_in(dir, info.serial);
         let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         println!(
-            "  {}  {:?}  {} entries  {:?}  stale={}  file {:.1} MB  save_error={:?}",
+            "  {}  {:?}  {} entries  {:?}  stale={}  file {:.1} MB  save_error={:?}  warnings={:?}",
             info.root,
             info.fs,
             v.index.live_len(),
             v.mode,
             v.stale,
             size as f64 / 1e6,
-            v.save_error
+            v.save_error,
+            v.warnings
         );
     }
 }
@@ -62,10 +63,15 @@ fn load_all_twice() {
     }
 
     let all_fast = second.iter().all(|v| v.mode == Mode::Fast);
-    if cari_win::is_elevated() && all_fast {
-        // Spec: restart from a saved index plus USN catch-up < 1 s.
+    let entries: usize = second.iter().map(|v| v.index.live_len()).sum();
+    if cari_win::is_elevated() && all_fast && entries <= 2_000_000 {
+        // Spec: restart from a saved index plus USN catch-up < 1 s, for the
+        // 2 million entries the performance targets are set at.
         assert!(took < Duration::from_secs(1), "second load took {took:?}");
     } else {
-        println!("not elevated (or a volume is slow): the 1 s target is not checked");
+        println!(
+            "second load {took:?} for {entries} entries (1 s target checked only when \
+             elevated, all fast and <= 2,000,000 entries)"
+        );
     }
 }

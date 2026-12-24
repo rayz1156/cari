@@ -8,15 +8,17 @@ use std::io;
 
 use cari_core::model::UsnState;
 use windows_sys::Win32::Foundation::{
-    ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
+    ERROR_ACCESS_DENIED, ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED,
+    ERROR_JOURNAL_NOT_ACTIVE, GENERIC_READ, GENERIC_WRITE,
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 use windows_sys::Win32::System::Ioctl::{
     CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_QUERY_USN_JOURNAL,
     FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V1, USN_JOURNAL_DATA_V0,
 };
 
 use crate::usn::{UsnParseError, UsnRecord, parse_usn_buffer};
-use crate::volume::{AlignedBuf, NtfsVolume, ioctl_in_buf, ioctl_out};
+use crate::volume::{AlignedBuf, NtfsVolume, ioctl_in_buf, ioctl_out, open_path};
 
 /// Size of a journal created by [`query`] when the volume has none.
 const CREATE_MAX_SIZE: u64 = 32 << 20;
@@ -46,6 +48,27 @@ pub enum UsnError {
     Parse(#[from] UsnParseError),
 }
 
+/// Where the journal stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalState {
+    pub journal_id: u64,
+    /// Oldest USN still held. A saved position below it has lost records.
+    pub first_usn: i64,
+    pub next_usn: i64,
+    /// `MaximumSize` in bytes, when the volume reports one.
+    pub max_size: Option<u64>,
+}
+
+impl JournalState {
+    /// The current end, as a position to save with an index.
+    pub fn position(&self) -> UsnState {
+        UsnState {
+            journal_id: self.journal_id,
+            next_usn: self.next_usn,
+        }
+    }
+}
+
 /// Maps the journal-specific Win32 errors; any other is `Io`.
 fn journal_error(e: io::Error) -> UsnError {
     match e.raw_os_error().map(|c| c as u32) {
@@ -63,26 +86,52 @@ fn query_data(vol: &NtfsVolume) -> Result<USN_JOURNAL_DATA_V0, UsnError> {
     Ok(data)
 }
 
-/// The journal's id and next USN. A volume without a journal gets one
-/// (32 MiB, growing by 8 MiB), which needs an elevated process; the query is
-/// then repeated, and `NotActive` means creating it did not help.
+/// Where the journal stands. A volume without a journal gets one (32 MiB,
+/// growing by 8 MiB), which needs an elevated process; the query is then
+/// repeated, and `NotActive` means creating it did not help.
 pub fn query(vol: &NtfsVolume) -> Result<UsnState, UsnError> {
+    query_state(vol).map(|s| s.position())
+}
+
+/// [`query`] with the journal's oldest USN and size as well.
+pub fn query_state(vol: &NtfsVolume) -> Result<JournalState, UsnError> {
     let data = match query_data(vol) {
         Err(UsnError::NotActive) => {
-            let create = CREATE_USN_JOURNAL_DATA {
-                MaximumSize: CREATE_MAX_SIZE,
-                AllocationDelta: CREATE_ALLOCATION_DELTA,
-            };
-            ioctl_in_buf(vol.handle(), FSCTL_CREATE_USN_JOURNAL, &create, &mut [])
-                .map_err(journal_error)?;
+            create(vol)?;
             query_data(vol)?
         }
         other => other?,
     };
-    Ok(UsnState {
+    Ok(JournalState {
         journal_id: data.UsnJournalID,
+        first_usn: data.FirstUsn,
         next_usn: data.NextUsn,
+        max_size: (data.MaximumSize > 0).then_some(data.MaximumSize),
     })
+}
+
+/// `FSCTL_CREATE_USN_JOURNAL`. If the read-only volume handle is refused,
+/// the volume is opened once more with write access just for this call.
+fn create(vol: &NtfsVolume) -> Result<(), UsnError> {
+    let data = CREATE_USN_JOURNAL_DATA {
+        MaximumSize: CREATE_MAX_SIZE,
+        AllocationDelta: CREATE_ALLOCATION_DELTA,
+    };
+    match ioctl_in_buf(vol.handle(), FSCTL_CREATE_USN_JOURNAL, &data, &mut []) {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            let writable = open_path(
+                vol.device(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+            )?;
+            ioctl_in_buf(&writable, FSCTL_CREATE_USN_JOURNAL, &data, &mut [])
+                .map(|_| ())
+                .map_err(journal_error)
+        }
+        Err(e) => Err(journal_error(e)),
+    }
 }
 
 /// Records written since `from`, and the position to read from next.
@@ -93,16 +142,20 @@ pub fn query(vol: &NtfsVolume) -> Result<UsnState, UsnError> {
 /// first batch.
 ///
 /// `Reset` when the journal's id is no longer `from.journal_id` (or it is
-/// being deleted), `Truncated` when the records after `from` were already
-/// discarded, `NotActive` when there is no journal. None of these creates a
-/// journal.
+/// being deleted), `Truncated` when `from` is below the journal's oldest
+/// record (reading would silently skip the lost ones), `NotActive` when there
+/// is no journal. None of these creates a journal.
 pub fn read(
     vol: &NtfsVolume,
     from: UsnState,
     wait: bool,
 ) -> Result<(UsnState, Vec<UsnRecord>), UsnError> {
-    if query_data(vol)?.UsnJournalID != from.journal_id {
+    let data = query_data(vol)?;
+    if data.UsnJournalID != from.journal_id {
         return Err(UsnError::Reset);
+    }
+    if from.next_usn < data.FirstUsn {
+        return Err(UsnError::Truncated);
     }
     // 8-byte aligned (page aligned in fact), as USN records expect.
     let mut buf = AlignedBuf::new(READ_BUF_LEN)?;

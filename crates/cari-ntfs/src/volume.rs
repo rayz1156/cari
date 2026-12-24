@@ -71,9 +71,13 @@ pub struct VolumeDesc {
 /// An owned Win32 handle, closed on drop.
 pub(crate) struct Handle(HANDLE);
 
-// SAFETY: a kernel handle may be used from any thread. Every call made
-// through it here is synchronous and passes its file offset explicitly, so
-// concurrent use (parallel `stat_by_frn`) shares no hidden state.
+// SAFETY: a kernel handle may be used from any thread. Handles here are
+// opened for synchronous I/O, so the kernel serialises the calls made on one
+// handle, and every read passes its file offset explicitly: concurrent use
+// (parallel `stat_by_frn`) shares no hidden state. One consequence: a
+// blocking `journal::read(.., wait = true)` holds the volume handle and
+// stalls every other call on it until a record arrives, so a waiting reader
+// (Plan 2's indexer) must use a handle of its own.
 unsafe impl Send for Handle {}
 // SAFETY: as above; `&Handle` only hands out the raw value to Win32 calls.
 unsafe impl Sync for Handle {}
@@ -112,7 +116,7 @@ fn checked_handle(h: HANDLE) -> io::Result<Handle> {
     }
 }
 
-fn open_path(path: &str, access: u32, share: u32, flags: u32) -> io::Result<Handle> {
+pub(crate) fn open_path(path: &str, access: u32, share: u32, flags: u32) -> io::Result<Handle> {
     let path = wide(path);
     // SAFETY: `path` is NUL-terminated and outlives the call; no security
     // attributes or template.
@@ -408,6 +412,8 @@ pub struct NtfsVolume {
     volume: Handle,
     /// The root directory: hint handle for `OpenFileById`.
     root_dir: Handle,
+    /// `\\.\C:` or the GUID path without its trailing backslash.
+    device: String,
     info: VolumeInfo,
     geo: Geometry,
     mft_start_lcn: u64,
@@ -482,6 +488,7 @@ impl NtfsVolume {
         let mut vol = NtfsVolume {
             volume,
             root_dir,
+            device: device.clone(),
             info: VolumeInfo {
                 serial,
                 root,
@@ -508,6 +515,11 @@ impl NtfsVolume {
     /// The raw volume handle, for the journal control codes.
     pub(crate) fn handle(&self) -> &Handle {
         &self.volume
+    }
+
+    /// The device path the volume handle was opened on.
+    pub(crate) fn device(&self) -> &str {
+        &self.device
     }
 
     /// The root directory's file reference as the file system reports it.
@@ -770,6 +782,7 @@ mod tests {
             volume: open_path(path.to_str().unwrap(), GENERIC_READ, share, 0).unwrap(),
             root_dir: open_path(dir, FILE_READ_ATTRIBUTES, share, FILE_FLAG_BACKUP_SEMANTICS)
                 .unwrap(),
+            device: path.to_str().unwrap().to_string(),
             info: VolumeInfo {
                 serial: 0,
                 root: "X:\\".into(),
