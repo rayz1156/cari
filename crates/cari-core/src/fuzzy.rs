@@ -227,12 +227,12 @@ mod tests {
             raw(104, 5, "$rahsia", false),
             raw(105, 5, "rahsia5.txt", false),
             raw(30, 5, "Dalam", true),
-            raw(106, 30, "$rahsia", false),
+            raw(106, 30, "$rahsia9", false),
         ]);
         ix.remove_frn(101);
         // `$` hides a name at the root only.
-        assert_eq!(suggest(&[&ix], "rahsia", 10, &[]), ["$rahsia", "rahsia5.txt"]);
-        assert_eq!(ix.full_path(ix.find(106)[0]), r"C:\Dalam\$rahsia");
+        assert_eq!(suggest(&[&ix], "rahsia", 10, &[]), ["rahsia5.txt", "$rahsia9"]);
+        assert_eq!(ix.full_path(ix.find(106)[0]), r"C:\Dalam\$rahsia9");
     }
 
     #[test]
