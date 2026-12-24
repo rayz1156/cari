@@ -57,6 +57,8 @@ fn parses_a_file() {
                 name: "Laporan.docx".into()
             }],
             data_size: Some(123456),
+            data_runs: Some(decode_runlist(&RUNS).unwrap()),
+            data_lowest_vcn: Some(0),
             has_attr_list: false,
         }
     );
@@ -133,6 +135,35 @@ fn named_streams_are_ignored() {
 fn only_the_first_extent_gives_the_size() {
     let rec = parse(RecordBuilder::new(10, 1).data_extent(16, 999, &RUNS), 10);
     assert_eq!(rec.data_size, None);
+}
+
+#[test]
+fn non_resident_data_gives_its_runs_and_lowest_vcn() {
+    let rec = parse(RecordBuilder::new(0, 1).data_extent(16, 0, &RUNS), 0);
+    assert_eq!(rec.data_runs, Some(decode_runlist(&RUNS).unwrap()));
+    assert_eq!(rec.data_lowest_vcn, Some(16));
+}
+
+#[test]
+fn resident_or_named_data_gives_no_runs() {
+    let rec = parse(RecordBuilder::new(10, 1).data_resident(17), 10);
+    assert_eq!((rec.data_runs, rec.data_lowest_vcn), (None, None));
+    let rec = parse(RecordBuilder::new(10, 1).data_stream("x", 26), 10);
+    assert_eq!((rec.data_runs, rec.data_lowest_vcn), (None, None));
+}
+
+#[test]
+fn a_bad_runlist_keeps_the_record_without_runs() {
+    // Length size 9 is invalid; the name and size must survive.
+    let rec = parse(
+        RecordBuilder::new(42, 1)
+            .name(ROOT, 1, "a.bin")
+            .data_nonresident(77, &[0x09, 0x00]),
+        42,
+    );
+    assert_eq!(rec.names.len(), 1);
+    assert_eq!(rec.data_size, Some(77));
+    assert_eq!((rec.data_runs, rec.data_lowest_vcn), (None, None));
 }
 
 #[test]

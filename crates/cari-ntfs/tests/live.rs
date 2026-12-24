@@ -1,0 +1,158 @@
+//! Tests against the real C: volume. The `#[ignore]` ones need an elevated
+//! terminal:
+//!
+//! `cargo test -p cari-ntfs --release --test live -- --ignored --nocapture`
+#![cfg(windows)]
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use cari_core::model::RawEntry;
+use cari_ntfs::volume::{NtfsVolume, list_volumes};
+
+const REC_NO_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+fn open_c() -> NtfsVolume {
+    NtfsVolume::open("C:\\").expect("open C: (run elevated)")
+}
+
+fn child<'a>(entries: &'a [RawEntry], parent: u64, name: &str) -> Option<&'a RawEntry> {
+    entries
+        .iter()
+        .find(|e| e.parent_frn == parent && e.name.eq_ignore_ascii_case(name))
+}
+
+#[test]
+fn list_volumes_has_c() {
+    let vols = list_volumes().unwrap();
+    for v in &vols {
+        println!(
+            "{} {:?} {:08X} {} removable={}",
+            v.guid_path, v.mount_points, v.serial, v.fs_name, v.removable
+        );
+    }
+    assert!(vols.iter().any(|v| {
+        v.mount_points
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("C:\\"))
+    }));
+}
+
+#[test]
+fn open_needs_elevation_and_fails_cleanly() {
+    let res = NtfsVolume::open("C:\\");
+    if cari_win::is_elevated() {
+        assert!(res.is_ok(), "{:?}", res.err());
+    } else {
+        let err = res
+            .err()
+            .expect("opening a raw volume must fail unelevated");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+}
+
+#[test]
+fn open_rejects_a_root_that_is_not_a_volume() {
+    for root in ["", "C", "relative\\path", "\\\\server\\share\\"] {
+        let err = NtfsVolume::open(root).err().expect(root);
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{root:?}: {err}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated terminal"]
+fn scan_c_root_is_record_5() {
+    let vol = open_c();
+    let info = vol.info();
+    assert_eq!(info.root, "C:\\");
+    assert_eq!(info.root_frn & REC_NO_MASK, 5, "{:#x}", info.root_frn);
+    let entries = vol.scan_mft(&|_, _| {}).unwrap();
+    let roots: Vec<_> = entries.iter().filter(|e| e.frn == info.root_frn).collect();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].parent_frn, info.root_frn);
+    assert!(roots[0].is_dir);
+}
+
+#[test]
+#[ignore = "needs an elevated terminal"]
+fn scan_c_matches_enum() {
+    let vol = open_c();
+    let root = vol.info().root_frn;
+    let scanned = vol.scan_mft(&|_, _| {}).unwrap();
+    let enumerated = vol.enum_usn_data().unwrap();
+
+    let a: HashSet<u64> = scanned.iter().map(|e| e.frn).collect();
+    let b: HashSet<u64> = enumerated.iter().map(|e| e.frn).collect();
+    let diff = a.len().abs_diff(b.len()) as f64 / a.len().max(b.len()) as f64;
+    println!(
+        "scan: {} entries, {} frns; enum: {} entries, {} frns; diff {:.3}%",
+        scanned.len(),
+        a.len(),
+        enumerated.len(),
+        b.len(),
+        diff * 100.0
+    );
+    assert!(diff < 0.01);
+
+    for entries in [&scanned, &enumerated] {
+        let windows = child(entries, root, "Windows").expect("C:\\Windows under the root");
+        assert!(windows.is_dir);
+        assert_eq!(entries.iter().filter(|e| e.frn == root).count(), 1);
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated terminal"]
+fn stat_known_file() {
+    let vol = open_c();
+    let root = vol.info().root_frn;
+    let entries = vol.scan_mft(&|_, _| {}).unwrap();
+    let windows = child(&entries, root, "Windows").unwrap();
+    let notepad = child(&entries, windows.frn, "notepad.exe").unwrap();
+    let meta = vol.stat_by_frn(notepad.frn).expect("stat notepad.exe");
+    println!("{meta:?}");
+    assert!(meta.size > 0);
+    assert!(!meta.is_dir);
+    assert!(meta.mtime > 0);
+    // The MFT scan and the file system agree on the size.
+    assert_eq!(meta.size, notepad.size);
+
+    let dir = vol.stat_by_frn(windows.frn).unwrap();
+    assert!(dir.is_dir);
+    // A reference that names no file.
+    assert_eq!(vol.stat_by_frn(0xFFFF_0000_FFFF_FFF0), None);
+}
+
+#[test]
+#[ignore = "needs an elevated terminal"]
+fn scan_time_and_count() {
+    let vol = open_c();
+    let start = Instant::now();
+    let last = std::cell::Cell::new((0, 0));
+    let (entries, stats) = vol
+        .scan_mft_with_stats(&|done, total| {
+            assert!(done <= total);
+            assert!(done >= last.get().0, "progress went backwards");
+            last.set((done, total));
+        })
+        .unwrap();
+    let elapsed = start.elapsed();
+    println!("scan of C: took {elapsed:?}: {} entries", entries.len());
+    println!("{stats:#?}");
+    println!("skipped: {}", stats.skipped());
+    assert_eq!(last.get().0, last.get().1, "progress must end at the total");
+    assert_eq!(stats.records, last.get().1);
+    assert!(elapsed.as_secs_f64() < 10.0, "scan took {elapsed:?}");
+
+    let start = Instant::now();
+    let enumerated = vol.enum_usn_data().unwrap();
+    println!(
+        "enum_usn_data took {:?}: {} entries",
+        start.elapsed(),
+        enumerated.len()
+    );
+}

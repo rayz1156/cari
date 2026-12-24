@@ -1,0 +1,997 @@
+//! Win32 access to mounted volumes: listing them, scanning the `$MFT` of an
+//! NTFS volume, enumerating it through the USN interface, and reading one
+//! file's metadata by reference number.
+//!
+//! Every unsafe call sits in a small safe function returning `io::Result`
+//! (or `Option`); handles and buffers are freed by RAII.
+
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::ffi::c_void;
+use std::io;
+use std::ptr::{NonNull, null, null_mut};
+
+use cari_core::model::{FsKind, Meta, RawEntry, VolumeInfo};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, GENERIC_READ, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileIdType,
+    FileStandardInfo, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
+    GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, OpenFileById, ReadFile,
+};
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::Ioctl::{
+    FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_VOLUME_DATA, FSCTL_QUERY_USN_JOURNAL, MFT_ENUM_DATA_V0,
+    NTFS_VOLUME_DATA_BUFFER, USN_JOURNAL_DATA_V0,
+};
+
+use crate::assemble::assemble;
+use crate::mft_map::{Block, Geometry, LayoutError, MftMap, Segment, mapped_bytes, plan_blocks};
+use crate::record::{MftRecord, RecordError, apply_fixup, parse_record};
+use crate::runlist::Run;
+use crate::scan::{ScanStats, parse_block, take_mft_extents};
+use crate::usn::parse_usn_buffer;
+
+/// Largest single read of the `$MFT`.
+const MAX_BLOCK: u64 = 8 << 20;
+/// Buffer alignment for raw volume reads; a page satisfies any sector size.
+const BUF_ALIGN: usize = 4096;
+const ROOT_REC_NO: u64 = 5;
+const FIXUP_STRIDE: usize = 512;
+const ENUM_BUF_LEN: usize = 1 << 20;
+
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_CDROM: u32 = 5;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+/// What the root of an NTFS volume normally carries: hidden, system, directory.
+const ROOT_ATTRS: u32 = 0x16;
+
+#[derive(thiserror::Error, Debug)]
+pub enum ScanError {
+    #[error("reading the volume failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("$MFT record 0 is damaged: {0}")]
+    Record(#[from] RecordError),
+    #[error("{0}")]
+    Layout(#[from] LayoutError),
+}
+
+/// A mounted volume, as listed by [`list_volumes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeDesc {
+    /// `\\?\Volume{…}\`.
+    pub guid_path: String,
+    /// Drive roots and folder mount points, each ending in `\`.
+    pub mount_points: Vec<String>,
+    pub serial: u32,
+    pub fs_name: String,
+    pub removable: bool,
+}
+
+// ---------------------------------------------------------------- handles
+
+/// An owned Win32 handle, closed on drop.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is valid (checked on creation) and closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A `FindFirstVolumeW` search, closed on drop.
+struct VolumeSearch(HANDLE);
+
+impl Drop for VolumeSearch {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful FindFirstVolumeW.
+        unsafe { FindVolumeClose(self.0) };
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn from_wide(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn checked_handle(h: HANDLE) -> io::Result<Handle> {
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(Handle(h))
+    }
+}
+
+fn open_path(path: &str, access: u32, share: u32, flags: u32) -> io::Result<Handle> {
+    let path = wide(path);
+    // SAFETY: `path` is NUL-terminated and outlives the call; no security
+    // attributes or template.
+    let h = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            share,
+            null(),
+            OPEN_EXISTING,
+            flags,
+            null_mut(),
+        )
+    };
+    checked_handle(h)
+}
+
+/// A zeroed, page-aligned byte buffer for raw volume reads.
+struct AlignedBuf {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+impl AlignedBuf {
+    fn new(len: usize) -> io::Result<Self> {
+        let layout = Layout::from_size_align(len.max(1), BUF_ALIGN)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: the layout has a non-zero size.
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
+            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        Ok(Self { ptr, layout })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the allocation is `layout.size()` initialised bytes owned
+        // by `self`, borrowed mutably through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Reads exactly `buf.len()` bytes at `offset`, looping over short reads.
+fn read_exact_at(h: &Handle, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let want = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+        let mut ov = OVERLAPPED {
+            Internal: 0,
+            InternalHigh: 0,
+            Anonymous: windows_sys::Win32::System::IO::OVERLAPPED_0 {
+                Anonymous: windows_sys::Win32::System::IO::OVERLAPPED_0_0 {
+                    Offset: offset as u32,
+                    OffsetHigh: (offset >> 32) as u32,
+                },
+            },
+            hEvent: null_mut(),
+        };
+        let mut got = 0u32;
+        // SAFETY: `buf` is valid for `want` bytes; the handle is synchronous,
+        // so OVERLAPPED only carries the offset and the call completes here.
+        let ok = unsafe { ReadFile(h.0, buf.as_mut_ptr(), want, &mut got, &mut ov) };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            return Err(err);
+        }
+        if got == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        offset = offset
+            .checked_add(u64::from(got))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        buf = &mut buf[got as usize..];
+    }
+    Ok(())
+}
+
+/// `DeviceIoControl` with raw buffers; returns the bytes written to `out`.
+///
+/// # Safety
+/// `inp` must be readable for `inp_len` bytes (or null with 0) and `out`
+/// writable for `out_len` bytes, for the whole call.
+unsafe fn device_io(
+    h: &Handle,
+    code: u32,
+    inp: *const c_void,
+    inp_len: usize,
+    out: *mut c_void,
+    out_len: usize,
+) -> io::Result<usize> {
+    let too_big = || io::Error::from(io::ErrorKind::InvalidInput);
+    let inp_len = u32::try_from(inp_len).map_err(|_| too_big())?;
+    let out_len = u32::try_from(out_len).map_err(|_| too_big())?;
+    let mut returned = 0u32;
+    // SAFETY: guaranteed by the caller; synchronous handle, no OVERLAPPED.
+    let ok = unsafe {
+        DeviceIoControl(
+            h.0,
+            code,
+            inp,
+            inp_len,
+            out,
+            out_len,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(returned as usize)
+}
+
+/// A control code whose output is one plain C struct.
+fn ioctl_out<O: Copy>(h: &Handle, code: u32, out: &mut O) -> io::Result<()> {
+    // SAFETY: no input; `out` is a live `O`, written as raw bytes, and every
+    // bit pattern is valid for the plain-data structs used here.
+    let n = unsafe { device_io(h, code, null(), 0, (out as *mut O).cast(), size_of::<O>())? };
+    if n < size_of::<O>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short ioctl output",
+        ));
+    }
+    Ok(())
+}
+
+/// A control code with one plain C struct in and a byte buffer out.
+fn ioctl_in_buf<I: Copy>(h: &Handle, code: u32, inp: &I, out: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `inp` is a live `I`; `out` is valid for its length.
+    unsafe {
+        device_io(
+            h,
+            code,
+            (inp as *const I).cast(),
+            size_of::<I>(),
+            out.as_mut_ptr().cast(),
+            out.len(),
+        )
+    }
+}
+
+/// The 64-bit file reference number of an open file.
+fn file_reference(h: &Handle) -> io::Result<u64> {
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; all zero is valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out pointer for the call.
+    if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow))
+}
+
+/// One `GetFileInformationByHandleEx` class into a plain C struct.
+fn file_info<T: Copy>(h: &Handle, class: i32) -> Option<T> {
+    let mut out = std::mem::MaybeUninit::<T>::zeroed();
+    // SAFETY: `out` is writable for size_of::<T>() bytes; T is the struct
+    // matching `class`.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(h.0, class, out.as_mut_ptr().cast(), size_of::<T>() as u32)
+    };
+    // SAFETY: zero-initialised and then filled by the call; T is plain data.
+    (ok != 0).then(|| unsafe { out.assume_init() })
+}
+
+// ---------------------------------------------------------------- listing
+
+/// Serial number and file system name of the volume at `root` (ending in `\`).
+fn volume_information(root: &str) -> io::Result<(u32, String)> {
+    let root = wide(root);
+    let mut serial = 0u32;
+    let mut fs = [0u16; 64];
+    // SAFETY: `root` is NUL-terminated; the name buffer is not requested; the
+    // out pointers are valid and `fs` holds the length passed.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            &mut serial,
+            null_mut(),
+            null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((serial, from_wide(&fs)))
+}
+
+/// Every path the volume is mounted at.
+fn volume_path_names(guid_path: &str) -> io::Result<Vec<String>> {
+    let name = wide(guid_path);
+    let mut buf = vec![0u16; 512];
+    loop {
+        let mut needed = 0u32;
+        // SAFETY: `name` is NUL-terminated; `buf` holds the length passed.
+        let ok = unsafe {
+            GetVolumePathNamesForVolumeNameW(
+                name.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_MORE_DATA as i32) || needed as usize <= buf.len() {
+            return Err(err);
+        }
+        buf.resize(needed as usize, 0);
+    }
+    // A list of NUL-terminated strings ending with an empty one.
+    Ok(buf
+        .split(|&c| c == 0)
+        .take_while(|s| !s.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect())
+}
+
+fn drive_type(root: &str) -> u32 {
+    let root = wide(root);
+    // SAFETY: `root` is NUL-terminated.
+    unsafe { GetDriveTypeW(root.as_ptr()) }
+}
+
+/// Mounted volumes, minus CD/DVD drives and volumes with no mount point.
+/// A volume whose details cannot be read (an empty card reader) is left out.
+pub fn list_volumes() -> io::Result<Vec<VolumeDesc>> {
+    let mut name = [0u16; 260];
+    // SAFETY: `name` holds the length passed.
+    let h = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let search = VolumeSearch(h);
+
+    let mut out = Vec::new();
+    loop {
+        if let Some(desc) = describe_volume(&from_wide(&name)) {
+            out.push(desc);
+        }
+        // SAFETY: `search` is open; `name` holds the length passed.
+        if unsafe { FindNextVolumeW(search.0, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                return Ok(out);
+            }
+            return Err(err);
+        }
+    }
+}
+
+fn describe_volume(guid_path: &str) -> Option<VolumeDesc> {
+    let mount_points = volume_path_names(guid_path).ok()?;
+    if mount_points.is_empty() {
+        return None;
+    }
+    let kind = drive_type(guid_path);
+    if kind == DRIVE_CDROM {
+        return None;
+    }
+    let (serial, fs_name) = volume_information(guid_path).ok()?;
+    Some(VolumeDesc {
+        guid_path: guid_path.to_string(),
+        mount_points,
+        serial,
+        fs_name,
+        removable: kind == DRIVE_REMOVABLE,
+    })
+}
+
+// ---------------------------------------------------------------- NtfsVolume
+
+/// An NTFS volume opened for raw reading. Needs an elevated process.
+pub struct NtfsVolume {
+    volume: Handle,
+    /// The root directory: hint handle for `OpenFileById`.
+    root_dir: Handle,
+    info: VolumeInfo,
+    geo: Geometry,
+    mft_start_lcn: u64,
+}
+
+/// What record 0 says about the `$MFT` itself.
+struct MftHeader {
+    seq: u16,
+    /// Real size of its data, in bytes.
+    size: u64,
+    /// The extent starting at VCN 0.
+    runs: Vec<Run>,
+}
+
+/// `("C:\", r"\\.\C:")` for a drive root, or the GUID path with and without
+/// its trailing backslash.
+fn parse_root(root: &str) -> io::Result<(String, String)> {
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    let b = trimmed.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let letter = char::from(b[0].to_ascii_uppercase());
+        return Ok((format!("{letter}:\\"), format!(r"\\.\{letter}:")));
+    }
+    let is_guid = trimmed
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\Volume{"))
+        && trimmed.ends_with('}');
+    if is_guid {
+        return Ok((format!("{trimmed}\\"), trimmed.to_string()));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("not a drive root or volume GUID path: {root:?}"),
+    ))
+}
+
+impl NtfsVolume {
+    /// Opens the volume mounted at `root` (`"C:\\"`, `"C:"` or a
+    /// `\\?\Volume{…}\` path). Fails with `PermissionDenied` when the process
+    /// is not elevated and `Unsupported` when the volume is not NTFS.
+    pub fn open(root: &str) -> io::Result<NtfsVolume> {
+        let (root, device) = parse_root(root)?;
+        let (serial, fs) = volume_information(&root)?;
+        if !fs.eq_ignore_ascii_case("NTFS") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{root} is {fs}, not NTFS"),
+            ));
+        }
+        let share_all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let root_dir = open_path(
+            &root,
+            FILE_READ_ATTRIBUTES,
+            share_all,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )?;
+        let volume = open_path(&device, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)?;
+
+        // SAFETY: plain data; all zero is valid.
+        let mut data: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
+        ioctl_out(&volume, FSCTL_GET_NTFS_VOLUME_DATA, &mut data)?;
+        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+        let geo = Geometry::new(
+            u64::from(data.BytesPerSector),
+            u64::from(data.BytesPerCluster),
+            u64::from(data.BytesPerFileRecordSegment),
+        )
+        .map_err(|e| bad(&e.to_string()))?;
+        let mft_start_lcn =
+            u64::try_from(data.MftStartLcn).map_err(|_| bad("negative MftStartLcn"))?;
+
+        let mut vol = NtfsVolume {
+            volume,
+            root_dir,
+            info: VolumeInfo {
+                serial,
+                root,
+                fs: FsKind::Ntfs,
+                root_frn: 0,
+            },
+            geo,
+            mft_start_lcn,
+        };
+        // Record 5 carries the sequence number the index must match; the
+        // root's file id is the same reference, read another way.
+        vol.info.root_frn = match vol.root_record() {
+            Ok(frn) => frn,
+            Err(_) => file_reference(&vol.root_dir)?,
+        };
+        Ok(vol)
+    }
+
+    pub fn info(&self) -> VolumeInfo {
+        self.info.clone()
+    }
+
+    /// Reads every `$MFT` record and joins them into entries. Damaged records
+    /// are skipped; see [`NtfsVolume::scan_mft_with_stats`] for how many.
+    pub fn scan_mft(&self, progress: &dyn Fn(u64, u64)) -> Result<Vec<RawEntry>, ScanError> {
+        self.scan_mft_with_stats(progress)
+            .map(|(entries, _)| entries)
+    }
+
+    /// [`NtfsVolume::scan_mft`], also returning what was skipped.
+    ///
+    /// `progress(records_done, total_records)` is called after each block.
+    pub fn scan_mft_with_stats(
+        &self,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<(Vec<RawEntry>, ScanStats), ScanError> {
+        let header = self.read_mft_header()?;
+        let rl = self.geo.record();
+        let total = header.size / rl;
+        let mut map = MftMap::default();
+        map.add(0, header.runs)?;
+
+        let mut buf = AlignedBuf::new(self.block_buf_len())?;
+        let mut records: Vec<MftRecord> = Vec::new();
+        let mut stats = ScanStats::default();
+        let mut next = 0;
+        progress(0, total);
+        while next < total {
+            let segments = map.segments(self.geo.cluster())?;
+            let end = total.min(mapped_bytes(&segments) / rl);
+            if end <= next {
+                // The rest of the $MFT lives in extents not found so far.
+                return Err(LayoutError::Incomplete.into());
+            }
+            for block in plan_blocks(&segments, &self.geo, next, end, MAX_BLOCK)? {
+                let bytes = self.read_block(&block, &mut buf)?;
+                let mut recs = parse_block(bytes, block.first_record, rl as usize, &mut stats);
+                for (vcn, runs) in take_mft_extents(&mut recs, header.seq) {
+                    map.add(vcn, runs)?;
+                }
+                records.append(&mut recs);
+                progress(block.first_record + block.records, total);
+            }
+            next = end;
+        }
+        Ok((assemble(records), stats))
+    }
+
+    /// Every file and directory through `FSCTL_ENUM_USN_DATA`: names and
+    /// parents only, sizes and times 0. Slower than the `$MFT` scan but
+    /// independent of its layout.
+    pub fn enum_usn_data(&self) -> io::Result<Vec<RawEntry>> {
+        let high_usn = self.next_usn().unwrap_or(i64::MAX);
+        let mut input = MFT_ENUM_DATA_V0 {
+            StartFileReferenceNumber: 0,
+            LowUsn: 0,
+            HighUsn: high_usn,
+        };
+        let root = self.info.root_frn;
+        let mut out = vec![RawEntry {
+            frn: root,
+            parent_frn: root,
+            name: ".".to_string(),
+            is_dir: true,
+            size: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: ROOT_ATTRS,
+        }];
+        let mut buf = vec![0u8; ENUM_BUF_LEN];
+        loop {
+            let n = match ioctl_in_buf(&self.volume, FSCTL_ENUM_USN_DATA, &input, &mut buf) {
+                Ok(n) => n,
+                Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) => break,
+                Err(e) => return Err(e),
+            };
+            let (next, records) = parse_usn_buffer(&buf[..n])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            for r in records {
+                if r.frn == root {
+                    // The root may be listed, possibly as its own parent; it
+                    // is already in `out`, named like the $MFT scan names it.
+                    out[0].attrs = r.attrs | FILE_ATTRIBUTE_DIRECTORY;
+                    continue;
+                }
+                out.push(RawEntry {
+                    frn: r.frn,
+                    parent_frn: r.parent_frn,
+                    name: r.name,
+                    is_dir: r.attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+                    size: 0,
+                    mtime: 0,
+                    ctime: 0,
+                    attrs: r.attrs,
+                });
+            }
+            let next = next as u64;
+            if next <= input.StartFileReferenceNumber {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FSCTL_ENUM_USN_DATA did not advance",
+                ));
+            }
+            input.StartFileReferenceNumber = next;
+        }
+        Ok(out)
+    }
+
+    /// Size, times and attributes of the file with reference `frn`; `None`
+    /// on any error (typically: the file is gone).
+    pub fn stat_by_frn(&self, frn: u64) -> Option<Meta> {
+        let id = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: frn as i64 },
+        };
+        // SAFETY: `id` is a valid descriptor; the hint is an open handle on
+        // the same volume; no security attributes.
+        let h = unsafe {
+            OpenFileById(
+                self.root_dir.0,
+                &id,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        let h = checked_handle(h).ok()?;
+        let basic: FILE_BASIC_INFO = file_info(&h, FileBasicInfo)?;
+        let standard: FILE_STANDARD_INFO = file_info(&h, FileStandardInfo)?;
+        Some(Meta {
+            size: u64::try_from(standard.EndOfFile).ok()?,
+            mtime: basic.LastWriteTime,
+            ctime: basic.CreationTime,
+            attrs: basic.FileAttributes,
+            is_dir: standard.Directory != 0,
+        })
+    }
+
+    // ------------------------------------------------------------ internals
+
+    /// Room for one block of [`plan_blocks`], plus a sector on each side.
+    fn block_buf_len(&self) -> usize {
+        // At most 8 MiB + 128 KiB: fits any usize.
+        (MAX_BLOCK + 2 * self.geo.sector()) as usize
+    }
+
+    /// Reads one block and returns its whole records.
+    fn read_block<'b>(&self, block: &Block, buf: &'b mut AlignedBuf) -> io::Result<&'b mut [u8]> {
+        let buf = buf.as_mut_slice();
+        let len = usize::try_from(block.buf_len()).unwrap_or(usize::MAX);
+        let skip = block.skip as usize;
+        let records = (block.records * self.geo.record()) as usize;
+        if len > buf.len() || skip + records > len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT block too large",
+            ));
+        }
+        let mut pos = 0;
+        for piece in &block.pieces {
+            let n = piece.len as usize;
+            read_exact_at(&self.volume, piece.pbyte, &mut buf[pos..pos + n])?;
+            pos += n;
+        }
+        Ok(&mut buf[skip..skip + records])
+    }
+
+    /// Reads and parses one record through `segments`.
+    fn read_record(
+        &self,
+        segments: &[Segment],
+        rec_no: u64,
+    ) -> Result<Option<MftRecord>, ScanError> {
+        let blocks = plan_blocks(segments, &self.geo, rec_no, rec_no + 1, self.geo.record())?;
+        let block = blocks.first().ok_or(LayoutError::Incomplete)?;
+        let len = usize::try_from(block.buf_len()).map_err(|_| LayoutError::Overflow)?;
+        let mut buf = AlignedBuf::new(len)?;
+        let rec = self.read_block(block, &mut buf)?;
+        apply_fixup(rec, FIXUP_STRIDE)?;
+        Ok(parse_record(rec, rec_no)?)
+    }
+
+    /// Record 0, read where the boot sector says the `$MFT` starts.
+    fn read_mft_header(&self) -> Result<MftHeader, ScanError> {
+        let start = self
+            .mft_start_lcn
+            .checked_mul(self.geo.cluster())
+            .ok_or(LayoutError::Overflow)?;
+        let first = Segment {
+            vbyte: 0,
+            pbyte: start,
+            len: self.geo.record().next_multiple_of(self.geo.cluster()),
+        };
+        let rec = self
+            .read_record(&[first], 0)?
+            .ok_or(LayoutError::MissingRuns)?;
+        match (rec.base, rec.data_lowest_vcn, rec.data_runs, rec.data_size) {
+            (None, Some(0), Some(runs), Some(size)) if !runs.is_empty() => Ok(MftHeader {
+                seq: rec.seq,
+                size,
+                runs,
+            }),
+            _ => Err(LayoutError::MissingRuns.into()),
+        }
+    }
+
+    /// The full reference of record 5, the root directory.
+    fn root_record(&self) -> Result<u64, ScanError> {
+        let header = self.read_mft_header()?;
+        let mut map = MftMap::default();
+        map.add(0, header.runs)?;
+        let segments = map.segments(self.geo.cluster())?;
+        match self.read_record(&segments, ROOT_REC_NO)? {
+            Some(rec) if rec.is_dir && rec.base.is_none() => Ok(rec.frn()),
+            _ => Err(LayoutError::MissingRuns.into()),
+        }
+    }
+
+    /// The journal's next USN, if it has one.
+    fn next_usn(&self) -> io::Result<i64> {
+        // SAFETY: plain data; all zero is valid.
+        let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
+        ioctl_out(&self.volume, FSCTL_QUERY_USN_JOURNAL, &mut data)?;
+        Ok(data.NextUsn)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
+/// The scan run over a synthetic `$MFT` in an ordinary file, so it needs no
+/// elevation: same reads, same block planning, same parsing.
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::test_support::RecordBuilder;
+    use super::*;
+
+    const SECTOR: u64 = 512;
+    const CLUSTER: u64 = 4096;
+    const RL: usize = 1024;
+    const MFT_SEQ: u16 = 1;
+    const ROOT: u64 = 5 | 5 << 48;
+
+    /// A scratch directory removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("cari-ntfs-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Writes `records` (by record number) into an image whose `$MFT`
+    /// clusters are `extents` (VCN order), and opens it as a volume.
+    fn image(
+        scratch: &Scratch,
+        clusters: u64,
+        mft_vcn_to_lcn: &[u64],
+        records: Vec<(u64, Vec<u8>)>,
+    ) -> NtfsVolume {
+        let mut img = vec![0u8; (clusters * CLUSTER) as usize];
+        for (rec_no, bytes) in records {
+            let vbyte = rec_no * RL as u64;
+            let lcn = mft_vcn_to_lcn[(vbyte / CLUSTER) as usize];
+            let at = (lcn * CLUSTER + vbyte % CLUSTER) as usize;
+            img[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        let path = scratch.0.join("volume.img");
+        std::fs::write(&path, img).unwrap();
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let dir = scratch.0.to_str().unwrap();
+        NtfsVolume {
+            volume: open_path(path.to_str().unwrap(), GENERIC_READ, share, 0).unwrap(),
+            root_dir: open_path(dir, FILE_READ_ATTRIBUTES, share, FILE_FLAG_BACKUP_SEMANTICS)
+                .unwrap(),
+            info: VolumeInfo {
+                serial: 0,
+                root: "X:\\".into(),
+                fs: FsKind::Ntfs,
+                root_frn: ROOT,
+            },
+            geo: Geometry::new(SECTOR, CLUSTER, RL as u64).unwrap(),
+            mft_start_lcn: mft_vcn_to_lcn[0],
+        }
+    }
+
+    fn file(rec_no: u64, name: &str, size: u64) -> (u64, Vec<u8>) {
+        let r = RecordBuilder::new(rec_no, 1)
+            .std(1, 2, 0x20)
+            .name(ROOT, 1, name)
+            .data_nonresident(size, &[0x11, 0x01, 0x63, 0x00]);
+        (rec_no, r.build(RL, SECTOR as usize))
+    }
+
+    fn root_dir() -> (u64, Vec<u8>) {
+        let r = RecordBuilder::new(5, 5)
+            .dir(true)
+            .std(1, 2, 0x16)
+            .name(ROOT, 3, ".");
+        (5, r.build(RL, SECTOR as usize))
+    }
+
+    fn mft_record(real_size: u64, runlist: &[u8]) -> (u64, Vec<u8>) {
+        let r = RecordBuilder::new(0, MFT_SEQ)
+            .attr_list()
+            .name(ROOT, 3, "$MFT")
+            .data_nonresident(real_size, runlist);
+        (0, r.build(RL, SECTOR as usize))
+    }
+
+    /// A 48-record $MFT in three fragments, VCNs 0-3 at LCN 10, 4-7 at
+    /// LCN 30 and 8-11 at LCN 20. Record 0 maps only the first two; the
+    /// third is in extension record 3.
+    fn fragmented(scratch: &Scratch, with_extension: bool) -> NtfsVolume {
+        let lcns = [10, 11, 12, 13, 30, 31, 32, 33, 20, 21, 22, 23];
+        // Runs: (len 4, LCN 10), (len 4, LCN +20).
+        let mut recs = vec![
+            mft_record(48 * RL as u64, &[0x11, 0x04, 0x0A, 0x11, 0x04, 0x14, 0x00]),
+            root_dir(),
+            file(16, "second-fragment.txt", 100),
+            file(33, "third-fragment.txt", 200),
+            file(47, "last.txt", 300),
+        ];
+        if with_extension {
+            let ext = RecordBuilder::new(3, 1)
+                .base(u64::from(MFT_SEQ) << 48)
+                .data_extent(8, 0, &[0x11, 0x04, 0x14, 0x00]);
+            recs.push((3, ext.build(RL, SECTOR as usize)));
+        }
+        let mut baad = file(34, "x", 1).1;
+        baad[..4].copy_from_slice(b"BAAD");
+        recs.push((34, baad));
+        let mut torn = file(20, "torn.txt", 1).1;
+        torn[1023] ^= 0xFF;
+        recs.push((20, torn));
+        image(scratch, 34, &lcns, recs)
+    }
+
+    #[test]
+    fn scans_a_fragmented_mft_through_its_extension_record() {
+        let scratch = Scratch::new("fragmented");
+        let vol = fragmented(&scratch, true);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (entries, stats) = vol
+            .scan_mft_with_stats(&|done, total| calls.borrow_mut().push((done, total)))
+            .unwrap();
+
+        let names: Vec<(&str, u64)> = entries.iter().map(|e| (e.name.as_str(), e.size)).collect();
+        assert_eq!(
+            names,
+            [
+                ("$MFT", 48 * RL as u64),
+                (".", 0),
+                ("second-fragment.txt", 100),
+                ("third-fragment.txt", 200),
+                ("last.txt", 300),
+            ]
+        );
+        let root = entries.iter().find(|e| e.name == ".").unwrap();
+        assert_eq!((root.frn, root.parent_frn, root.is_dir), (ROOT, ROOT, true));
+
+        assert_eq!(stats.records, 48);
+        assert_eq!(stats.in_use, 6); // $MFT, extension, root, three files
+        assert_eq!((stats.baad, stats.fixup_failed), (1, 1));
+        assert_eq!(stats.zeroed, 40);
+        assert_eq!(stats.skipped(), 42);
+
+        let calls = calls.into_inner();
+        assert_eq!(calls.first(), Some(&(0, 48)));
+        assert_eq!(calls.last(), Some(&(48, 48)));
+        assert!(calls.windows(2).all(|w| w[0].0 <= w[1].0));
+    }
+
+    #[test]
+    fn root_frn_comes_from_record_5() {
+        let scratch = Scratch::new("root");
+        let vol = fragmented(&scratch, true);
+        assert_eq!(vol.root_record().unwrap(), ROOT);
+    }
+
+    #[test]
+    fn a_missing_extent_is_a_layout_error() {
+        let scratch = Scratch::new("missing");
+        let vol = fragmented(&scratch, false);
+        let err = vol.scan_mft(&|_, _| {}).unwrap_err();
+        assert!(
+            matches!(err, ScanError::Layout(LayoutError::Incomplete)),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn runs_past_the_end_of_the_device_are_an_io_error() {
+        let scratch = Scratch::new("short");
+        // 64 records claimed and mapped (VCN 0..16 at LCN 10), but the image
+        // ends after 16 clusters.
+        let lcns: Vec<u64> = (10..16).collect();
+        let vol = image(
+            &scratch,
+            16,
+            &lcns,
+            vec![
+                mft_record(64 * RL as u64, &[0x11, 0x10, 0x0A, 0x00]),
+                root_dir(),
+            ],
+        );
+        let err = vol.scan_mft(&|_, _| {}).unwrap_err();
+        match err {
+            ScanError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_0_is_an_error_not_a_panic() {
+        let scratch = Scratch::new("rec0");
+        let mut rec0 = mft_record(48 * RL as u64, &[0x11, 0x04, 0x0A, 0x00]).1;
+        rec0[511] ^= 0xFF;
+        let vol = image(&scratch, 16, &[10, 11, 12, 13], vec![(0, rec0)]);
+        assert!(matches!(
+            vol.scan_mft(&|_, _| {}),
+            Err(ScanError::Record(RecordError::FixupMismatch))
+        ));
+        // No runs at all: a resident $DATA.
+        let rec0 = RecordBuilder::new(0, 1).data_resident(10).build(RL, 512);
+        let vol = image(&scratch, 16, &[10, 11, 12, 13], vec![(0, rec0)]);
+        assert!(matches!(
+            vol.scan_mft(&|_, _| {}),
+            Err(ScanError::Layout(LayoutError::MissingRuns))
+        ));
+    }
+
+    #[test]
+    fn stat_by_frn_reads_a_real_file_and_misses_cleanly() {
+        let scratch = Scratch::new("stat");
+        let vol = fragmented(&scratch, true);
+        let path = scratch.0.join("hello.txt");
+        std::fs::write(&path, b"hello, world").unwrap();
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let h = open_path(path.to_str().unwrap(), FILE_READ_ATTRIBUTES, share, 0).unwrap();
+        let frn = file_reference(&h).unwrap();
+        drop(h);
+
+        let meta = vol.stat_by_frn(frn).unwrap();
+        assert_eq!(meta.size, 12);
+        assert!(!meta.is_dir);
+        assert!(meta.mtime > 0 && meta.ctime > 0);
+
+        let dir = open_path(
+            scratch.0.to_str().unwrap(),
+            FILE_READ_ATTRIBUTES,
+            share,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+        .unwrap();
+        let dir_frn = file_reference(&dir).unwrap();
+        assert!(vol.stat_by_frn(dir_frn).unwrap().is_dir);
+
+        // Same record, another incarnation: the sequence number differs.
+        let stale = frn.wrapping_add(1 << 48);
+        assert_eq!(vol.stat_by_frn(stale), None);
+        // A record number far past any real $MFT.
+        assert_eq!(vol.stat_by_frn(0x0001_0000_FFFF_FFF0), None);
+    }
+
+    #[test]
+    fn parse_root_accepts_drives_and_guid_paths() {
+        assert_eq!(parse_root("c:").unwrap(), ("C:\\".into(), r"\\.\C:".into()));
+        assert_eq!(
+            parse_root("D:\\").unwrap(),
+            ("D:\\".into(), r"\\.\D:".into())
+        );
+        assert_eq!(
+            parse_root("e:/").unwrap(),
+            ("E:\\".into(), r"\\.\E:".into())
+        );
+        let guid = r"\\?\Volume{056d3376-3fd5-4076-b528-5bbf27ef0953}";
+        assert_eq!(
+            parse_root(&format!("{guid}\\")).unwrap(),
+            (format!("{guid}\\"), guid.into())
+        );
+        for bad in ["", "C", "1:", "CC:", r"\\?\Volume{x", r"C:\Windows"] {
+            assert!(parse_root(bad).is_err(), "{bad:?}");
+        }
+    }
+}

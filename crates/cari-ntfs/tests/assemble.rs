@@ -18,6 +18,8 @@ fn rec(rec_no: u64, seq: u16) -> MftRecord {
         std: None,
         names: Vec::new(),
         data_size: None,
+        data_runs: None,
+        data_lowest_vcn: None,
         has_attr_list: false,
     }
 }

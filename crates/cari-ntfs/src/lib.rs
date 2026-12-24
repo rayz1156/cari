@@ -1,9 +1,14 @@
-//! Pure parsing of NTFS on-disk structures. Input is untrusted: nothing here panics.
+//! Parsing of NTFS on-disk structures (pure; input is untrusted, nothing
+//! panics) and, on Windows, access to live volumes.
 
 pub mod assemble;
+pub mod mft_map;
 pub mod record;
 pub mod runlist;
+pub mod scan;
 pub mod usn;
+#[cfg(windows)]
+pub mod volume;
 
 pub use assemble::assemble;
 pub use record::{FileName, MftRecord, RecordError, StdInfo, apply_fixup, parse_record};

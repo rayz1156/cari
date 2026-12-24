@@ -60,7 +60,17 @@ name = "cari-ntfs"
 version = "0.1.0"
 dependencies = [
  "cari-core",
+ "cari-win",
+ "rayon",
  "thiserror",
+ "windows-sys",
+]
+
+[[package]]
+name = "cari-win"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

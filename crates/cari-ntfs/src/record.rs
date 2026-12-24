@@ -1,3 +1,5 @@
+use crate::runlist::{Run, decode_runlist};
+
 #[derive(thiserror::Error, Debug)]
 pub enum RecordError {
     #[error("update sequence mismatch")]
@@ -31,6 +33,11 @@ pub struct MftRecord {
     pub std: Option<StdInfo>,
     pub names: Vec<FileName>,
     pub data_size: Option<u64>,
+    /// Runs of the first non-resident unnamed `$DATA` extent in this record.
+    /// `None` when there is none or its runlist does not decode.
+    pub data_runs: Option<Vec<Run>>,
+    /// First VCN that `data_runs` maps; `Some` exactly when `data_runs` is.
+    pub data_lowest_vcn: Option<u64>,
     pub has_attr_list: bool,
 }
 
@@ -134,6 +141,8 @@ pub fn parse_record(rec: &[u8], rec_no: u64) -> Result<Option<MftRecord>, Record
         std: None,
         names: Vec::new(),
         data_size: None,
+        data_runs: None,
+        data_lowest_vcn: None,
         has_attr_list: false,
     };
 
@@ -190,8 +199,14 @@ fn read_attribute(ty: u32, attr: &[u8], out: &mut MftRecord) -> Option<()> {
                 if attr.len() < NON_RESIDENT_HEADER_LEN {
                     return None;
                 }
+                let lowest_vcn = u64_at(attr, 0x10)?;
+                if out.data_runs.is_none() {
+                    // A bad runlist only loses the mapping, never the file.
+                    out.data_runs = data_runs(attr);
+                    out.data_lowest_vcn = out.data_runs.as_ref().map(|_| lowest_vcn);
+                }
                 // Only the extent starting at VCN 0 records the file size.
-                if u64_at(attr, 0x10)? == 0 {
+                if lowest_vcn == 0 {
                     Some(u64_at(attr, 0x30)?)
                 } else {
                     None
@@ -202,6 +217,15 @@ fn read_attribute(ty: u32, attr: &[u8], out: &mut MftRecord) -> Option<()> {
         _ => {}
     }
     Some(())
+}
+
+/// Decodes the mapping pairs of a non-resident attribute.
+fn data_runs(attr: &[u8]) -> Option<Vec<Run>> {
+    let off = usize::from(u16_at(attr, 0x20)?);
+    if off < NON_RESIDENT_HEADER_LEN {
+        return None;
+    }
+    decode_runlist(attr.get(off..)?).ok()
 }
 
 fn file_name(value: &[u8]) -> Option<FileName> {
