@@ -13,6 +13,7 @@ const MAX_DEPTH: usize = 4096;
 const ATTR_HIDDEN: u32 = 0x2;
 const ATTR_SYSTEM: u32 = 0x4;
 
+#[derive(Clone)]
 pub struct VolumeIndex {
     info: VolumeInfo,
     pub usn: Option<UsnState>,
@@ -69,6 +70,39 @@ impl VolumeIndex {
         ix.recount_children();
         ix.rebuild_pending(&parent_frns);
         ix.live = ix.entries.len();
+        ix
+    }
+
+    /// Reassemble a persisted index, deriving `by_frn`, `pending_children`,
+    /// `child_count` and the live count. The caller must have checked that
+    /// every name range, slot and parent reference is valid.
+    pub(crate) fn from_parts(
+        info: VolumeInfo,
+        usn: Option<UsnState>,
+        entries: Vec<Entry>,
+        names: String,
+        lowers: String,
+        root: Option<u32>,
+        orphans: &[(u32, u64)],
+    ) -> VolumeIndex {
+        let is_live = |e: &Entry| e.flags & flags::DELETED == 0;
+        let mut pending_children: HashMap<u64, Vec<u32>> = HashMap::new();
+        for &(slot, parent_frn) in orphans {
+            pending_children.entry(parent_frn).or_default().push(slot);
+        }
+        let mut ix = VolumeIndex {
+            info,
+            usn,
+            by_frn: FrnTable::from_entries(&entries, is_live),
+            live: entries.iter().filter(|e| is_live(e)).count(),
+            entries,
+            names,
+            lowers,
+            root,
+            pending_children,
+            child_count: Vec::new(),
+        };
+        ix.recount_children();
         ix
     }
 
@@ -243,6 +277,11 @@ impl VolumeIndex {
     /// `lower_off` is non-decreasing across slots.
     pub(crate) fn lower_arena(&self) -> &str {
         &self.lowers
+    }
+
+    /// The original-case name arena.
+    pub(crate) fn name_arena(&self) -> &str {
+        &self.names
     }
 
     /// All slots for a FRN (more than one for hard links), in unspecified
@@ -433,6 +472,28 @@ impl VolumeIndex {
         // entries (and descendants) can no longer reach the root.
         self.flag_unreachable();
         self.rebuild_pending(&parent_frns);
+    }
+
+    /// Slot of the volume root entry (possibly a tombstone).
+    pub(crate) fn root_slot(&self) -> Option<u32> {
+        self.root
+    }
+
+    /// `(slot, recorded parent FRN)` of every live orphan, sorted by slot.
+    pub(crate) fn orphan_links(&self) -> Vec<(u32, u64)> {
+        let is_live_orphan = |s: u32| {
+            self.entries[s as usize].flags & (flags::DELETED | flags::ORPHAN) == flags::ORPHAN
+        };
+        let mut links: Vec<(u32, u64)> = self
+            .pending_children
+            .iter()
+            .flat_map(|(&frn, slots)| slots.iter().map(move |&s| (s, frn)))
+            .filter(|&(s, _)| is_live_orphan(s))
+            .collect();
+        // A slot can be listed twice, always under the same FRN.
+        links.sort_unstable();
+        links.dedup();
+        links
     }
 
     /// True if `slot` is the root or reaches it (not `ORPHAN`).

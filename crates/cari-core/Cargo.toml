@@ -11,6 +11,9 @@ chrono = { version = "=0.4.39", default-features = false, features = ["clock", "
 rayon = "1"
 memchr = "2"
 fixedbitset = "0.5"
+lz4_flex = "0.14"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+thiserror = "2"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

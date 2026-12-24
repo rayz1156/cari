@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use cari_core::persist::{load, save};
 use cari_core::query::parse;
 use cari_core::search::{SearchOptions, search};
 use cari_core::{FsKind, RawEntry, VolumeIndex, VolumeInfo};
@@ -112,6 +113,30 @@ fn measure(ix: &VolumeIndex, query: &str, limit: usize) -> (Duration, usize) {
     (times[2], total)
 }
 
+/// Time save and load (median of 5, warm file cache) and report the file size.
+fn persistence(ix: &VolumeIndex) {
+    let path = std::env::temp_dir().join(format!("cari-perf-{}.bin", std::process::id()));
+    let median = |mut f: Box<dyn FnMut() + '_>| {
+        let mut times: Vec<Duration> = (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[2]
+    };
+    let saved = median(Box::new(|| save(ix, &path).expect("save")));
+    let size = std::fs::metadata(&path).expect("saved file").len();
+    let mut live = 0;
+    let loaded = median(Box::new(|| live = load(&path).expect("load").live_len()));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(live, ix.live_len());
+    println!("save {saved:.3?}, load {loaded:.3?}, file {:.1} MB", size as f64 / f64::from(1 << 20));
+    assert!(loaded < Duration::from_secs(1), "load {loaded:?}");
+}
+
 #[test]
 #[ignore]
 fn two_million_under_50ms() {
@@ -154,6 +179,7 @@ fn two_million_under_50ms() {
             over.push(format!("{query}: {median:?}"));
         }
     }
+    persistence(&ix);
     assert!(over.is_empty(), "over {BUDGET:?}: {over:?}");
     if let Some(m) = mem {
         assert!(m < 240 * (1 << 20), "memory {} MB", m / (1 << 20));

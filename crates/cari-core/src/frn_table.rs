@@ -14,6 +14,7 @@ const TOMB: u32 = u32::MAX - 1;
 /// Cells per expected entry when sizing a fresh table.
 const MIN_CELLS: usize = 8;
 
+#[derive(Clone)]
 pub(crate) struct FrnTable {
     cells: Vec<u32>,
     /// Non-`EMPTY` cells (live plus tombstones); bounds probe lengths.
