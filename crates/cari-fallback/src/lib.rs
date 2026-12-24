@@ -27,13 +27,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 /// Frn of the root entry, which is also its own parent.
 const ROOT_FRN: u64 = 1;
 const SEP: u16 = b'\\' as u16;
+/// Reparse tag bit of `IsReparseTagNameSurrogate`; set for junctions and
+/// mount points (0xA0000003) and symlinks (0xA000000C).
+const NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// Walk the tree under `root` and return one entry per file and directory.
 ///
 /// The root itself is frn 1, parent 1, name `"."`; other frns start at 2 and
-/// their order is unspecified. Reparse points (junctions, symlinks, cloud
-/// placeholders) and directories that cannot be listed appear without
-/// children. Paths in `excluded`, and everything under them, are left out
+/// their order is unspecified. Junctions, mount points, symlinks (all name
+/// surrogates) and directories that cannot be listed appear without
+/// children; other reparse directories, such as cloud placeholders, are
+/// walked. Paths in `excluded`, and everything under them, are left out
 /// (whole components, ignoring case).
 pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
     let mut root_entry = RawEntry {
@@ -164,8 +168,8 @@ impl Walker {
             attrs,
         });
 
-        // Following a reparse point could loop or leave the volume.
-        if is_dir && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        // For a reparse point, dwReserved0 is its tag.
+        if should_descend(attrs, data.dwReserved0) {
             let mut path = Vec::with_capacity(dir.path.len() + 1 + wide.len());
             path.extend_from_slice(&dir.path);
             path.push(SEP);
@@ -174,6 +178,17 @@ impl Walker {
             scope.spawn(move |s| self.list(s, sub));
         }
     }
+}
+
+/// Whether to list the children of an entry. `tag` is its reparse tag, which
+/// only means something when `attrs` has `FILE_ATTRIBUTE_REPARSE_POINT`.
+///
+/// Name surrogates (junctions, mount points, symlinks) stand for another
+/// path, so following one could loop or leave the volume. Other reparse
+/// directories, such as OneDrive cloud placeholders, hold their own children.
+fn should_descend(attrs: u32, tag: u32) -> bool {
+    attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+        && (attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 || tag & NAME_SURROGATE == 0)
 }
 
 fn ticks(t: FILETIME) -> i64 {
@@ -265,6 +280,21 @@ mod tests {
         assert_eq!(v(r"\\?\C:\"), r"\\?\C:");
         assert_eq!(v("C:/Users/x/"), r"\\?\C:\Users\x");
         assert_eq!(v(r"\\server\share\d"), r"\\?\UNC\server\share\d");
+    }
+
+    #[test]
+    fn only_name_surrogates_are_not_descended() {
+        const DIR: u32 = FILE_ATTRIBUTE_DIRECTORY;
+        const LINK: u32 = DIR | FILE_ATTRIBUTE_REPARSE_POINT;
+        assert!(!should_descend(LINK, 0xA000_0003)); // junction / mount point
+        assert!(!should_descend(LINK, 0xA000_000C)); // symlink
+        assert!(!should_descend(LINK, 0x2000_0042)); // any other name surrogate
+        assert!(should_descend(LINK, 0x9000_001A)); // cloud placeholder
+        assert!(should_descend(LINK, 0x9000_601A)); // cloud, provider variant
+        assert!(should_descend(DIR, 0)); // no reparse point
+        // Without the attribute, dwReserved0 means nothing.
+        assert!(should_descend(DIR, 0xA000_0003));
+        assert!(!should_descend(0, 0)); // a file
     }
 
     #[test]
