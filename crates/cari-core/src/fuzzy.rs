@@ -4,7 +4,7 @@ use fixedbitset::FixedBitSet;
 use rayon::prelude::*;
 
 use crate::index::VolumeIndex;
-use crate::model::flags;
+use crate::search::{is_visible, root_slot};
 
 /// Largest edit distance a suggestion may have from the term.
 const MAX_DIST: usize = 2;
@@ -35,27 +35,17 @@ pub fn suggest(
     let mut found: Vec<(usize, &str, &str)> = Vec::new();
     for (v, &ix) in indexes.iter().enumerate() {
         let hidden = hidden.get(v).copied().flatten();
-        let root = ix.find(ix.info().root_frn).first().copied();
+        let root = root_slot(ix);
         found.par_extend((0..ix.slots()).into_par_iter().with_min_len(4096).map_init(
             Scratch::default,
             |scratch, idx| {
+                // Cheap, and tombstones need no distance.
                 if !ix.is_searchable(idx) {
-                    return None;
-                }
-                if hidden.is_some_and(|b| b.contains(idx as usize)) {
-                    return None;
-                }
-                let e = ix.entry(idx);
-                if e.flags & flags::SYSTEM != 0 {
                     return None;
                 }
                 let lower = ix.lower_name(idx);
                 let dist = scratch.distance(&term, stem(lower))?;
-                let name = ix.name(idx);
-                if root == Some(e.parent) && name.starts_with('$') {
-                    return None;
-                }
-                Some((dist, lower, name))
+                is_visible(ix, idx, root, hidden, false).then(|| (dist, lower, ix.name(idx)))
             },
         )
         .flatten_iter());
@@ -226,19 +216,23 @@ mod tests {
     }
 
     #[test]
-    fn only_visible_entries_count() {
+    fn deleted_orphan_system_and_root_dollar_entries_are_not_suggested() {
         let mut system = raw(103, 5, "rahsia3.txt", false);
         system.attrs = 0x4;
         let mut ix = volume(vec![
-            raw(5, 5, "rahsia0", true),
+            raw(5, 5, ".", true),
             raw(101, 5, "rahsia1.txt", false),
             raw(102, 999, "rahsia2.txt", false),
             system,
             raw(104, 5, "$rahsia", false),
             raw(105, 5, "rahsia5.txt", false),
+            raw(30, 5, "Dalam", true),
+            raw(106, 30, "$rahsia", false),
         ]);
         ix.remove_frn(101);
-        assert_eq!(suggest(&[&ix], "rahsia", 10, &[]), ["rahsia5.txt"]);
+        // `$` hides a name at the root only.
+        assert_eq!(suggest(&[&ix], "rahsia", 10, &[]), ["$rahsia", "rahsia5.txt"]);
+        assert_eq!(ix.full_path(ix.find(106)[0]), r"C:\Dalam\$rahsia");
     }
 
     #[test]

@@ -194,6 +194,33 @@ pub fn matches(ix: &VolumeIndex, idx: u32, node: &Node) -> bool {
     Compiled::new(node).eval(&Cx::new(ix, idx))
 }
 
+/// The slot of the volume root, which `is_visible` needs to recognise
+/// root-level `$` names.
+pub(crate) fn root_slot(ix: &VolumeIndex) -> Option<u32> {
+    ix.find(ix.info().root_frn).first().copied()
+}
+
+/// Whether entry `idx` may be shown: it is searchable, not in `hidden` and,
+/// unless `show_system`, neither SYSTEM nor a root-level `$` name.
+#[inline]
+pub(crate) fn is_visible(
+    ix: &VolumeIndex,
+    idx: u32,
+    root_slot: Option<u32>,
+    hidden: Option<&FixedBitSet>,
+    show_system: bool,
+) -> bool {
+    if !ix.is_searchable(idx) || hidden.is_some_and(|b| b.contains(idx as usize)) {
+        return false;
+    }
+    if show_system {
+        return true;
+    }
+    let e = ix.entry(idx);
+    e.flags & flags::SYSTEM == 0
+        && !(root_slot == Some(e.parent) && ix.name(idx).starts_with('$'))
+}
+
 pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> SearchResult {
     let Some(root) = &q.root else {
         return SearchResult { hits: Vec::new(), total: 0, cancelled: false };
@@ -201,10 +228,7 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
     let compiled = Compiled::new(root);
     let prefilter = required_needles(root).map(Prefilter::new);
     // Slot of each volume root, to recognise root-level `$` names.
-    let roots: Vec<Option<u32>> = indexes
-        .iter()
-        .map(|ix| ix.find(ix.info().root_frn).first().copied())
-        .collect();
+    let roots: Vec<Option<u32>> = indexes.iter().map(|ix| root_slot(ix)).collect();
 
     let mut work: Vec<(u16, u32)> = Vec::new();
     for (v, ix) in indexes.iter().enumerate() {
@@ -230,19 +254,8 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
             let end = start.saturating_add(CHUNK).min(ix.slots());
             let mut out = Vec::new();
             let mut visit = |idx: u32| {
-                if !ix.is_searchable(idx) {
+                if !is_visible(ix, idx, root_slot, hidden, opts.show_system) {
                     return;
-                }
-                if hidden.is_some_and(|b| b.contains(idx as usize)) {
-                    return;
-                }
-                if !opts.show_system {
-                    let e = ix.entry(idx);
-                    if e.flags & flags::SYSTEM != 0
-                        || (root_slot == Some(e.parent) && ix.name(idx).starts_with('$'))
-                    {
-                        return;
-                    }
                 }
                 if compiled.eval(&Cx::new(ix, idx)) {
                     out.push(Hit { vol: v, idx });
