@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use smallvec::SmallVec;
 
-use crate::model::{Entry, NO_PARENT, RawEntry, UsnState, VolumeInfo, flags};
+use crate::model::{Entry, Meta, NO_PARENT, RawEntry, UsnState, VolumeInfo, flags};
 
 /// Maximum number of ancestors `full_path` will follow.
 const MAX_DEPTH: usize = 4096;
@@ -24,6 +24,12 @@ pub struct VolumeIndex {
     /// Slot of the volume root entry, if the scan contained it.
     root: Option<u32>,
     live: usize,
+    /// Every `ORPHAN` slot, keyed by the FRN of its recorded (missing,
+    /// non-directory or cyclic) parent. Only orphans are stored, so the cost
+    /// is proportional to the number of broken entries. Entries leave this
+    /// map when they become reachable; slots removed while orphaned are
+    /// dropped lazily (readers skip `DELETED`, `compact` rebuilds).
+    pending_children: HashMap<u64, Vec<u32>>,
 }
 
 impl VolumeIndex {
@@ -40,49 +46,57 @@ impl VolumeIndex {
             by_frn: HashMap::with_capacity(raws.len()),
             root: None,
             live: 0,
+            pending_children: HashMap::new(),
         };
         let mut parent_frns: Vec<u64> = Vec::with_capacity(raws.len());
         for raw in raws {
-            let idx = ix.entries.len() as u32;
-            let is_root = raw.frn == ix.info.root_frn;
-            let name: &str = if is_root { "" } else { &raw.name };
-            let (name_off, name_len) = push_str(&mut ix.names, name);
-            let (lower_off, lower_len) = push_str(&mut ix.lowers, &name.to_lowercase());
-            let mut f = 0u16;
-            if raw.is_dir {
-                f |= flags::DIR;
-            }
-            if raw.attrs & ATTR_HIDDEN != 0 {
-                f |= flags::HIDDEN;
-            }
-            if raw.attrs & ATTR_SYSTEM != 0 {
-                f |= flags::SYSTEM;
-            }
-            ix.entries.push(Entry {
-                frn: raw.frn,
-                parent: NO_PARENT,
-                name_off,
-                name_len,
-                lower_off,
-                lower_len,
-                size: raw.size,
-                mtime: raw.mtime,
-                ctime: raw.ctime,
-                flags: f,
-            });
+            let idx = ix.push_entry(&raw);
             parent_frns.push(raw.parent_frn);
             ix.by_frn.entry(raw.frn).or_default().push(idx);
-            if is_root && ix.root.is_none() {
+            if raw.frn == ix.info.root_frn && ix.root.is_none() {
                 ix.root = Some(idx);
             }
         }
         ix.resolve_parents(&parent_frns);
-        ix.live = ix
-            .entries
-            .iter()
-            .filter(|e| e.flags & flags::DELETED == 0)
-            .count();
+        ix.rebuild_pending(&parent_frns);
+        ix.live = ix.entries.len();
         ix
+    }
+
+    /// Append `raw` to the arenas and entry table (unlinked, `parent` unset)
+    /// and return its slot.
+    fn push_entry(&mut self, raw: &RawEntry) -> u32 {
+        let idx = self.entries.len() as u32;
+        let name: &str = if raw.frn == self.info.root_frn { "" } else { &raw.name };
+        let (name_off, name_len) = push_str(&mut self.names, name);
+        let (lower_off, lower_len) = push_str(&mut self.lowers, &name.to_lowercase());
+        self.entries.push(Entry {
+            frn: raw.frn,
+            parent: NO_PARENT,
+            name_off,
+            name_len,
+            lower_off,
+            lower_len,
+            size: raw.size,
+            mtime: raw.mtime,
+            ctime: raw.ctime,
+            flags: meta_flags(raw.is_dir, raw.attrs),
+        });
+        idx
+    }
+
+    /// Recreate `pending_children` from the `ORPHAN` flags;
+    /// `parent_frns[i]` is the recorded parent FRN of slot `i`.
+    fn rebuild_pending(&mut self, parent_frns: &[u64]) {
+        self.pending_children.clear();
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.flags & flags::ORPHAN != 0 && Some(i as u32) != self.root {
+                self.pending_children
+                    .entry(parent_frns[i])
+                    .or_default()
+                    .push(i as u32);
+            }
+        }
     }
 
     /// Link every entry to its parent slot (`parent_frns[i]` is the parent
@@ -193,16 +207,22 @@ impl VolumeIndex {
     }
 
     /// Full Win32-style path, e.g. `C:\Users\Siti\x.docx`. Follows at most
-    /// 4096 ancestors and stops on a cycle, so it always returns.
+    /// 4096 ancestors and stops as soon as a slot repeats (a parent cycle),
+    /// so it always returns promptly.
     pub fn full_path(&self, idx: u32) -> String {
         let mut parts: Vec<&str> = Vec::new();
+        let mut seen: SmallVec<[u32; 32]> = SmallVec::new();
         let mut cur = idx;
         for _ in 0..MAX_DEPTH {
+            if seen.contains(&cur) {
+                break;
+            }
+            seen.push(cur);
             if Some(cur) != self.root {
                 parts.push(self.name(cur));
             }
             let p = self.entry(cur).parent;
-            if p == NO_PARENT || p == idx {
+            if p == NO_PARENT {
                 break;
             }
             cur = p;
@@ -224,6 +244,221 @@ impl VolumeIndex {
     pub fn is_searchable(&self, idx: u32) -> bool {
         Some(idx) != self.root && self.entry(idx).flags & (flags::DELETED | flags::ORPHAN) == 0
     }
+
+    /// Slots that are not deleted, in slot order.
+    pub fn iter_live(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.slots()).filter(|&i| self.entries[i as usize].flags & flags::DELETED == 0)
+    }
+
+    /// Add an entry and return its slot. The parent is resolved against the
+    /// directories already present; if it is missing (or itself orphaned) the
+    /// entry is flagged `ORPHAN` and remembered in `pending_children`. A
+    /// directory adopts any orphans waiting for its FRN.
+    pub fn insert(&mut self, raw: RawEntry) -> u32 {
+        let is_root = raw.frn == self.info.root_frn;
+        // Resolve before registering the FRN so a directory cannot be its
+        // own parent.
+        let parent = if is_root {
+            None
+        } else {
+            self.dir_slot(raw.parent_frn)
+        };
+        let idx = self.push_entry(&raw);
+        self.by_frn.entry(raw.frn).or_default().push(idx);
+        self.live += 1;
+        if is_root && self.root.is_none() {
+            self.root = Some(idx);
+        }
+        let reachable = match parent {
+            _ if Some(idx) == self.root => true,
+            Some(p) => self.is_reachable(p),
+            None => false,
+        };
+        self.entries[idx as usize].parent = parent.unwrap_or(NO_PARENT);
+        if !reachable {
+            self.entries[idx as usize].flags |= flags::ORPHAN;
+            self.pending_children
+                .entry(raw.parent_frn)
+                .or_default()
+                .push(idx);
+        }
+        if raw.is_dir {
+            self.adopt_pending(idx);
+        }
+        idx
+    }
+
+    /// Remove the hard link `frn` that lives in directory `parent_frn` under
+    /// `name` (compared case-insensitively). Returns whether one was removed.
+    pub fn remove_link(&mut self, frn: u64, parent_frn: u64, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        let Some(slot) = self.find(frn).iter().copied().find(|&s| {
+            self.lower_name(s) == lower && self.recorded_parent_frn(s) == Some(parent_frn)
+        }) else {
+            return false;
+        };
+        self.tombstone(slot);
+        true
+    }
+
+    /// Remove every link of `frn`. Returns how many entries were removed.
+    pub fn remove_frn(&mut self, frn: u64) -> usize {
+        let Some(slots) = self.by_frn.get(&frn) else {
+            return 0;
+        };
+        let slots: SmallVec<[u32; 2]> = slots.clone();
+        for &s in &slots {
+            self.tombstone(s);
+        }
+        slots.len()
+    }
+
+    /// Apply new metadata to every link of `frn`.
+    pub fn update_meta(&mut self, frn: u64, meta: &Meta) {
+        let Some(slots) = self.by_frn.get(&frn) else {
+            return;
+        };
+        let fresh = meta_flags(meta.is_dir, meta.attrs);
+        for &s in slots {
+            let e = &mut self.entries[s as usize];
+            e.size = meta.size;
+            e.mtime = meta.mtime;
+            e.ctime = meta.ctime;
+            e.flags = (e.flags & !META_FLAGS) | fresh;
+        }
+    }
+
+    /// Drop `DELETED` slots and rebuild the arenas and maps. Slot numbers
+    /// change; entries whose parent was removed become orphans (and are
+    /// adopted again if a directory with that FRN is inserted later).
+    pub fn compact(&mut self) {
+        // Recorded parent FRN of every slot, so orphans keep their key.
+        let mut orphan_key: HashMap<u32, u64> = HashMap::new();
+        for (&frn, slots) in &self.pending_children {
+            for &s in slots {
+                orphan_key.insert(s, frn);
+            }
+        }
+        let live = self.live;
+        let mut remap = vec![NO_PARENT; self.entries.len()];
+        let mut entries: Vec<Entry> = Vec::with_capacity(live);
+        let mut parent_frns: Vec<u64> = Vec::with_capacity(live);
+        let mut names = String::with_capacity(self.names.len());
+        let mut lowers = String::with_capacity(self.lowers.len());
+        for (old, e) in self.entries.iter().enumerate() {
+            if e.flags & flags::DELETED != 0 {
+                continue;
+            }
+            remap[old] = entries.len() as u32;
+            let (name_off, name_len) = push_str(&mut names, self.name(old as u32));
+            let (lower_off, lower_len) = push_str(&mut lowers, self.lower_name(old as u32));
+            parent_frns.push(if e.parent != NO_PARENT {
+                self.entries[e.parent as usize].frn
+            } else {
+                orphan_key.get(&(old as u32)).copied().unwrap_or(e.frn)
+            });
+            entries.push(Entry { name_off, name_len, lower_off, lower_len, ..*e });
+        }
+        for e in &mut entries {
+            if e.parent != NO_PARENT {
+                e.parent = remap[e.parent as usize];
+            }
+        }
+        self.root = self.root.map(|r| remap[r as usize]).filter(|&r| r != NO_PARENT);
+        self.entries = entries;
+        self.names = names;
+        self.lowers = lowers;
+        self.by_frn = HashMap::with_capacity(self.entries.len());
+        for (i, e) in self.entries.iter().enumerate() {
+            self.by_frn.entry(e.frn).or_default().push(i as u32);
+        }
+        self.live = self.entries.len();
+        // A removed parent leaves `parent == NO_PARENT`; re-derive which
+        // entries (and descendants) can no longer reach the root.
+        self.flag_unreachable();
+        self.rebuild_pending(&parent_frns);
+    }
+
+    /// True if `slot` is the root or reaches it (not `ORPHAN`).
+    fn is_reachable(&self, slot: u32) -> bool {
+        Some(slot) == self.root || self.entries[slot as usize].flags & flags::ORPHAN == 0
+    }
+
+    /// FRN of the directory `slot` is recorded under, if known.
+    fn recorded_parent_frn(&self, slot: u32) -> Option<u64> {
+        let p = self.entries[slot as usize].parent;
+        if p != NO_PARENT {
+            return Some(self.entries[p as usize].frn);
+        }
+        self.pending_children
+            .iter()
+            .find_map(|(&frn, slots)| slots.contains(&slot).then_some(frn))
+    }
+
+    /// Mark `slot` deleted and unlink it from `by_frn`.
+    fn tombstone(&mut self, slot: u32) {
+        let frn = self.entries[slot as usize].frn;
+        self.entries[slot as usize].flags |= flags::DELETED;
+        if let Some(v) = self.by_frn.get_mut(&frn) {
+            v.retain(|&mut s| s != slot);
+            if v.is_empty() {
+                self.by_frn.remove(&frn);
+            }
+        }
+        self.live -= 1;
+    }
+
+    /// The new directory `dir` becomes the parent of every orphan recorded
+    /// under its FRN. If `dir` itself reaches the root, those orphans and
+    /// their orphaned descendants become reachable too.
+    fn adopt_pending(&mut self, dir: u32) {
+        let key = self.entries[dir as usize].frn;
+        if let Some(kids) = self.pending_children.get(&key) {
+            for &k in kids {
+                if k != dir && self.entries[k as usize].flags & flags::DELETED == 0 {
+                    self.entries[k as usize].parent = dir;
+                }
+            }
+        }
+        if !self.is_reachable(dir) {
+            return; // the kids stay pending until `dir`'s own parent arrives
+        }
+        let mut queue = vec![dir];
+        while let Some(s) = queue.pop() {
+            if self.entries[s as usize].flags & flags::DIR == 0 {
+                continue;
+            }
+            let Some(kids) = self.pending_children.remove(&self.entries[s as usize].frn) else {
+                continue;
+            };
+            for k in kids {
+                let e = &mut self.entries[k as usize];
+                if k == dir || e.flags & flags::DELETED != 0 {
+                    continue;
+                }
+                e.parent = s;
+                e.flags &= !flags::ORPHAN;
+                queue.push(k);
+            }
+        }
+    }
+}
+
+/// Flags derived from a scanner's attributes.
+const META_FLAGS: u16 = flags::DIR | flags::HIDDEN | flags::SYSTEM;
+
+fn meta_flags(is_dir: bool, attrs: u32) -> u16 {
+    let mut f = 0u16;
+    if is_dir {
+        f |= flags::DIR;
+    }
+    if attrs & ATTR_HIDDEN != 0 {
+        f |= flags::HIDDEN;
+    }
+    if attrs & ATTR_SYSTEM != 0 {
+        f |= flags::SYSTEM;
+    }
+    f
 }
 
 /// Append `s` to `arena`, returning `(offset, len)`.
@@ -236,7 +471,7 @@ fn push_str(arena: &mut String, s: &str) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FsKind, RawEntry, VolumeInfo};
+    use crate::model::{FsKind, Meta, RawEntry, VolumeInfo};
 
     fn vol() -> VolumeInfo {
         VolumeInfo { serial: 0xABCD_0001, root: "C:\\".to_string(), fs: FsKind::Ntfs, root_frn: 5 }
@@ -272,6 +507,149 @@ mod tests {
     #[test] fn hard_links_are_separate_entries() {
         let ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(30,5,"A",true), raw(31,5,"B",true), raw(70,30,"x.txt",false), raw(70,31,"y.txt",false)]);
         assert_eq!(ix.find(70).len(), 2);
+    }
+    fn base() -> VolumeIndex {
+        VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(30,5,"Users",true), raw(31,30,"Siti",true), raw(40,31,"Laporan LNPT.docx",false)])
+    }
+    fn with_hardlink() -> VolumeIndex {
+        VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(30,5,"A",true), raw(31,5,"B",true), raw(70,30,"x.txt",false), raw(70,31,"y.txt",false)])
+    }
+
+    #[test] fn insert_then_find_path() { let mut ix = base(); let i = ix.insert(raw(80,30,"baru.pdf",false)); assert_eq!(ix.full_path(i), r"C:\Users\baru.pdf"); assert_eq!(ix.live_len(), 5); }
+    #[test] fn orphan_adopted_when_parent_arrives() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(91,90,"anak.txt",false)]);
+        ix.insert(raw(90,5,"Ibu",true));
+        let i = ix.find(91)[0];
+        assert!(ix.is_searchable(i)); assert_eq!(ix.full_path(i), r"C:\Ibu\anak.txt");
+    }
+    #[test] fn orphan_grandchild_searchable_after_missing_parent_inserted() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(91,90,"anak",true), raw(92,91,"cucu.txt",false)]);
+        assert!(!ix.is_searchable(ix.find(92)[0]));
+        ix.insert(raw(90,5,"Ibu",true));
+        assert!(ix.is_searchable(ix.find(91)[0]));
+        let g = ix.find(92)[0];
+        assert!(ix.is_searchable(g)); assert_eq!(ix.full_path(g), r"C:\Ibu\anak\cucu.txt");
+    }
+    #[test] fn orphan_chain_adopted_in_two_steps() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(92,91,"cucu.txt",false)]);
+        ix.insert(raw(91,90,"anak",true));          // still orphan: 90 is missing
+        assert!(!ix.is_searchable(ix.find(91)[0]));
+        assert!(!ix.is_searchable(ix.find(92)[0]));
+        ix.insert(raw(90,5,"Ibu",true));
+        assert_eq!(ix.full_path(ix.find(92)[0]), r"C:\Ibu\anak\cucu.txt");
+        assert!(ix.is_searchable(ix.find(92)[0]));
+    }
+    #[test] fn orphan_of_non_directory_parent_adopted_when_dir_arrives() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(90,5,"fail.txt",false), raw(91,90,"anak.txt",false)]);
+        assert!(!ix.is_searchable(ix.find(91)[0]));
+        ix.insert(raw(90,5,"Ibu",true));
+        assert!(ix.is_searchable(ix.find(91)[0]));
+        assert_eq!(ix.full_path(ix.find(91)[0]), r"C:\Ibu\anak.txt");
+    }
+    #[test] fn cycle_member_adopted_when_cycle_broken_by_insert() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(60,61,"a",true), raw(61,60,"b",true)]);
+        ix.insert(raw(60,5,"baru",true));            // a recreated dir 60 under the root
+        assert!(ix.is_searchable(ix.find(61)[0]));
+        assert_eq!(ix.full_path(ix.find(61)[0]), r"C:\baru\b");
+    }
+    #[test] fn insert_orphan_stays_hidden() {
+        let mut ix = base();
+        let i = ix.insert(raw(81,999,"hilang.txt",false));
+        assert!(!ix.is_searchable(i));
+        assert_eq!(ix.live_len(), 5);
+    }
+    #[test] fn full_path_stops_at_cycle_for_orphan_hanging_off_it() {
+        let ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(60,61,"a",true), raw(61,60,"b",true), raw(62,60,"orphan.txt",false)]);
+        let i = ix.find(62)[0];
+        assert!(!ix.is_searchable(i));
+        // Each slot appears once: no 4096-step walk repeating "a" and "b".
+        assert_eq!(ix.full_path(i), r"C:\b\a\orphan.txt");
+    }
+    #[test] fn remove_one_hard_link_keeps_other() {
+        let mut ix = with_hardlink(); // frn 70 at A\x.txt and B\y.txt
+        assert!(ix.remove_link(70, 30, "X.TXT"));
+        assert_eq!(ix.iter_live().filter(|&i| ix.entry(i).frn==70).count(), 1);
+        assert_eq!(ix.find(70).len(), 1);
+        assert_eq!(ix.full_path(ix.find(70)[0]), r"C:\B\y.txt");
+        assert_eq!(ix.live_len(), 4);
+    }
+    #[test] fn remove_link_misses_return_false() {
+        let mut ix = with_hardlink();
+        assert!(!ix.remove_link(70, 31, "x.txt"));     // right name, wrong parent
+        assert!(!ix.remove_link(70, 30, "nope.txt"));
+        assert!(!ix.remove_link(12345, 30, "x.txt"));
+        assert_eq!(ix.live_len(), 5);
+    }
+    #[test] fn remove_link_of_orphan_with_missing_parent() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(50,999,"lost.txt",false)]);
+        assert!(ix.remove_link(50, 999, "LOST.txt"));
+        assert_eq!(ix.live_len(), 1);
+    }
+    #[test] fn remove_last_link_clears_frn() {
+        let mut ix = with_hardlink();
+        assert!(ix.remove_link(70, 30, "x.txt")); assert!(ix.remove_link(70, 31, "y.txt"));
+        assert!(ix.find(70).is_empty());
+    }
+    #[test] fn remove_frn_removes_all_links() {
+        let mut ix = with_hardlink();
+        assert_eq!(ix.remove_frn(70), 2);
+        assert_eq!(ix.remove_frn(70), 0);
+        assert_eq!(ix.live_len(), 3);
+        assert_eq!(ix.slots(), 5);                   // tombstones keep their slots
+    }
+    #[test] fn update_meta_all_links() { let mut ix = with_hardlink(); ix.update_meta(70,&Meta{size:42,mtime:7,ctime:6,attrs:0,is_dir:false}); assert!(ix.find(70).iter().all(|&i| ix.entry(i).size==42)); }
+    #[test] fn update_meta_sets_attr_flags_and_keeps_state() {
+        let mut ix = with_hardlink();
+        ix.update_meta(70,&Meta{size:1,mtime:2,ctime:3,attrs:ATTR_HIDDEN|ATTR_SYSTEM,is_dir:false});
+        let e = ix.entry(ix.find(70)[0]);
+        assert_eq!((e.mtime, e.ctime), (2, 3));
+        assert_eq!(e.flags & (flags::HIDDEN|flags::SYSTEM), flags::HIDDEN|flags::SYSTEM);
+        ix.update_meta(70,&Meta{size:1,mtime:2,ctime:3,attrs:0,is_dir:false});
+        assert_eq!(ix.entry(ix.find(70)[0]).flags & (flags::HIDDEN|flags::SYSTEM), 0);
+    }
+    #[test] fn compact_preserves_paths() { let mut ix = base(); ix.remove_frn(40); ix.compact(); assert_eq!(ix.slots() as usize, ix.live_len()); assert_eq!(ix.full_path(ix.find(31)[0]), r"C:\Users\Siti"); }
+    #[test] fn compact_remaps_after_front_removal() {
+        let mut ix = base();
+        ix.insert(raw(80,30,"baru.pdf",false));
+        ix.remove_frn(31); ix.remove_frn(40);        // children of 31 first, then 31 itself is gone
+        ix.compact();
+        assert_eq!(ix.live_len(), 3);
+        assert_eq!(ix.slots(), 3);
+        assert_eq!(ix.full_path(ix.find(80)[0]), r"C:\Users\baru.pdf");
+        assert_eq!(ix.name(ix.find(80)[0]), "baru.pdf");
+        assert_eq!(ix.lower_name(ix.find(30)[0]), "users");
+        assert_eq!(ix.iter_live().count(), 3);
+    }
+    #[test] fn compact_keeps_orphans_adoptable() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(9,5,"x.txt",false), raw(91,90,"anak",true), raw(92,91,"cucu.txt",false)]);
+        ix.remove_frn(9);
+        ix.compact();
+        assert!(!ix.is_searchable(ix.find(92)[0]));
+        ix.insert(raw(90,5,"Ibu",true));
+        assert_eq!(ix.full_path(ix.find(92)[0]), r"C:\Ibu\anak\cucu.txt");
+        assert!(ix.is_searchable(ix.find(92)[0]));
+    }
+    #[test] fn compact_orphans_children_of_removed_directory() {
+        let mut ix = base();
+        ix.remove_frn(31);                           // dir removed, its child 40 left behind
+        ix.compact();
+        assert!(!ix.is_searchable(ix.find(40)[0]));
+        ix.insert(raw(31,30,"Siti",true));           // the directory comes back
+        assert!(ix.is_searchable(ix.find(40)[0]));
+        assert_eq!(ix.full_path(ix.find(40)[0]), r"C:\Users\Siti\Laporan LNPT.docx");
+    }
+    #[test] fn live_len_tracks_insert_remove_compact() {
+        let mut ix = base();
+        assert_eq!(ix.live_len(), 4);
+        ix.insert(raw(80,30,"a",false)); ix.insert(raw(81,30,"b",false));
+        assert_eq!(ix.live_len(), 6);
+        ix.remove_frn(80);
+        assert_eq!(ix.live_len(), 5);
+        assert_eq!(ix.iter_live().count(), 5);
+        ix.compact();
+        assert_eq!(ix.live_len(), 5);
+        assert_eq!(ix.slots(), 5);
+        assert_eq!(ix.iter_live().count(), 5);
     }
     #[test] fn long_path_over_260() {
         let mut v = vec![raw(5,5,".",true)];
