@@ -80,6 +80,8 @@ pub enum ParseErrorKind {
     BadDate(String),
     UnknownField(String),
     Dangling,
+    /// Input too long or nested too deeply.
+    TooComplex,
 }
 
 impl ParseError {
@@ -92,6 +94,7 @@ impl ParseError {
             ParseErrorKind::BadDate(d) => (Msg::ErrBadDate, d.as_str()),
             ParseErrorKind::UnknownField(d) => (Msg::ErrUnknownField, d.as_str()),
             ParseErrorKind::Dangling => (Msg::ErrDangling, ""),
+            ParseErrorKind::TooComplex => (Msg::ErrTooComplex, ""),
         };
         t(lang, msg)
             .replace("{pos}", &(self.pos + 1).to_string())
@@ -99,10 +102,16 @@ impl ParseError {
     }
 }
 
+const MAX_INPUT_CHARS: usize = 4096;
+const MAX_DEPTH: usize = 64;
+
 /// Parse `input` into a [`Query`]. `now` anchors the date keywords.
 pub fn parse(input: &str, now: DateTime<Local>) -> Result<Query, ParseError> {
+    if input.chars().count() > MAX_INPUT_CHARS {
+        return Err(ParseError { pos: 0, kind: ParseErrorKind::TooComplex });
+    }
     let tokens = lex(input)?;
-    let mut p = Parser { tokens, idx: 0, now };
+    let mut p = Parser { tokens, idx: 0, now, depth: 0 };
     let mut items = Vec::new();
     while p.idx < p.tokens.len() {
         if let Some(n) = p.or_group()? {
@@ -124,6 +133,8 @@ struct Parser {
     tokens: Vec<Token>,
     idx: usize,
     now: DateTime<Local>,
+    /// Nesting of `path:` chains; bounded by `MAX_DEPTH`.
+    depth: usize,
 }
 
 impl Parser {
@@ -147,18 +158,32 @@ impl Parser {
 
     /// `'!' unary | term`. `None` means an empty term (`""`), which is dropped.
     fn unary(&mut self) -> Result<Option<Node>, ParseError> {
+        // Fold consecutive `!` iteratively: an even count cancels out.
+        let mut bangs = 0usize;
+        let mut last_bang = 0;
+        while let Some(Token { pos, tok: Tok::Bang }) = self.peek() {
+            last_bang = *pos;
+            bangs += 1;
+            self.idx += 1;
+        }
+        if bangs > 0 && matches!(self.peek(), None | Some(Token { tok: Tok::Pipe, .. })) {
+            return Err(dangling(last_bang));
+        }
+        let node = self.operand()?;
+        Ok(match node {
+            Some(n) if bangs % 2 == 1 => Some(Node::Not(Box::new(n))),
+            other => other,
+        })
+    }
+
+    /// A single non-`!` token.
+    fn operand(&mut self) -> Result<Option<Node>, ParseError> {
         let Some(token) = self.peek().cloned() else {
             return Err(dangling(self.tokens.last().map_or(0, |t| t.pos)));
         };
         self.idx += 1;
         match token.tok {
-            Tok::Pipe => Err(dangling(token.pos)),
-            Tok::Bang => {
-                if matches!(self.peek(), None | Some(Token { tok: Tok::Pipe, .. })) {
-                    return Err(dangling(token.pos));
-                }
-                Ok(self.unary()?.map(|n| Node::Not(Box::new(n))))
-            }
+            Tok::Pipe | Tok::Bang => Err(dangling(token.pos)),
             Tok::Regex(body) => {
                 let re = build_regex(&body, token.pos, false)?;
                 Ok(Some(Node::Term(Term::Regex { re, in_path: false })))
@@ -225,7 +250,13 @@ impl Parser {
                     if self.peek().is_none() {
                         return Err(dangling(pos));
                     }
-                    let mut next = self.unary()?;
+                    if self.depth >= MAX_DEPTH {
+                        return Err(ParseError { pos, kind: ParseErrorKind::TooComplex });
+                    }
+                    self.depth += 1;
+                    let next = self.unary();
+                    self.depth -= 1;
+                    let mut next = next?;
                     if let Some(n) = next.as_mut() {
                         set_in_path(n);
                     }
@@ -276,7 +307,7 @@ fn build_regex(pattern: &str, pos: usize, anchored_wild: bool) -> Result<Regex, 
         .case_insensitive(true)
         .dot_matches_new_line(anchored_wild)
         .build()
-        .map_err(|e| ParseError { pos, kind: ParseErrorKind::BadRegex(e.to_string()) })
+        .map_err(|e| ParseError { pos, kind: ParseErrorKind::BadRegex(e.to_string().lines().next().unwrap_or_default().to_string()) })
 }
 
 /// A Text or Wild term. Empty text yields no term. A `\` in the text, or
@@ -380,6 +411,36 @@ mod tests {
         let Some(Node::Term(Term::Regex{re,..})) = p("/^img_\\d+\\.jpe?g$/").root else { panic!() };
         assert!(re.is_match("IMG_12.JPG"));
         assert!(matches!(p("/usr/bin").root, Some(Node::Term(Term::Text{..}))));
+    }
+    #[test] fn reversed_date_range_is_ordered() {
+        let Some(Node::Term(Term::Modified(r))) = p("dm:2026-02..2026-01").root else { panic!() };
+        assert_eq!((r.start, r.end), (filetime_local(2026,1,1,0,0), filetime_local(2026,3,1,0,0)));
+    }
+    #[test] fn bad_regex_message_is_one_line() {
+        let ParseErrorKind::BadRegex(d) = kind("/[a/") else { panic!() };
+        assert!(!d.contains('\n') && !d.is_empty());
+    }
+    #[test] fn bang_folding() {
+        assert!(matches!(p("!!x").root, Some(Node::Term(Term::Text{..}))));
+        assert!(matches!(p("!!!x").root, Some(Node::Not(_))));
+        assert_eq!(kind("!!"), ParseErrorKind::Dangling);
+    }
+    #[test] fn never_panics() {
+        let cases: Vec<String> = vec![
+            "日本 😀 ÉCOLE".into(), "/".into(), "//".into(), "size:".into(), "..".into(),
+            "size:..".into(), "dm:..".into(), "size:99999999999tb".into(), "\"".into(),
+            "|".into(), "!".into(), "a||b".into(), "!!!!x".into(),
+            "!".repeat(4000) + "x", "!".repeat(10_000) + "x",
+            "path: ".repeat(600), "path: ".repeat(5_000), "path:!".repeat(600) + "x",
+            "a".repeat(10_000), "(".repeat(100), "dm:>..".into(), "size:>..1".into(),
+        ];
+        for c in &cases {
+            if let Err(e) = parse(c, now()) { let _ = e.message(Lang::En); let _ = e.message(Lang::Ms); }
+        }
+        assert_eq!(kind(&"!".repeat(10_000)), ParseErrorKind::TooComplex);
+        assert_eq!(kind(&"path: ".repeat(5_000)), ParseErrorKind::TooComplex);
+        assert_eq!(kind(&"path: ".repeat(600)), ParseErrorKind::TooComplex);
+        assert!(parse(&("!".repeat(4000) + "x"), now()).is_ok());
     }
     #[test] fn date_forms() {
         let Some(Node::Term(Term::Modified(r))) = p("dm:2026-02").root else { panic!() };

@@ -179,8 +179,9 @@ pub fn parse_time_range(value: &str, now: DateTime<Local>) -> Option<TimeRange> 
     if let Some(i) = value.find("..") {
         let a = parse_period(&value[..i], today)?;
         let b = parse_period(&value[i + 2..], today)?;
-        let (start, end) = (midnight_filetime(a.0), midnight_filetime(b.1));
-        return Some(TimeRange { start: start.min(end), end: start.max(end) });
+        // Order the periods so a reversed range covers both.
+        let (start, end) = (a.0.min(b.0), a.1.max(b.1));
+        return Some(range_of((start, end)));
     }
     let (op, rest) = split_op(value.trim());
     let r = range_of(parse_period(rest, today)?);

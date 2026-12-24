@@ -17,6 +17,7 @@ pub enum Msg {
     ErrBadDate,
     ErrUnknownField,
     ErrDangling,
+    ErrTooComplex,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -40,6 +41,8 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::Ms, Msg::ErrUnknownField) => "Medan tidak dikenali pada kedudukan {pos}: \"{detail}\"",
         (Lang::En, Msg::ErrUnknownField) => "Unknown field at position {pos}: \"{detail}\"",
+        (Lang::Ms, Msg::ErrTooComplex) => "Pertanyaan terlalu kompleks",
+        (Lang::En, Msg::ErrTooComplex) => "Query is too complex",
         (Lang::Ms, Msg::ErrDangling) => {
             "Pertanyaan tidak lengkap pada kedudukan {pos}: operator atau medan tiada nilai"
         }

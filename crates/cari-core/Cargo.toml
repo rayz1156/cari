@@ -7,4 +7,4 @@ edition = "2024"
 serde = { version = "1", features = ["derive"] }
 smallvec = { version = "1", features = ["serde"] }
 regex = "1"
-chrono = "=0.4.39"
+chrono = { version = "=0.4.39", default-features = false, features = ["clock", "std"] }
