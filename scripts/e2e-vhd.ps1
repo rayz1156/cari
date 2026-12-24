@@ -182,7 +182,14 @@ function Get-FreeLetter {
     $used = @{}
     foreach ($d in [IO.DriveInfo]::GetDrives()) { $used[$d.Name.Substring(0, 1).ToUpper()] = $true }
     foreach ($d in (Get-PSDrive -PSProvider FileSystem)) { if ($d.Name.Length -eq 1) { $used[$d.Name.ToUpper()] = $true } }
-    foreach ($c in [char[]]'DEFGHIJKLMNOPQRSTUVWXYZ') {
+    # Mapped network drives, even disconnected ones: `net use` and HKCU:\Network.
+    $net = Invoke-Tool "$env:SystemRoot\System32\net.exe" @('use')
+    foreach ($m in [regex]::Matches($net.Out, '(?m)\b([A-Za-z]):\s')) { $used[$m.Groups[1].Value.ToUpper()] = $true }
+    if (Test-Path 'HKCU:\Network') {
+        foreach ($k in (Get-ChildItem 'HKCU:\Network')) { $used[$k.PSChildName.ToUpper()] = $true }
+    }
+    # From Z down, away from letters that USB drives take.
+    foreach ($c in [char[]]'ZYXWVUTSRQPONMLKJIHGFED') {
         if (-not $used.ContainsKey([string]$c)) { return [string]$c }
     }
     return $null
@@ -328,11 +335,12 @@ try {
     # ------------------------------------------------------------ 6 junction
     $r = Invoke-Cari @('cari', 'dalam-gelung', $R, '--json', '--limit', '0')
     $hits = @(Get-VhdHits $r)
-    $r2 = Invoke-Cari @('cari', 'gelung', $R, '--json', '--limit', '0')
+    # path: matches the full path, so this is everything under the folder.
+    $r2 = Invoke-Cari @('cari', 'path:gelung', $R, '--json', '--limit', '0')
     $hits2 = @(Get-VhdHits $r2)
     # gelung, gelung\balik, gelung\dalam-gelung.txt: nothing seen through the junction.
     $ok = ($r.Code -eq 0) -and ($hits.Count -eq 1) -and ($hits2.Count -eq 3)
-    Add-Result 'junction loop: not followed, no duplicates' $ok `
+    Add-Result 'junction loop: not followed, no duplicates (fast mode)' $ok `
         "dalam-gelung: $($hits.Count) (want 1), under gelung: $($hits2.Count) (want 3)"
 
     # ------------------------------------------------------------ 7 metadata
@@ -391,14 +399,20 @@ try {
     $del = Invoke-Tool "$env:SystemRoot\System32\fsutil.exe" @('usn', 'deletejournal', '/d', '/n', "$($script:Letter):")
     for ($i = 0; $i -lt 60 -and (Get-Journal); $i++) { Start-Sleep -Milliseconds 500 }
     $gone = -not (Get-Journal)
+    # A change made while there is no journal: only a rescan can see it.
+    $noJournal = Join-Path $R 'tanpa-jurnal.txt'
+    New-TextFile $noJournal
+    $expectedTxt += 1
     Start-Sleep -Milliseconds 1100
     $before = Get-IndexTime
     $r = Invoke-Cari @('cari', 'baharu-e2e', $R, '--json')
     $after = Get-IndexTime
+    $rNj = Invoke-Cari @('cari', 'tanpa-jurnal', $R, '--json')
     $rAll = Invoke-Cari @('cari', 'ext:txt', $R, '--json', '--limit', '0')
     $count = @(Get-VhdHits $rAll).Count
     $ok = ($del.Code -eq 0) -and $gone -and ($r.Code -eq 0) -and ($after -ne $before) -and
         (@(Get-VhdHits $r | Where-Object { $_.path -eq $created }).Count -eq 1) -and
+        (@(Get-VhdHits $rNj | Where-Object { $_.path -eq $noJournal }).Count -eq 1) -and
         ($count -eq $expectedTxt) -and (@(Get-VhdProblems $r).Count -eq 0) -and ($null -ne (Get-Journal))
     Add-Result 'journal deleted: exit 0, rescan (index rewritten), no warning, journal recreated' $ok `
         "deletejournal exit $($del.Code), gone $gone, cari exit $($r.Code), rewritten $($after -ne $before), ext:txt $count/$expectedTxt; $((Get-VhdProblems $r) -join ' | ')"
@@ -412,6 +426,12 @@ try {
     $j0 = Get-Journal
     $churnDir = Join-Path $R 'kocak'
     [void][IO.Directory]::CreateDirectory($churnDir)
+    # Changes whose journal records the wrap discards: a catch-up from the
+    # saved position cannot see them, only a rescan can.
+    $beforeWrap = Join-Path $churnDir 'sebelum-balut.txt'
+    New-TextFile $beforeWrap
+    $goneBeforeWrap = Join-Path $R 'f002\file0050.txt'
+    Remove-Item -LiteralPath $goneBeforeWrap
     $padA = 'a' * 200
     $padB = 'b' * 200
     $wrapped = $false
@@ -434,13 +454,20 @@ try {
     $before = Get-IndexTime
     $r = Invoke-Cari @('cari', 'selepas-balut', $R, '--json')
     $after = Get-IndexTime
+    $rBw = Invoke-Cari @('cari', 'sebelum-balut', $R, '--json')
+    $rGw = Invoke-Cari @('cari', 'file0050.txt', $R, '--json')
     $rAll = Invoke-Cari @('cari', 'ext:txt', $R, '--json', '--limit', '0')
     $count = @(Get-VhdHits $rAll).Count
+    # sebelum-balut and selepas-balut added, file0050 deleted; churn files gone.
+    $expectedTxt = $expectedTxt + 1 + 1 - 1
+    $bwHits = @(Get-VhdHits $rBw | Where-Object { $_.path -eq $beforeWrap }).Count
+    $gwHits = @(Get-VhdHits $rGw).Count
     $ok = ($mk.Code -eq 0) -and $wrapped -and ($r.Code -eq 0) -and ($after -ne $before) -and
         (@(Get-VhdHits $r | Where-Object { $_.path -eq $marker }).Count -eq 1) -and
-        ($count -eq ($expectedTxt + 1)) -and (@(Get-VhdProblems $r).Count -eq 0)
+        ($bwHits -eq 1) -and ($gwHits -eq 0) -and
+        ($count -eq $expectedTxt) -and (@(Get-VhdProblems $r).Count -eq 0)
     Add-Result 'small journal wrapped offline: exit 0, rescan, correct results, no warning' $ok `
-        "createjournal exit $($mk.Code), wrapped $wrapped after $ops churn ops, cari exit $($r.Code), rewritten $($after -ne $before), ext:txt $count/$($expectedTxt + 1); $((Get-VhdProblems $r) -join ' | ')"
+        "createjournal exit $($mk.Code), wrapped $wrapped after $ops churn ops, cari exit $($r.Code), rewritten $($after -ne $before), sebelum-balut $bwHits (want 1), file0050 $gwHits (want 0), ext:txt $count/$expectedTxt; $((Get-VhdProblems $r) -join ' | ')"
 }
 catch {
     Add-Result 'script error' $false ($_ | Out-String).Trim()

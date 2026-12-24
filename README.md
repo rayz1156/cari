@@ -13,10 +13,11 @@ rangkaian, tiada telemetri, tiada kebergantungan masa jalan.
 ### Bina
 
 Laptop ini memakai rantai alat `x86_64-pc-windows-gnu` (tiada Visual Studio
-C++ Build Tools). CRT dipautkan secara statik melalui `.cargo/config.toml`.
+C++ Build Tools). `rust-toolchain.toml` memilihnya secara automatik; rustup
+memasangnya jika belum ada. CRT dipautkan secara statik melalui
+`.cargo/config.toml`.
 
 ```powershell
-rustup default stable-x86_64-pc-windows-gnu
 cargo build --release          # target\release\cari.exe
 cargo test --workspace
 ```
@@ -88,10 +89,10 @@ telemetry, no runtime dependencies.
 ### Build
 
 This machine uses the `x86_64-pc-windows-gnu` toolchain (no Visual Studio C++
-Build Tools). The CRT is linked statically through `.cargo/config.toml`.
+Build Tools). `rust-toolchain.toml` selects it automatically; rustup installs
+it if missing. The CRT is linked statically through `.cargo/config.toml`.
 
 ```powershell
-rustup default stable-x86_64-pc-windows-gnu
 cargo build --release          # target\release\cari.exe
 cargo test --workspace
 ```
