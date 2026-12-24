@@ -134,7 +134,10 @@ fn two_million_under_50ms() {
         ("*.pdf", 1000, true),
         ("index.js", 1000, true),
         ("ext:js", 1000, true),
-        ("lap|qzx", 1000, false),
+        ("*.pdf|*.js", 1000, true),
+        ("*.pdf|*.zzz", 1000, true),
+        ("a *.pdf|*.js", 1000, true),
+        ("lap|qzx", 1000, true),
         ("lap", all, false),
         ("index.js", all, false),
         ("ext:js", all, false),
@@ -146,7 +149,7 @@ fn two_million_under_50ms() {
         let (median, total) = measure(&ix, query, limit);
         let limit = if limit == all { "max".to_string() } else { limit.to_string() };
         let kind = if required { "required" } else { "best effort" };
-        println!("{query:<10} limit {limit:<5} {median:>12.3?} {total:>8} hits  ({kind})");
+        println!("{query:<13} limit {limit:<5} {median:>12.3?} {total:>8} hits  ({kind})");
         if required && median >= BUDGET {
             over.push(format!("{query}: {median:?}"));
         }

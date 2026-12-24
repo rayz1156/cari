@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use fixedbitset::FixedBitSet;
@@ -198,7 +199,7 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
         return SearchResult { hits: Vec::new(), total: 0, cancelled: false };
     };
     let compiled = Compiled::new(root);
-    let prefilter = prefilter_needle(root).map(Prefilter::new);
+    let prefilter = required_needles(root).map(Prefilter::new);
     // Slot of each volume root, to recognise root-level `$` names.
     let roots: Vec<Option<u32>> = indexes
         .iter()
@@ -248,9 +249,7 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
                 }
             };
             match &prefilter {
-                Some(p) if p.covers(ix, start, end) => {
-                    scan_arena(ix, &p.finder, start, end, &mut visit)
-                }
+                Some(p) if p.covers(ix, start, end) => p.scan(ix, start, end, &mut visit),
                 _ => (start..end).for_each(&mut visit),
             }
             out
@@ -263,12 +262,13 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
     SearchResult { hits, total, cancelled: cancelled.load(AtomicOrdering::Relaxed) }
 }
 
-/// A substring every matching lowercased name contains, searched for in the
-/// name arena so that only candidate entries are evaluated. Scanning the arena
-/// touches far less memory than testing every entry.
+/// Substrings of which every matching lowercased name contains at least one,
+/// searched for in the name arena so that only candidate entries are
+/// evaluated. Scanning the arena touches far less memory, and runs far fewer
+/// regexes, than testing every entry.
 struct Prefilter {
-    finder: Finder<'static>,
-    /// The needle came from a wildcard and contains `s`, which the regex also
+    finders: Vec<Finder<'static>>,
+    /// A needle came from a wildcard and contains `s`, which the regex also
     /// matches as U+017F (long s); `to_lowercase` leaves that one unchanged.
     long_s: bool,
 }
@@ -277,38 +277,70 @@ struct Prefilter {
 type Needle<'q> = (Cow<'q, str>, bool);
 
 impl Prefilter {
-    fn new((needle, long_s): Needle) -> Self {
-        Prefilter { finder: Finder::new(needle.as_bytes()).into_owned(), long_s }
+    fn new(needles: Vec<Needle>) -> Self {
+        Prefilter {
+            long_s: needles.iter().any(|n| n.1),
+            finders: needles
+                .iter()
+                .map(|n| Finder::new(n.0.as_bytes()).into_owned())
+                .collect(),
+        }
     }
 
-    /// False if the slots `start..end` may hold matches lacking the needle, so
-    /// each must be evaluated.
+    /// False if the slots `start..end` may hold matches lacking every needle,
+    /// so each must be evaluated.
     fn covers(&self, ix: &VolumeIndex, start: u32, end: u32) -> bool {
         !self.long_s || memmem::find(chunk_arena(ix, start, end), "\u{17f}".as_bytes()).is_none()
     }
+
+    /// Call `visit` once for each candidate slot in `start..end`, in slot order.
+    fn scan(&self, ix: &VolumeIndex, start: u32, end: u32, visit: &mut impl FnMut(u32)) {
+        if let [finder] = self.finders.as_slice() {
+            return scan_arena(ix, finder, start, end, visit);
+        }
+        let mut slots = Vec::new();
+        for finder in &self.finders {
+            scan_arena(ix, finder, start, end, &mut |s| slots.push(s));
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        slots.into_iter().for_each(visit);
+    }
 }
 
-/// The needle to prefilter with: from the root itself, or the longest among the
-/// children of a top-level AND. Only terms matched against the name qualify.
-fn prefilter_needle(root: &Node) -> Option<Needle<'_>> {
-    fn needle(n: &Node) -> Option<Needle<'_>> {
-        let Node::Term(term) = n else {
-            return None;
-        };
-        let found: Needle = match term {
-            Term::Text { needle, in_path: false } => (needle.as_str().into(), false),
-            Term::Wild { literal, in_path: false, .. } => {
-                (literal.as_str().into(), literal.contains('s'))
+/// Needles of which every name matching `node` contains at least one, or `None`
+/// if there is no such set. Only terms matched against the name supply them.
+fn required_needles(node: &Node) -> Option<Vec<Needle<'_>>> {
+    match node {
+        Node::Term(term) => {
+            let found: Vec<Needle> = match term {
+                Term::Text { needle, in_path: false } => vec![(needle.as_str().into(), false)],
+                Term::Wild { literal, in_path: false, .. } => {
+                    vec![(literal.as_str().into(), literal.contains('s'))]
+                }
+                // The name ends in one of the `.ext`.
+                Term::Ext(exts) => exts.iter().map(|e| (format!(".{e}").into(), false)).collect(),
+                _ => return None,
+            };
+            found.iter().all(|n| !n.0.is_empty()).then_some(found)
+        }
+        // Each branch must supply needles; a match may satisfy any one.
+        Node::Or(v) => {
+            let mut all = Vec::new();
+            for branch in v {
+                all.extend(required_needles(branch)?);
             }
-            // A single extension implies the name contains `.ext`.
-            Term::Ext(exts) if exts.len() == 1 => (format!(".{}", exts[0]).into(), false),
-            _ => return None,
-        };
-        (!found.0.is_empty()).then_some(found)
-    }
-    match root {
-        Node::And(v) => v.iter().filter_map(needle).max_by_key(|n| n.0.len()),
-        n => needle(n),
+            all.sort_unstable();
+            all.dedup();
+            Some(all)
+        }
+        // Any child's set will do: take the one with the longest shortest
+        // needle, then the fewest needles.
+        Node::And(v) => v.iter().filter_map(required_needles).max_by_key(|set| {
+            let shortest = set.iter().map(|n| n.0.len()).min().unwrap_or(0);
+            (shortest, Reverse(set.len()))
+        }),
+        Node::Not(_) => None,
     }
 }
 
@@ -686,10 +718,28 @@ mod tests {
             "*lap*", "*.pdf", "*.PDF*", "l?p", "*ss*", "*s.txt", "s*", "k*", "*istanbul*", "i*",
             "*\u{3bf}\u{3b4}\u{3bf}*", "*.doc", "caf?-menu*", "caf\u{e9}*", "*a*b*", "*?*", "ext:pdf", "ext:js",
             "ext:txt laporan", "*.js index",
+            "*.pdf|*.js", "*.pdf|*.zzz", "*lap*|*pdf*", "lap|index", "ab|ba|b", "*ss*|*lap*",
+            "s*|k*|i*", "ext:pdf;js;txt", "*.doc|ext:bak", "*.pdf|!lap", "*.pdf|size:0",
+            "*.pdf|caf\u{e9}*", "lap *.pdf|*.js", "!pdf *.pdf|*lap*",
         ]);
         // The long s is a case variant of `s` for the regex.
         assert_eq!(run_with(&ix, "cla*s*", |_| {}).total, 1);
         assert_eq!(run_with(&ix, "*ass.txt", |_| {}).total, 1);
+    }
+    #[test] fn or_branches_all_supply_needles() {
+        let needles = |s: &str| {
+            let query = q(s);
+            required_needles(query.root.as_ref().unwrap())
+                .map(|set| set.iter().map(|n| n.0.to_string()).collect::<Vec<_>>())
+        };
+        let set = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(needles("*.pdf|*.js"), set(&[".js", ".pdf"]));
+        assert_eq!(needles("a *.pdf|*.js"), set(&[".js", ".pdf"]));
+        assert_eq!(needles("laporan *.pdf|*.js"), set(&["laporan"]));
+        assert_eq!(needles("ext:pdf;js|lap"), set(&[".js", ".pdf", "lap"]));
+        assert_eq!(needles("*.pdf|size:0"), None);
+        assert_eq!(needles("*.pdf|!lap"), None);
+        assert_eq!(needles("!lap"), None);
     }
     #[test] fn limit_zero_counts_without_hits() {
         let r = run_with(&fixture(), "ext:pdf", |o| o.limit = 0);
