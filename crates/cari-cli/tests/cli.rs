@@ -719,3 +719,19 @@ fn henti_refuses_a_pipe_that_is_not_the_cari_indexer() {
     assert!(stdout(&o).is_empty());
     accepting.join().unwrap();
 }
+
+#[test]
+fn loading_cleans_stale_temp_files_in_the_folder_it_writes_only() {
+    let f = Fixture::new("stale-tmp");
+    let also_read = f.data.0.join("indexer");
+    std::fs::create_dir_all(&also_read).unwrap();
+    // No process has this id.
+    let name = "index-0000ABCD.4000000-1.tmp";
+    let (written, read_only) = (f.data.0.join(name), also_read.join(name));
+    std::fs::write(&written, b"x").unwrap();
+    std::fs::write(&read_only, b"x").unwrap();
+    let out = f.run("en", &["status"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!written.exists(), "stale file left");
+    assert!(read_only.exists(), "a folder that is only read was changed");
+}

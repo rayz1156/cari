@@ -57,6 +57,19 @@ pub fn process_user_sid(_pid: u32) -> std::io::Result<String> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Whether process `pid` is still running. One that may not be opened
+/// (access denied) counts as running.
+#[cfg(windows)]
+pub fn process_alive(pid: u32) -> bool {
+    sys::process_alive(pid)
+}
+
+/// Not known off Windows, so nothing is taken for dead.
+#[cfg(not(windows))]
+pub fn process_alive(_pid: u32) -> bool {
+    true
+}
+
 /// The user SID of the client at the other end of the server end `pipe`
 /// of a named pipe, from its own token: the server thread impersonates the
 /// client (`ImpersonateNamedPipeClient`), reads the thread's token and
@@ -561,7 +574,8 @@ mod sys {
     use std::io;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+        HANDLE, LocalFree, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -577,7 +591,8 @@ mod sys {
     use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        WaitForSingleObject,
     };
 
     const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
@@ -628,6 +643,17 @@ mod sys {
             // closed exactly once.
             unsafe { CloseHandle(self.0) };
         }
+    }
+
+    pub(crate) fn process_alive(pid: u32) -> bool {
+        // SAFETY: plain call; a failure returns null.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        let process = Process(raw);
+        // SAFETY: `process` holds an open handle with the SYNCHRONIZE right.
+        unsafe { WaitForSingleObject(process.0, 0) == WAIT_TIMEOUT }
     }
 
     pub(crate) fn process_user_sid(pid: u32) -> io::Result<String> {
@@ -892,6 +918,20 @@ mod tests {
             image.to_string_lossy().to_lowercase(),
             exe.to_string_lossy().to_lowercase()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_alive_tells_running_from_exited() {
+        assert!(process_alive(std::process::id()));
+        // Held open after it exits, so its id cannot be reused meanwhile.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        assert!(!process_alive(child.id()));
+        assert!(!process_alive(4_000_000));
     }
 
     #[cfg(windows)]

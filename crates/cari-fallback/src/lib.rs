@@ -48,9 +48,27 @@ pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
     walk_cancellable(root, excluded, &AtomicBool::new(false))
 }
 
+/// How often, in entries, a walk reports progress, and a listing under way
+/// looks whether it was cancelled.
+pub const WALK_CANCEL_EVERY: usize = 1024;
+
 /// [`walk`], giving up early once `cancel` is set: no folder is listed
-/// after that, so the result is then incomplete and must be thrown away.
+/// after that and a listing under way stops within [`WALK_CANCEL_EVERY`]
+/// entries, so the result is then incomplete and must be thrown away.
 pub fn walk_cancellable(root: &Path, excluded: &[PathBuf], cancel: &AtomicBool) -> Vec<RawEntry> {
+    walk_with_progress(root, excluded, cancel, &|_| {})
+}
+
+/// [`walk_cancellable`], calling `progress` each time another
+/// [`WALK_CANCEL_EVERY`] entries have been found, with the number found so
+/// far in the whole walk (the root not counted). It is called from the
+/// walking threads, so calls may overlap and arrive out of order.
+pub fn walk_with_progress(
+    root: &Path,
+    excluded: &[PathBuf],
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(usize) + Sync),
+) -> Vec<RawEntry> {
     let mut root_entry = RawEntry {
         frn: ROOT_FRN,
         parent_frn: ROOT_FRN,
@@ -80,6 +98,7 @@ pub fn walk_cancellable(root: &Path, excluded: &[PathBuf], cancel: &AtomicBool) 
         next_frn: AtomicU64::new(ROOT_FRN + 1),
         found: Mutex::new(vec![root_entry]),
         cancel,
+        progress,
     };
     let key = fold(&path);
     let root_excluded = walker.excluded.iter().any(|e| {
@@ -199,15 +218,20 @@ struct Dir {
 
 struct Walker<'c> {
     cancel: &'c AtomicBool,
+    progress: &'c (dyn Fn(usize) + Sync),
     excluded: HashSet<String>,
     next_frn: AtomicU64,
     found: Mutex<Vec<RawEntry>>,
 }
 
 impl Walker<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     /// Record the children of `dir` and spawn a task for each subdirectory.
     fn list<'s>(&'s self, scope: &Scope<'s>, dir: Dir) {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancelled() {
             return;
         }
         // An error (access denied, vanished, ...) leaves the directory listed
@@ -218,6 +242,9 @@ impl Walker<'_> {
         let mut batch = Vec::new();
         loop {
             self.visit(scope, &dir, &data, &mut batch);
+            if batch.len().is_multiple_of(WALK_CANCEL_EVERY) && self.cancelled() {
+                break;
+            }
             // The end of the listing, or an error that cuts it short.
             if find.next(&mut data).is_err() {
                 break;
@@ -254,9 +281,13 @@ impl Walker<'_> {
         let attrs = data.dwFileAttributes;
         let frn = self.next_frn.fetch_add(1, Ordering::Relaxed);
         batch.push(raw_entry(data, name, frn, dir.frn));
+        let found = (frn - ROOT_FRN) as usize;
+        if found.is_multiple_of(WALK_CANCEL_EVERY) {
+            (self.progress)(found);
+        }
 
         // For a reparse point, dwReserved0 is its tag.
-        if should_descend(attrs, data.dwReserved0) {
+        if should_descend(attrs, data.dwReserved0) && !self.cancelled() {
             let mut path = Vec::with_capacity(dir.path.len() + 1 + wide.len());
             path.extend_from_slice(&dir.path);
             path.push(SEP);
