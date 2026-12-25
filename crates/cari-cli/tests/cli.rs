@@ -685,3 +685,25 @@ fn henti_without_an_indexer_exits_1() {
     assert_eq!(stderr(&o).trim_end(), "The indexer is not running.");
     assert!(stdout(&o).is_empty());
 }
+
+#[test]
+fn henti_refuses_a_pipe_that_is_not_the_cari_indexer() {
+    // This test executable owns the pipe: the exe check refuses it, so
+    // henti neither asks it to stop nor calls it "not running".
+    let f = Fixture::new("ix-henti-foreign");
+    let sid = cari_win::current_user_sid().unwrap();
+    let server = cari_ipc::pipe::PipeServer::bind(&f.pipe, &sid).unwrap();
+    let accepting = std::thread::spawn(move || {
+        let _ = server.accept();
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let o = f.run("en", &["henti"]);
+    assert_eq!(o.status.code(), Some(2), "{}{}", stdout(&o), stderr(&o));
+    assert!(
+        stderr(&o).contains("not the Cari indexer"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stdout(&o).is_empty());
+    accepting.join().unwrap();
+}

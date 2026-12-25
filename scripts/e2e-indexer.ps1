@@ -23,19 +23,30 @@
          is hidden from that client, and shown with --semua.
       6. `cari henti` makes the indexer exit (code 0) within 3 s, and the
          index file is saved.
-      7. With the indexer killed, `cari cari` still answers (local fallback),
+      7. Carry: a file created while no indexer runs, then an elevated
+         `cari indeks-semula` (saves the index file, mtime T1); the indexer
+         started after it loads that file without rescanning or saving it
+         (mtime still T1) and finds the file.
+      8. With the indexer killed, `cari cari` still answers (local fallback),
          elevated and for the basic-user client (which reads the elevated
          indexer's saved files).
-      8. A release build ignores the test hooks when elevated.
+      9. A release build ignores the test hooks when elevated.
 
     Every check prints PASS or FAIL; the script exits 0 only when all pass,
     1 when any fails, 2 when it cannot run (not elevated, cari.exe missing,
     VHD setup failed). The indexer is killed, the VHDX detached and deleted
     and the temporary folders removed at the end, whatever happened.
 
-    The indexer indexes every mounted volume, not only the VHD, so its first
-    start scans them all (the first scan of C: can take a minute).
-    Assertions only look at paths on the VHD's drive letter.
+    Only the VHD is indexed: before the indexer starts, the script writes
+    settings.toml in its temporary data folder with every other volume root
+    (Win32_Volume, Win32_MountPoint and DriveInfo) in excluded_volumes, and
+    check 1 asserts that `status` lists the VHD alone.
+
+    Before anything else the script runs `--version` with the test hooks set
+    and exits 2 when the build ignores them (an elevated release build does),
+    since such a build would use Boss's real data folder and pipe. Every
+    basic-user process (cmd.exe running the client batch file, and the
+    cari.exe it starts) is killed at the end too.
 
     Plain ASCII on purpose (see scripts\e2e-vhd.ps1).
 
@@ -46,7 +57,7 @@
     CARI_DATA_DIR. A debug build works too, only slower.
 
 .PARAMETER ReleaseExe
-    The release cari.exe for check 8. Skipped when it does not exist.
+    The release cari.exe for check 9. Skipped when it does not exist.
 
 .EXAMPLE
     cargo build --profile e2e
@@ -77,6 +88,9 @@ $Exe = (Resolve-Path -LiteralPath $Exe).Path
 
 # ---------------------------------------------------------------- helpers
 . (Join-Path $PSScriptRoot 'lib-e2e.ps1')
+
+# A build that drops the test hooks would use Boss's real pipe and data.
+Assert-HooksHonoured $Exe
 
 # Longest wait for the indexer's first load of every volume.
 $ReadyTimeoutS = 600
@@ -212,6 +226,58 @@ function Get-Integrity([string]$Groups) {
     return 'unknown'
 }
 
+# Every root a volume may be indexed under (drive letters, folder mount
+# points, volume GUID paths), except $Keep. Extra entries are harmless:
+# an excluded root that is not a volume's matches nothing.
+function Get-OtherVolumeRoots([string]$Keep) {
+    $all = New-Object System.Collections.Generic.List[string]
+    foreach ($v in @(Get-CimInstance Win32_Volume)) {
+        if ($v.Name) { $all.Add([string]$v.Name) }
+        if ($v.DriveLetter) { $all.Add("$($v.DriveLetter)\") }
+    }
+    try {
+        foreach ($m in @(Get-CimInstance Win32_MountPoint)) {
+            if ($m.Directory -and $m.Directory.Name) { $all.Add([string]$m.Directory.Name) }
+        }
+    } catch { }
+    foreach ($d in [IO.DriveInfo]::GetDrives()) { $all.Add($d.Name) }
+    $key = { param($r) $r.Trim().TrimEnd('\').ToLowerInvariant() }
+    $keepKey = & $key $Keep
+    $seen = @{}
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $all) {
+        $k = & $key $r
+        if ($k -eq '' -or $k -eq $keepKey -or $seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        if (-not $r.EndsWith('\')) { $r = $r + '\' }
+        $out.Add($r)
+    }
+    return $out
+}
+
+# settings.toml in $Dir with $Roots in excluded_volumes (TOML basic strings).
+function Write-ExcludeSettings([string]$Dir, $Roots) {
+    $items = @($Roots | ForEach-Object { '"' + $_.Replace('\', '\\').Replace('"', '\"') + '"' })
+    $text = "excluded_volumes = [`n    " + ($items -join ",`n    ") + "`n]`n"
+    [IO.File]::WriteAllText((Join-Path $Dir 'settings.toml'), $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Kills what a basic-user client run may have left: cmd.exe running one of
+# this run's client.cmd files (under $script:WorkDir) and the cari.exe it
+# started. CARI_PIPE reaches those processes through their environment, not
+# their command line, so the client.cmd path is what marks them.
+function Stop-BasicUserProcesses {
+    if (-not $script:WorkDir) { return }
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe' OR Name='cari.exe'")
+    $shells = @($procs | Where-Object { $_.Name -eq 'cmd.exe' -and $_.CommandLine -and
+        $_.CommandLine.IndexOf($script:WorkDir, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    $shellIds = @($shells | ForEach-Object { $_.ProcessId })
+    $clients = @($procs | Where-Object { $_.Name -eq 'cari.exe' -and ($shellIds -contains $_.ParentProcessId) })
+    foreach ($p in @($clients) + @($shells)) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { }
+    }
+}
+
 function Get-IndexTime {
     if (-not (Test-Path -LiteralPath $script:IndexFile)) { return $null }
     return (Get-Item -LiteralPath $script:IndexFile).LastWriteTimeUtc
@@ -248,6 +314,10 @@ try {
     if (-not $serial) { $setupFailed = $true; throw 'volume serial unknown' }
 
     [void][IO.Directory]::CreateDirectory($dataDir)
+    # Only the VHD is indexed: every other volume is excluded.
+    $others = Get-OtherVolumeRoots $script:Root
+    Write-ExcludeSettings $dataDir $others
+    Write-Host "Volum lain dikecualikan / other volumes excluded: $($others -join ' ')"
     $indexerDir = Join-Path $dataDir 'indexer'
     $script:IndexFile = Join-Path $indexerDir ('index-' + $serial.ToUpper().PadLeft(8, '0') + '.bin')
     $script:LogFile = Join-Path $indexerDir 'cari.log'
@@ -280,22 +350,24 @@ try {
     if ($hl.Code -ne 0) { $setupFailed = $true; throw "fsutil hardlink failed: $($hl.Out)$($hl.Err)" }
 
     # ------------------------------------------------------------ 1 start
-    Write-Host 'Memulakan pengindeks (mengimbas setiap volum) / starting the indexer (scans every volume)...'
+    Write-Host 'Memulakan pengindeks (VHD sahaja) / starting the indexer (the VHD only)...'
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $ix = Start-Indexer
     $ready = Wait-IndexerReady $ix 0
     $st = $null
-    $vhdLine = @()
+    $volLines = @()
     if ($ready) {
         $st = Invoke-Cari @('status')
-        $vhdLine = @($st.Out -split "`r?`n" | Where-Object { $_.StartsWith($VhdRoot, [StringComparison]::OrdinalIgnoreCase) })
+        # The first line is the indexer's; one line per volume follows.
+        $volLines = @($st.Out -split "`r?`n" | Select-Object -Skip 1 | Where-Object { $_.Trim() -ne '' })
     }
     $first = ''
     if ($st) { $first = @($st.Out -split "`r?`n")[0] }
-    $ok = $ready -and ($st.Code -eq 0) -and ($first -eq 'indexer: running (fast)') -and
-        ($vhdLine.Count -eq 1) -and ($vhdLine[0] -match '\bNTFS\b') -and ($vhdLine[0] -match '\bfast\b')
-    Add-Result 'elevated indexer: status says running (fast), VHD in fast mode' $ok `
-        "ready $ready after $([int]$sw.Elapsed.TotalSeconds) s; first line '$first'; VHD: $($vhdLine -join ' | ')"
+    $onlyVhd = ($volLines.Count -eq 1) -and $volLines[0].StartsWith($VhdRoot, [StringComparison]::OrdinalIgnoreCase)
+    $ok = $ready -and ($st.Code -eq 0) -and ($first -eq 'indexer: running (fast)') -and $onlyVhd -and
+        ($volLines[0] -match '\bNTFS\b') -and ($volLines[0] -match '\bfast\b')
+    Add-Result 'elevated indexer: status says running (fast) and lists only the VHD, in fast mode' $ok `
+        "ready $ready after $([int]$sw.Elapsed.TotalSeconds) s; first line '$first'; volumes: $($volLines -join ' | ')"
     if (-not $ready) { throw "the indexer never loaded the VHD; log:`n$(Read-IndexerLog)" }
 
     $second = Start-Indexer
@@ -385,10 +457,42 @@ try {
     Add-Result 'after henti: status says the indexer is not running' `
         (@($st.Out -split "`r?`n")[0] -eq 'indexer: not running') (@($st.Out -split "`r?`n")[0])
 
-    # ------------------------------------------------------------ 7 killed: local fallback
+    # ------------------------------------------------------------ 7 carry
+    # A change made while no indexer runs, an elevated reindex that saves
+    # it, then an indexer that must carry the saved file over: load it as it
+    # is, neither rescan nor save it again.
+    $carried = Join-Path $VhdRoot 'semula-e2e.txt'
+    New-TextFile $carried
+    $rx = Invoke-Cari @('indeks-semula')
+    $t1 = Get-IndexTime
+    Start-Sleep -Milliseconds 1100   # a later save would show a later mtime
     $before = Get-LoadCount
     $ix = Start-Indexer
     $ready = Wait-IndexerReady $ix $before
+    $st = $null
+    $r = $null
+    $hits = @()
+    if ($ready) {
+        $st = Invoke-Cari @('status')
+        $r = Invoke-Cari @('cari', 'semula-e2e', $VhdRoot, '--json')
+        $hits = @(Get-VhdHits $r | ForEach-Object { $_.path })
+        Start-Sleep -Milliseconds 1500  # room for a save that should not come
+    }
+    $t2 = Get-IndexTime
+    $sFirst = ''
+    if ($st) { $sFirst = @($st.Out -split "`r?`n")[0] }
+    $ok = ($rx.Code -eq 0) -and ($null -ne $t1) -and $ready -and ($t2 -eq $t1) -and
+        ($sFirst -eq 'indexer: running (fast)') -and ($r.Code -eq 0) -and ($hits -contains $carried) -and
+        -not ($r.Err -match 'may be stale')
+    Add-Result 'carry: index saved by indeks-semula is loaded by the indexer unchanged (mtime T1) and finds the file' $ok `
+        "indeks-semula exit $($rx.Code) $($rx.Err.Trim()); T1 $t1; ready $ready; mtime now $t2; status '$sFirst'; search exit $($r.Code): $($hits -join ', ') $(if ($r) { $r.Err.Trim() })"
+
+    # ------------------------------------------------------------ 8 killed: local fallback
+    if (-not $ready) {
+        $before = Get-LoadCount
+        $ix = Start-Indexer
+        $ready = Wait-IndexerReady $ix $before
+    }
     if ($ready) {
         $ix.Kill()
         [void]$ix.WaitForExit(10000)
@@ -409,7 +513,7 @@ try {
     Add-Result "indexer killed: basic-user cari cari answers from the elevated indexer's saved index" $ok `
         "exit $($run.Code): $($run.Out.Trim()) / $($run.Err.Trim())"
 
-    # ------------------------------------------------------------ 8 release ignores hooks
+    # ------------------------------------------------------------ 9 release ignores hooks
     if (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) {
         $env:CARI_ROOTS = $VhdRoot
         try {
@@ -430,6 +534,7 @@ catch {
     Add-Result 'script error' $false ($_ | Out-String).Trim()
 }
 finally {
+    Stop-BasicUserProcesses
     foreach ($p in $script:Started) {
         try { if (-not $p.HasExited) { $p.Kill(); [void]$p.WaitForExit(10000) } } catch { }
     }

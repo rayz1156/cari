@@ -7,7 +7,12 @@ ada yang gagal, catat nombornya dan apa yang berlaku.
 
 ## Sebelum mula
 
-1. Jalankan dahulu semakan admin automatik (sekali sahaja). Buka PowerShell
+1. **Keluar dari Cari (menu dulang) sebelum menjalankan semak-admin**: klik
+   kanan ikon Cari dalam dulang, pilih **Keluar**. Skrip itu mengingatkan
+   perkara ini pada permulaan dan menunggu Enter (atau 10 saat); ia tidak
+   pernah menghentikan Cari sendiri.
+
+   Kemudian jalankan semakan admin automatik (sekali sahaja). Buka PowerShell
    sebagai pentadbir: klik kanan **Windows PowerShell**, pilih
    **Run as administrator**. Tampal baris ini, kemudian tekan Enter:
 
@@ -19,8 +24,15 @@ ada yang gagal, catat nombornya dan apa yang berlaku.
    "SEMUA LULUS". Jika ada GAGAL, hantar fail
    `C:\Users\Hariz\Projects\cari\target\semak-admin.log`.
 2. Program yang diuji: `C:\Users\Hariz\Projects\cari\target\release\cari.exe`
-   (dibina oleh langkah 1). Dalam senarai ini ia disebut "cari.exe".
+   (dibina oleh langkah 1). Dalam senarai ini ia disebut "cari.exe". Dalam
+   PowerShell, taip arahan penuh dengan `&` di hadapan, contohnya
+   `& C:\Users\Hariz\Projects\cari\target\release\cari.exe status`.
 3. Kekunci pantas lalai: **Ctrl+Alt+Space**.
+4. **Lajur "Elevated" dalam Task Manager** (dipakai dalam A1, H1 dan H3):
+   buka Task Manager (Ctrl+Shift+Esc), pergi ke tab **Details**, klik kanan
+   pada tajuk mana-mana lajur (contoh "Name"), pilih **Select columns**,
+   tandakan **Elevated**, kemudian tekan **OK**. Lajur itu menunjukkan Yes
+   bagi proses pentadbir dan No bagi yang lain.
 
 ## A. Pelancaran pertama dan UAC
 
@@ -58,7 +70,7 @@ ada yang gagal, catat nombornya dan apa yang berlaku.
   *Jangkaan:* hanya tetingkap carian; tiada tetingkap konsol hitam yang
   kekal.
 - [ ] **B2. Konsol kekal dari terminal.** Dalam PowerShell, jalankan
-  `cari.exe status`.
+  `& C:\Users\Hariz\Projects\cari\target\release\cari.exe status`.
   *Jangkaan:* baris status dicetak dalam terminal yang sama; terminal tidak
   tertutup.
 - [ ] **B3. Pelancaran kedua.** Dengan Cari tersembunyi dalam dulang, klik
@@ -188,13 +200,22 @@ ada yang gagal, catat nombornya dan apa yang berlaku.
   kira-kira 4 hingga 6 saat kemudian tetingkap bertukar ke mod perlahan dan
   mencari semula. Tiada ranap, tiada tetingkap tergantung.
 - [ ] **H2. cari henti.** Buka Cari sebagai pentadbir (A1) supaya pengindeks
-  berjalan. Dalam PowerShell biasa jalankan `cari.exe status`: baris
-  pertama `pengindeks: berjalan (laju)`. Kemudian jalankan
-  `cari.exe henti`.
+  berjalan. Dalam PowerShell biasa jalankan
+  `& C:\Users\Hariz\Projects\cari\target\release\cari.exe status`: baris pertama
+  `pengindeks: berjalan (laju)`. Kemudian jalankan
+  `& C:\Users\Hariz\Projects\cari\target\release\cari.exe henti`.
   *Jangkaan:* mencetak "Pengindeks dihentikan." dalam masa kira-kira 3
-  saat; pengindeks hilang dari Task Manager; `cari.exe status` kini
-  mencetak `pengindeks: tidak berjalan`. Jalankan `cari.exe henti` sekali
-  lagi: "Pengindeks tidak berjalan."
+  saat; pengindeks hilang dari Task Manager; `& C:\Users\Hariz\Projects\cari\target\release\cari.exe status`
+  kini mencetak `pengindeks: tidak berjalan`. Jalankan
+  `& C:\Users\Hariz\Projects\cari\target\release\cari.exe henti` sekali lagi: "Pengindeks tidak berjalan."
+- [ ] **H3. Cangkuk ujian diabaikan oleh pengindeks release.** Keluar dari
+  Cari. Dalam PowerShell **pentadbir**, jalankan
+  `$env:CARI_PIPE='x'; & C:\Users\Hariz\Projects\cari\target\release\cari.exe --indexer`
+  dalam satu tetingkap, kemudian dalam tetingkap PowerShell lain
+  `& C:\Users\Hariz\Projects\cari\target\release\cari.exe henti`.
+  *Jangkaan:* `%LOCALAPPDATA%\Cari\indexer\cari.log` mengandungi baris WARN
+  "CARI_PIPE ignored", dan pengindeks memakai paip sebenar (henti
+  menghentikannya dengan "Pengindeks dihentikan.").
 
 ## I. Pemacu USB
 
@@ -211,13 +232,6 @@ ada yang gagal, catat nombornya dan apa yang berlaku.
 
 ## J. Untuk pembangun (pilihan)
 
-- [ ] **J1. Cangkuk ujian diabaikan oleh pengindeks release.** Keluar dari
-  Cari. Dalam PowerShell **pentadbir**, jalankan
-  `$env:CARI_PIPE='x'; C:\Users\Hariz\Projects\cari\target\release\cari.exe --indexer`
-  dalam satu tetingkap, kemudian `cari.exe henti` dalam tetingkap lain.
-  *Jangkaan:* `%LOCALAPPDATA%\Cari\indexer\cari.log` mengandungi baris WARN
-  "CARI_PIPE ignored", dan pengindeks memakai paip sebenar (henti
-  menghentikannya).
 - [ ] **J2. WM_CLOSE pada tetingkap dulang.** Dengan alat yang menghantar
   WM_CLOSE kepada tetingkap tersembunyi (contoh Spy++), tutup tetingkap
   `CariTrayWnd`.

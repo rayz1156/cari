@@ -115,7 +115,9 @@ cari henti        # atau: cari stop
 ```
 
 Pengindeks menyimpan indeks dahulu, kemudian keluar (biasanya dalam masa
-kurang 3 saat). Kod keluar: `0` dihentikan, `1` tiada pengindeks berjalan,
+kurang 3 saat untuk indeks bersaiz biasa; indeks yang sangat besar, atau
+indeks-semula yang sedang berjalan dan perlu dibatalkan dahulu, boleh
+mengambil masa lebih lama, dan `cari henti` menunggu sehingga 60 saat). Kod keluar: `0` dihentikan, `1` tiada pengindeks berjalan,
 `2` ralat. Menu dulang **Keluar** melakukan perkara yang sama.
 
 ### Folder data
@@ -147,8 +149,9 @@ cargo build
 pengindeks pentadbir dalam mod laju, pengindeks kedua keluar dengan 0,
 fail baharu, nama baharu dan padam kelihatan dalam masa 1 saat, klien
 pengguna biasa (integriti sederhana) mendapat hasil melalui paip, privasi
-setiap klien, `cari henti` dalam masa 3 saat dengan indeks disimpan, dan
-carian tempatan apabila pengindeks dibunuh. Ia memakai paip dan folder data
+setiap klien, `cari henti` dalam masa 3 saat dengan indeks disimpan,
+indeks yang disimpan oleh `cari indeks-semula` dibawa ke pengindeks tanpa
+diimbas semula, dan carian tempatan apabila pengindeks dibunuh. Ia memakai paip dan folder data
 sendiri, jadi pengindeks sebenar tidak disentuh:
 
 ```powershell
@@ -160,8 +163,11 @@ Binaan release yang dijalankan sebagai pentadbir mengabaikan `CARI_PIPE`,
 `CARI_DATA_DIR` dan `CARI_ROOTS`, sebab itu skrip ini memakai binaan debug
 atau `e2e`. Setiap semakan mencetak PASS atau FAIL; kod keluar 0 hanya jika
 semua lulus, 2 jika bukan pentadbir. VHDX dan folder sementara sentiasa
-dipadam. Cari mengindeks **setiap** volum, bukan VHD sahaja, jadi larian
-pertama mengimbas semua volum dan skrip mengambil masa beberapa minit.
+dipadam. e2e-indexer menulis `settings.toml` dalam folder data sementaranya
+dengan `excluded_volumes` berisi setiap volum lain, jadi hanya VHD diindeks
+(skrip menyemak bahawa `status` hanya menyenaraikan VHD). Sebelum mula,
+kedua-dua skrip menyemak bahawa binaan itu menghormati cangkuk ujian, dan
+keluar dengan 2 jika tidak.
 
 **Semua semakan pentadbir sekali gus** (bina, ujian `#[ignore]` yang perlu
 pentadbir, kedua-dua skrip VHD, ringkasan LULUS/GAGAL dalam
@@ -170,6 +176,10 @@ pentadbir, kedua-dua skrip VHD, ringkasan LULUS/GAGAL dalam
 ```powershell
 powershell -ExecutionPolicy Bypass -File C:\Users\Hariz\Projects\cari\scripts\semak-admin.ps1
 ```
+
+Keluar dari Cari (menu dulang) sebelum menjalankan semak-admin: skrip itu
+menunggu Enter (atau 10 saat) pada permulaan dan tidak pernah menghentikan
+pengindeks sebenar sendiri.
 
 ### Semakan manual
 
@@ -289,7 +299,10 @@ before. The command line never launches the indexer (no UAC).
 cari stop         # or: cari henti
 ```
 
-The indexer saves its index first, then exits (usually in under 3 seconds).
+The indexer saves its index first, then exits (usually in under 3 seconds
+for an index of ordinary size; a very large index, or a running reindex
+that must be cancelled first, can take longer, and `cari henti` waits up
+to 60 seconds).
 Exit codes: `0` stopped, `1` no indexer running, `2` error. The tray menu's
 **Exit** does the same.
 
@@ -321,8 +334,9 @@ cargo build
 of VHDX: the elevated indexer in fast mode, a second indexer exiting 0, a
 new file, a rename and a delete seen within 1 second, a basic-user client
 (medium integrity) getting results through the pipe, privacy per client,
-`cari henti` within 3 seconds with the index saved, and local search once
-the indexer is killed. It uses a pipe and data folder of its own, so the
+`cari henti` within 3 seconds with the index saved, the index saved by
+`cari reindex` carried into the indexer without a rescan, and local search
+once the indexer is killed. It uses a pipe and data folder of its own, so the
 real indexer is never touched:
 
 ```powershell
@@ -334,8 +348,10 @@ A release build run as administrator ignores `CARI_PIPE`, `CARI_DATA_DIR`
 and `CARI_ROOTS`, which is why these scripts use a debug or `e2e` build.
 Every check prints PASS or FAIL; the exit code is 0 only when all pass, 2
 when not elevated. The VHDX and the temporary folders are always removed.
-Cari indexes **every** volume, not only the VHD, so the first run scans all
-of them and the script takes a few minutes.
+e2e-indexer writes a `settings.toml` in its temporary data folder with
+every other volume in `excluded_volumes`, so only the VHD is indexed (the
+script checks that `status` lists the VHD alone). Before starting, both
+scripts check that the build honours the test hooks, and exit 2 if not.
 
 **Every elevated check at once** (build, the `#[ignore]` tests that need
 administrator rights, both VHD scripts, a PASS/FAIL summary in
@@ -344,6 +360,9 @@ administrator rights, both VHD scripts, a PASS/FAIL summary in
 ```powershell
 powershell -ExecutionPolicy Bypass -File C:\Users\Hariz\Projects\cari\scripts\semak-admin.ps1
 ```
+
+Exit Cari (tray menu) before running semak-admin: the script waits for
+Enter (or 10 seconds) at the start and never stops the real indexer itself.
 
 ### Manual checks
 

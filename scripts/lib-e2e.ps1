@@ -158,3 +158,34 @@ function Write-Summary {
     Write-Host "Ringkasan / Summary: $passed lulus / passed, $($failed.Count) gagal / failed"
     return $failed.Count
 }
+
+# Whether $Exe drops the test hooks when run from this (elevated) shell:
+# runs `--version` with CARI_PIPE, CARI_DATA_DIR and CARI_ROOTS set to
+# harmless values and looks for "ignored (elevated)" on stderr. An elevated
+# release build drops them; a debug or e2e build keeps them. The caller's
+# values are restored.
+function Test-HooksIgnored([string]$Exe) {
+    $names = 'CARI_PIPE', 'CARI_DATA_DIR', 'CARI_ROOTS'
+    $saved = @{}
+    foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
+    try {
+        $env:CARI_PIPE = 'cari-e2e-preflight'
+        $env:CARI_DATA_DIR = $env:TEMP
+        $env:CARI_ROOTS = $env:TEMP
+        $r = Invoke-Tool $Exe @('--version') -Utf8
+    } finally {
+        foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
+    }
+    return ($r.Err -match 'ignored \(elevated\)')
+}
+
+# Exits 2 with a message in both languages when $Exe ignores the test hooks.
+function Assert-HooksHonoured([string]$Exe) {
+    if (Test-HooksIgnored $Exe) {
+        [Console]::Error.WriteLine("Binaan ini mengabaikan cangkuk ujian (CARI_PIPE, CARI_DATA_DIR, CARI_ROOTS) apabila dijalankan sebagai pentadbir: $Exe")
+        [Console]::Error.WriteLine('Guna binaan debug atau e2e: cargo build / cargo build --profile e2e')
+        [Console]::Error.WriteLine("This build ignores the test hooks (CARI_PIPE, CARI_DATA_DIR, CARI_ROOTS) when elevated: $Exe")
+        [Console]::Error.WriteLine('Use a debug or e2e build: cargo build / cargo build --profile e2e')
+        exit 2
+    }
+}

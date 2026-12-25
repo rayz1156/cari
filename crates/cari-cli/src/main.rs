@@ -188,9 +188,13 @@ mod app {
 
     /// Most "did you mean" names shown.
     const MAX_SUGGESTIONS: usize = 5;
-    /// Longest wait for a stopping indexer: saving a large index can take
-    /// seconds.
-    const STOP_WAIT: Duration = Duration::from_secs(15);
+    /// Longest wait for a stopping indexer. Saving a large index can take
+    /// seconds, and a reindex running when `Shutdown` came is cancelled and
+    /// joined before the live volumes are saved: a volume part way through
+    /// its `$MFT` read or walk notices the cancel only at its next check.
+    /// The status answer does not say whether a reindex runs, so the wait
+    /// is long enough for both every time.
+    const STOP_WAIT: Duration = Duration::from_secs(60);
 
     type StdoutOut = Out<std::io::StdoutLock<'static>>;
 
@@ -465,7 +469,13 @@ mod app {
                 return ERROR;
             }
         };
-        let mut remote = match Remote::connect() {
+        stop_connected(lang, Remote::connect(), &name)
+    }
+
+    /// The rest of `henti`, once connecting to the indexer on pipe `name`
+    /// gave `connected`.
+    fn stop_connected(lang: Lang, connected: Result<Remote, Failure>, name: &str) -> u8 {
+        let mut remote = match connected {
             Ok(remote) => remote,
             // The pipe belongs to a program that is not Cari's indexer.
             Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -505,7 +515,7 @@ mod app {
         drop(remote);
         let started = Instant::now();
         loop {
-            match cari_ipc::pipe::pipe_exists(&name) {
+            match cari_ipc::pipe::pipe_exists(name) {
                 Ok(false) => break,
                 Ok(true) => {}
                 Err(e) => {
@@ -674,5 +684,41 @@ mod app {
             warning_line(lang, &LoadWarning::PrivacyIncomplete);
         }
         built.into_iter().map(|(set, _)| set).collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn denied() -> Failure {
+            Failure::Indexer(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "not the Cari indexer: C:\\x.exe",
+            ))
+        }
+
+        #[test]
+        fn henti_exits_2_for_a_pipe_owned_by_another_program() {
+            assert_eq!(stop_connected(Lang::En, Err(denied()), "unused"), ERROR);
+        }
+
+        #[test]
+        fn henti_exits_2_for_an_indexer_of_another_version() {
+            assert_eq!(
+                stop_connected(Lang::En, Err(Failure::OldIndexer), "unused"),
+                ERROR
+            );
+        }
+
+        #[test]
+        fn henti_exits_1_when_no_indexer_answers() {
+            let gone = Failure::Indexer(std::io::Error::from(std::io::ErrorKind::NotFound));
+            assert_eq!(stop_connected(Lang::En, Err(gone), "unused"), NO_HITS);
+        }
+
+        #[test]
+        fn henti_waits_long_enough_for_a_cancelled_reindex() {
+            assert!(STOP_WAIT >= Duration::from_secs(60));
+        }
     }
 }

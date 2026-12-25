@@ -12,8 +12,9 @@
     2 when it cannot run (not elevated, cari.exe missing, VHD setup failed).
     The VHDX and the temporary data folder are always removed at the end.
 
-    Cari indexes every mounted volume, not only the VHD, and has no switch to
-    limit it, so the first run rescans all of them. Assertions only look at
+    Cari indexes every mounted volume, not only the VHD, and this script does
+    not limit it (scripts\e2e-indexer.ps1 does, through excluded_volumes in
+    settings.toml), so the first run rescans all of them. Assertions only look at
     paths on the VHD's drive letter.
 
     This file is plain ASCII on purpose: non-ASCII test names are built from
@@ -22,8 +23,10 @@
 
 .PARAMETER Exe
     Path to cari.exe. Default: target\debug\cari.exe in the repository.
-    A debug build is needed: an elevated release build ignores
-    CARI_DATA_DIR (and the other test hooks).
+    A debug or e2e build (`cargo build --profile e2e`) is needed: an
+    elevated release build ignores CARI_DATA_DIR (and the other test
+    hooks). The script checks this first (`--version` with the hooks set)
+    and exits 2 when the build ignores them.
 
 .EXAMPLE
     cargo build
@@ -52,6 +55,9 @@ $Exe = (Resolve-Path -LiteralPath $Exe).Path
 
 # ---------------------------------------------------------------- helpers
 . (Join-Path $PSScriptRoot 'lib-e2e.ps1')
+
+# A build that drops the test hooks would index into Boss's real data folder.
+Assert-HooksHonoured $Exe
 
 function Invoke-Cari([string[]]$ArgList) {
     return Invoke-Tool $Exe $ArgList -Utf8
