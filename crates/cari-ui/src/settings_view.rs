@@ -1,9 +1,13 @@
 //! The settings view (⚙): every field of [`Settings`], edited as a draft
-//! that is saved or dropped as a whole.
+//! that is saved or dropped as a whole, and the button that removes Cari.
+
+use std::time::Instant;
 
 use cari_core::i18n::{Lang, Msg, t};
 use cari_engine::settings::Settings;
 use eframe::egui;
+
+use crate::autostart::{UninstallButton, autostart_editable};
 
 /// Checks a hotkey's text; `Err` holds why it is not valid. Whether
 /// Windows lets Cari have it is checked when the settings are saved (the
@@ -36,6 +40,12 @@ pub enum Outcome {
     /// Saved: these settings, checked.
     Save(Settings),
     Cancel,
+    /// The uninstall button was clicked twice.
+    Uninstall,
+    /// After an uninstall: open the data folder.
+    OpenFolder,
+    /// After an uninstall: end Cari as the tray's Exit does.
+    Exit,
 }
 
 /// The settings being edited.
@@ -51,8 +61,17 @@ pub struct SettingsDraft {
     pub excluded_folders: String,
     pub show_system: bool,
     pub show_all: bool,
-    /// Why the last save was refused.
+    /// Why the last save was refused (or a change failed).
     pub error: Option<String>,
+    /// Whether the user is a member of Administrators: only they may
+    /// change start with Windows (spec §7.11-2).
+    pub is_admin: bool,
+    /// A start-with-Windows change or an uninstall is under way.
+    pub busy: bool,
+    pub uninstall: UninstallButton,
+    /// Cari was removed: the text that says so (the view then shows only
+    /// it and its two buttons).
+    pub uninstalled: Option<String>,
 }
 
 impl SettingsDraft {
@@ -71,7 +90,26 @@ impl SettingsDraft {
             show_system: s.show_hidden_system,
             show_all: s.show_all_files,
             error: None,
+            is_admin: false,
+            busy: false,
+            uninstall: UninstallButton::default(),
+            uninstalled: None,
         }
+    }
+
+    /// The draft the window opens: for an administrator member or not, and
+    /// with a change under way or not.
+    pub fn for_window(s: &Settings, is_admin: bool, busy: bool) -> SettingsDraft {
+        SettingsDraft {
+            is_admin,
+            busy,
+            ..SettingsDraft::from_settings(s)
+        }
+    }
+
+    /// Whether the start-with-Windows checkbox can be changed.
+    pub fn autostart_editable(&self) -> bool {
+        autostart_editable(self.is_admin, self.busy)
     }
 
     /// The settings this draft describes, or why they are not valid.
@@ -97,6 +135,24 @@ impl SettingsDraft {
     /// Draws the view; `lang` is the window's language.
     pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, check: HotkeyCheck) -> Outcome {
         let mut outcome = Outcome::Editing;
+        if let Some(text) = &self.uninstalled {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.heading(t(lang, Msg::UiSettings));
+                ui.add_space(6.0);
+                ui.label(text);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, Msg::UiOpenFolder)).clicked() {
+                        outcome = Outcome::OpenFolder;
+                    }
+                    if ui.button(t(lang, Msg::TrayExit)).clicked() {
+                        outcome = Outcome::Exit;
+                    }
+                });
+            });
+            return outcome;
+        }
+        let now = Instant::now();
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading(t(lang, Msg::UiSettings));
@@ -134,10 +190,16 @@ impl SettingsDraft {
                 ui.add_space(6.0);
                 ui.checkbox(&mut self.show_system, t(lang, Msg::UiSetShowSystem));
                 ui.checkbox(&mut self.show_all, t(lang, Msg::UiSetShowAll));
-                ui.checkbox(
-                    &mut self.start_with_windows,
-                    t(lang, Msg::UiSetStartWithWindows),
+                ui.add_enabled(
+                    self.autostart_editable(),
+                    egui::Checkbox::new(
+                        &mut self.start_with_windows,
+                        t(lang, Msg::UiSetStartWithWindows),
+                    ),
                 );
+                if !self.is_admin {
+                    ui.weak(t(lang, Msg::UiAutostartNeedsAdmin));
+                }
                 ui.checkbox(&mut self.auto_update, t(lang, Msg::UiSetAutoUpdate));
                 if let Some(e) = &self.error {
                     ui.add_space(6.0);
@@ -157,6 +219,24 @@ impl SettingsDraft {
                         outcome = Outcome::Cancel;
                     }
                 });
+                ui.add_space(14.0);
+                ui.separator();
+                let label = if self.uninstall.armed(now) {
+                    t(lang, Msg::UiUninstallConfirm)
+                } else {
+                    t(lang, Msg::UiUninstall)
+                };
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(label))
+                    .clicked()
+                    && self.uninstall.click(now)
+                {
+                    outcome = Outcome::Uninstall;
+                }
+                // The armed label goes back by itself.
+                if let Some(wait) = self.uninstall.disarms_in(now) {
+                    ui.ctx().request_repaint_after(wait);
+                }
             });
         });
         outcome
@@ -206,6 +286,17 @@ mod tests {
             auto.to_settings(Lang::Ms, hotkey_parses),
             Ok(Settings::default())
         );
+    }
+
+    #[test]
+    fn only_an_idle_administrator_can_change_start_with_windows() {
+        let s = Settings::default();
+        assert!(!SettingsDraft::for_window(&s, false, false).autostart_editable());
+        assert!(!SettingsDraft::for_window(&s, true, true).autostart_editable());
+        let d = SettingsDraft::for_window(&s, true, false);
+        assert!(d.autostart_editable());
+        // The flags are not settings.
+        assert_eq!(d.to_settings(Lang::En, hotkey_parses), Ok(s));
     }
 
     #[test]

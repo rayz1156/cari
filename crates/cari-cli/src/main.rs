@@ -1,4 +1,5 @@
-//! `cari.exe`: with no arguments, the search window; with `--indexer`, the
+//! `cari.exe`: with no arguments, the search window (`--hidden`: the tray
+//! icon only, as the logon Run entry starts it); with `--indexer`, the
 //! indexer (see `indexer.rs`); with `--autostart-on`, `--autostart-off` or
 //! `--uninstall`, an elevated role the window starts (see `autostart.rs`);
 //! with a subcommand, search every volume, show the index status, rebuild
@@ -84,7 +85,8 @@ enum Sort {
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next()) {
-        (None, _) => return ui(cari_win::ui_lang()),
+        (None, _) => return ui(cari_win::ui_lang(), false),
+        (Some(a), None) if a == "--hidden" => return ui(cari_win::ui_lang(), true),
         (Some(a), None) if a == "--indexer" => {
             // Started by the window through UAC the indexer has a console
             // of its own (hidden by SW_HIDE); let go of it so no console
@@ -139,11 +141,12 @@ fn cli_lang() -> cari_core::i18n::Lang {
     }
 }
 
-/// The search window. A double-clicked `cari.exe` owns a console of its own;
-/// that console is closed so no empty console window stays open. Started
-/// from a terminal, the terminal keeps its console.
+/// The search window, hidden at start with `start_hidden`. A double-clicked
+/// `cari.exe` owns a console of its own; that console is closed so no empty
+/// console window stays open. Started from a terminal, the terminal keeps
+/// its console.
 #[cfg(windows)]
-fn ui(lang: cari_core::i18n::Lang) -> std::process::ExitCode {
+fn ui(lang: cari_core::i18n::Lang, start_hidden: bool) -> std::process::ExitCode {
     // SAFETY: no thread has been started yet.
     let dropped = unsafe { cari_cli::hooks::drop_test_hooks(cari_win::is_elevated()) };
     // Failing to detach only leaves a console window open.
@@ -153,7 +156,7 @@ fn ui(lang: cari_core::i18n::Lang) -> std::process::ExitCode {
             eprintln!("cari: {name} ignored (elevated) / {name} diabaikan (dinaikkan)");
         }
     }
-    match cari_ui::run_ui(cari_ui::UiOptions { lang }) {
+    match cari_ui::run_ui(cari_ui::UiOptions { lang, start_hidden }) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             let text = format!("cari: {e}");

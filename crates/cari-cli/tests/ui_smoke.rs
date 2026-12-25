@@ -100,6 +100,81 @@ fn window_opens_and_closes_with_exit_0_and_no_stdout() {
     assert_eq!(out, "");
 }
 
+/// `cari --hidden` (the logon Run entry) starts with no window, only the
+/// tray icon; the smoke hook says so on stderr and exits. The window's log
+/// says updates are off in a build without a release key (F27).
+#[test]
+fn hidden_start_shows_no_window() {
+    let data = Temp::new("hidden-data");
+    let mut cmd = Command::new(EXE);
+    cmd.arg("--hidden")
+        .env("CARI_DATA_DIR", &data.0)
+        .env("CARI_ROOTS", &data.0)
+        .env("CARI_PIPE", pipe_name("hidden"));
+    let (status, out, err) = run_window(cmd, Duration::from_secs(20));
+    assert_eq!(status.code(), Some(0), "stderr: {err}");
+    assert_eq!(out, "");
+    assert!(
+        err.contains("cari-ui smoke: visible=false"),
+        "stderr: {err}"
+    );
+    let log = std::fs::read_to_string(data.0.join("cari-ui.log")).unwrap_or_default();
+    if option_env!("CARI_UPDATE_REPO").is_none() {
+        assert!(log.contains("update: off"), "log: {log}");
+    }
+}
+
+/// A `--hidden` window waits in the tray, and a second launch shows it, as
+/// the tray icon or the hotkey would.
+#[test]
+fn a_hidden_start_is_shown_by_a_second_launch() {
+    let data = Temp::new("hidden-show-data");
+    let pipe = pipe_name("hidden-show");
+    let mut child = Command::new(EXE)
+        .arg("--hidden")
+        .env("CARI_UI_SMOKE", "1")
+        .env("CARI_UI_SMOKE_STAY", "1")
+        .env("CARI_LANG", "en")
+        .env("CARI_DATA_DIR", &data.0)
+        .env("CARI_ROOTS", &data.0)
+        .env("CARI_PIPE", &pipe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let err = child.stderr.take().unwrap();
+    let mut hidden = Proc(child);
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    wait_for_line(&lines, "cari-ui smoke: tray ready", Duration::from_secs(40));
+    // Another `--hidden` (a second logon entry) leaves it hidden (F23).
+    let mut again = Command::new(EXE);
+    again
+        .arg("--hidden")
+        .env("CARI_DATA_DIR", &data.0)
+        .env("CARI_ROOTS", &data.0)
+        .env("CARI_PIPE", &pipe);
+    let (status, _, err) = run_window(again, Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "stderr: {err}");
+    assert!(
+        lines.recv_timeout(Duration::from_secs(1)).is_err(),
+        "the hidden window was shown"
+    );
+    let mut cmd = Command::new(EXE);
+    cmd.env("CARI_DATA_DIR", &data.0)
+        .env("CARI_ROOTS", &data.0)
+        .env("CARI_PIPE", &pipe);
+    let (status, _, err) = run_window(cmd, Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "stderr: {err}");
+    wait_for_line(&lines, "cari-ui smoke: shown", Duration::from_secs(10));
+    assert_eq!(exit_code(&mut hidden, Duration::from_secs(15)), Some(0));
+}
+
 /// Waits until the indexer on `pipe` answers Hello.
 fn wait_for_indexer(pipe: &str, indexer: &mut Proc) {
     let started = Instant::now();

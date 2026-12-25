@@ -321,6 +321,7 @@ dependencies = [
  "cari-engine",
  "cari-ipc",
  "cari-shell",
+ "cari-update",
  "cari-win",
  "chrono",
  "eframe",

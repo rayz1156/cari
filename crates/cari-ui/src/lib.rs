@@ -10,17 +10,24 @@
 //! tray icon or the global hotkey (`cari_shell::Tray`, its own thread)
 //! shows it again at once. Only the tray menu's Keluar/Exit ends the
 //! process, and it also tells the indexer to stop (spec §7.11-3). A second
-//! `cari.exe` shows this window and exits 0 ([`run_ui`]).
+//! `cari.exe` shows this window and exits 0 ([`run_ui`]); `cari.exe
+//! --hidden` (the logon Run entry) starts with the tray icon only.
+//!
+//! The settings view also turns start with Windows on and off and removes
+//! Cari ([`autostart`]), and a portable copy updates itself ([`updates`]).
 
+pub mod autostart;
 pub mod backend;
 pub mod fonts;
 pub mod settings_view;
 pub mod state;
+pub mod updates;
 pub mod view;
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -29,8 +36,10 @@ use cari_engine::log::{Level, UI_LOG_FILE, init_log, log};
 use cari_engine::settings::Settings;
 use cari_ipc::proto::Request;
 use cari_shell::{Tray, TrayEvent};
+use cari_update::Version;
 use eframe::egui;
 
+use autostart::{AutostartDeps, AutostartDone, AutostartJob};
 use backend::{BackendDeps, BackendHandle, WakeFn};
 use settings_view::{HotkeyCheck, Outcome, SettingsDraft};
 use state::Command;
@@ -41,6 +50,9 @@ use view::{Action, View};
 pub struct UiOptions {
     /// The Windows UI language, used unless the settings name one.
     pub lang: Lang,
+    /// `--hidden`: no window at start, only the tray icon (the window shows
+    /// anyway when there is no tray to bring it back).
+    pub start_hidden: bool,
 }
 
 /// `CARI_UI_SMOKE=1`: the window closes itself, for the smoke tests.
@@ -55,6 +67,18 @@ const SMOKE_QUERY_ENV: &str = "CARI_UI_SMOKE_QUERY";
 const SMOKE_STAY_ENV: &str = "CARI_UI_SMOKE_STAY";
 /// How long the smoke test waits for its results.
 const SMOKE_DEADLINE: Duration = Duration::from_secs(20);
+/// With `CARI_UI_SMOKE=1` and `--hidden` (without `CARI_UI_SMOKE_STAY`):
+/// how long after start the window says on stderr whether it is visible
+/// (`cari-ui smoke: visible=false`) and exits.
+const SMOKE_HIDDEN_AFTER: Duration = Duration::from_secs(1);
+
+/// The window's size at start, in points.
+const WINDOW_SIZE: [f32; 2] = [860.0, 520.0];
+/// Where a `--hidden` window starts: off every screen. eframe shows the
+/// window once its first frame is painted whatever the builder says, so a
+/// hidden start hides it in that frame and moves it back (see
+/// `CariApp::place_hidden`); meanwhile nobody sees it.
+const OFF_SCREEN: [f32; 2] = [-32000.0, -32000.0];
 
 /// The shell's actions on the selected files. Each returns an error when
 /// it could not be done; the window then says so under the banner.
@@ -212,7 +236,28 @@ const OTHER_WINDOW_WAIT: Duration = Duration::from_secs(10);
 /// is. `None`: another window was shown (or holds the lock); this launch
 /// should exit 0. `Some(lock)`: go on, holding the lock while the window
 /// lives (`Some(None)` when no lock could be made, which is logged).
-fn become_the_window(class: &str, mutex: &str) -> Option<Option<cari_shell::InstanceLock>> {
+/// `hidden` (`--hidden`): another Cari is left as it is, not shown.
+fn become_the_window(
+    class: &str,
+    mutex: &str,
+    hidden: bool,
+) -> Option<Option<cari_shell::InstanceLock>> {
+    if hidden {
+        return match cari_shell::claim_instance(mutex) {
+            Ok(Some(lock)) => Some(Some(lock)),
+            Ok(None) => {
+                log(
+                    Level::Info,
+                    "--hidden: another Cari runs; leaving it as it is",
+                );
+                None
+            }
+            Err(e) => {
+                log(Level::Warn, &format!("single-instance lock: {e}"));
+                Some(None)
+            }
+        };
+    }
     if cari_shell::signal_instance(class) {
         log(Level::Info, "another Cari window is open: showed it");
         return None;
@@ -299,7 +344,7 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
     }
     let pipe = std::env::var(cari_ipc::pipe::PIPE_ENV).ok();
     let (class, mutex) = instance_names(pipe.as_deref());
-    let Some(_instance) = become_the_window(&class, &mutex) else {
+    let Some(_instance) = become_the_window(&class, &mutex, opts.start_hidden) else {
         return Ok(());
     };
     let settings = match &data_dir {
@@ -313,11 +358,36 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
         None => Settings::default(),
     };
     let smoke = smoke_from_env();
+    // The test hooks keep the real Task Scheduler and Run entry out of the
+    // smoke tests (F24); the unit tests cover the reconcile.
+    let test_hooks = pipe.is_some() || std::env::var_os(SMOKE_ENV).is_some();
+    // Captured once: after a self-update the running exe has another name.
+    let exe = std::env::current_exe().ok();
+    if let Some(exe) = &exe {
+        let removed = cari_update::swap::cleanup(exe);
+        if removed > 0 {
+            log(
+                Level::Info,
+                &format!("update: removed {removed} old exe(s)"),
+            );
+        }
+    }
+    let update_src = match (&exe, &data_dir) {
+        (Some(exe), Some(dir)) => updates::update_source(exe, dir),
+        _ => None,
+    };
+    log(Level::Info, updates::describe(update_src.as_ref()));
+    let autostart = AutostartDeps::real();
+    let is_admin = (autostart.is_admin)();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Cari")
+        .with_inner_size(WINDOW_SIZE)
+        .with_min_inner_size([420.0, 240.0]);
+    if opts.start_hidden {
+        viewport = viewport.with_position(OFF_SCREEN);
+    }
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Cari")
-            .with_inner_size([860.0, 520.0])
-            .with_min_inner_size([420.0, 240.0]),
+        viewport,
         ..Default::default()
     };
     let ran = eframe::run_native(
@@ -393,6 +463,32 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
             let ctx = cc.egui_ctx.clone();
             let wake: WakeFn = Arc::new(move || ctx.request_repaint());
             let backend = BackendHandle::start(settings.clone(), BackendDeps::real(), wake)?;
+            let reconciled = (!test_hooks)
+                .then(|| start_reconcile(autostart, settings.start_with_windows, &cc.egui_ctx));
+            let auto_update = Arc::new(AtomicBool::new(settings.auto_update));
+            let (update_tx, updated) = mpsc::channel();
+            let current = Version::parse(env!("CARGO_PKG_VERSION"));
+            let update_thread = match (update_src, current) {
+                (Some(src), Some(current)) => {
+                    let ctx = cc.egui_ctx.clone();
+                    Some(updates::start(
+                        src,
+                        Arc::clone(&auto_update),
+                        current,
+                        Box::new(cari_update::WinHttp),
+                        Box::new(move |v| {
+                            let _ = update_tx.send(v);
+                            ctx.request_repaint();
+                        }),
+                        updates::FIRST_AFTER,
+                        updates::EVERY,
+                    ))
+                }
+                _ => None,
+            };
+            let smoke_hidden_at = (opts.start_hidden
+                && smoke.as_ref().is_some_and(|s| s.stay.is_none()))
+            .then(|| Instant::now() + SMOKE_HIDDEN_AFTER);
             let mut app = CariApp {
                 view: View::new(lang),
                 backend,
@@ -410,6 +506,15 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 registered,
                 exiting: false,
                 resync_at: None,
+                autostart,
+                is_admin,
+                job: None,
+                reconciled,
+                auto_update,
+                _updates: update_thread,
+                updated,
+                smoke_hidden_at,
+                place_hidden: opts.start_hidden,
             };
             if cari_win::is_elevated() {
                 log(
@@ -445,6 +550,42 @@ fn window_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
         _ => 0,
     }
+}
+
+/// Puts start with Windows right on a thread of its own (the Task
+/// Scheduler is COM, kept off the window's thread); the value for the
+/// settings arrives on the channel. Nothing arrives when the user or the
+/// installed exe is unknown.
+fn start_reconcile(deps: AutostartDeps, stored: bool, ctx: &egui::Context) -> Receiver<bool> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let sid = match cari_win::current_user_sid() {
+            Ok(sid) => sid,
+            Err(e) => {
+                log(
+                    Level::Warn,
+                    &format!("start with Windows: user unknown: {e}"),
+                );
+                return;
+            }
+        };
+        let installed = match autostart::installed_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                log(
+                    Level::Warn,
+                    &format!("start with Windows: no install path: {e}"),
+                );
+                return;
+            }
+        };
+        let _ = tx.send(autostart::reconcile_autostart(
+            &sid, &deps, &installed, stored,
+        ));
+        ctx.request_repaint();
+    });
+    rx
 }
 
 /// What the smoke test asked for.
@@ -507,6 +648,24 @@ struct CariApp {
     /// When to read back whether the hotkey showed or hid the window (the
     /// tray does it asynchronously).
     resync_at: Option<Instant>,
+    autostart: AutostartDeps,
+    /// The user is a member of Administrators.
+    is_admin: bool,
+    /// The start-with-Windows change or uninstall under way.
+    job: Option<Receiver<AutostartDone>>,
+    /// The start-up reconcile's answer, while awaited.
+    reconciled: Option<Receiver<bool>>,
+    /// `settings.auto_update`, as the update thread reads it each tick.
+    auto_update: Arc<AtomicBool>,
+    /// Stops on drop.
+    _updates: Option<updates::UpdateThread>,
+    /// Versions an update put on disk.
+    updated: Receiver<Version>,
+    /// `--hidden` smoke test: when to report the window's visibility.
+    smoke_hidden_at: Option<Instant>,
+    /// `--hidden`: the first frame hides the window and moves it from
+    /// [`OFF_SCREEN`] to the middle of the screen, for when it is shown.
+    place_hidden: bool,
 }
 
 /// How long after the hotkey the window's state is read back.
@@ -516,6 +675,9 @@ impl eframe::App for CariApp {
     /// Runs even while the window is hidden: the tray's events and the
     /// close button are handled here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.place_hidden) {
+            self.place_hidden_window(ctx);
+        }
         loop {
             match self.tray_events.try_recv() {
                 Ok(ev) => self.on_tray(ev, ctx),
@@ -536,6 +698,21 @@ impl eframe::App for CariApp {
             if now >= at {
                 self.resync_at = None;
                 self.follow_window(ctx, TrayEvent::Toggle);
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
+        }
+        self.poll_background(ctx);
+        if let Some(at) = self.smoke_hidden_at {
+            let now = Instant::now();
+            if now >= at {
+                self.smoke_hidden_at = None;
+                eprintln!(
+                    "cari-ui smoke: visible={}",
+                    cari_shell::window_visible(self.hwnd)
+                );
+                self.smoke = None;
+                self.quit(ctx, false);
             } else {
                 ctx.request_repaint_after(at - now);
             }
@@ -569,7 +746,18 @@ impl eframe::App for CariApp {
                     self.editing = None;
                     self.view.focus_query();
                 }
-                Outcome::Save(s) => actions.extend(self.save_settings(s)),
+                Outcome::Save(s) => actions.extend(self.save_settings(s, &ctx)),
+                Outcome::Uninstall => self.start_job(AutostartJob::Uninstall, &ctx),
+                Outcome::OpenFolder => {
+                    if let Some(dir) = &self.data_dir
+                        && let Err(e) = cari_shell::open(&dir.display().to_string())
+                    {
+                        log(Level::Warn, &format!("open {}: {e}", dir.display()));
+                        let text = cari_shell::error_text(self.view.state.lang, &e);
+                        self.view.action_failed(&text);
+                    }
+                }
+                Outcome::Exit => self.quit(&ctx, true),
             }
         } else {
             actions.extend(self.view.ui(ui, now));
@@ -582,9 +770,28 @@ impl eframe::App for CariApp {
 }
 
 impl CariApp {
+    /// `--hidden`, first frame: hides the window (eframe shows it after
+    /// this frame; the commands apply after that) and puts it in the middle
+    /// of the screen for when the tray shows it. Without a tray there would
+    /// be no way back to a hidden window (F23), so it stays shown.
+    fn place_hidden_window(&mut self, ctx: &egui::Context) {
+        if self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            log(Level::Warn, "--hidden without a tray: showing the window");
+        }
+        let screen = ctx
+            .input(|i| i.viewport().monitor_size)
+            .filter(|s| s.x > 0.0 && s.y > 0.0)
+            .unwrap_or(egui::vec2(1280.0, 800.0));
+        let at = ((screen - egui::Vec2::from(WINDOW_SIZE)) / 2.0).max(egui::Vec2::ZERO);
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at.to_pos2()));
+    }
+
     /// Hides the window (the tray brings it back); without a tray it is
     /// only minimised, or it could never come back.
     fn hide(&mut self, ctx: &egui::Context) {
+        self.view.clear_update_notice();
         if self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         } else {
@@ -631,10 +838,13 @@ impl CariApp {
             _ => true,
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        if !visible {
+            self.view.clear_update_notice();
+        }
         if visible {
             self.view.focus_query();
             if ev == TrayEvent::Settings && self.editing.is_none() {
-                self.editing = Some(SettingsDraft::from_settings(&self.settings));
+                self.editing = Some(self.new_draft());
             }
         }
     }
@@ -682,9 +892,7 @@ impl CariApp {
         match a {
             Action::Backend(r) => self.backend.send(r),
             Action::LaunchElevated => self.backend.launch_elevated(),
-            Action::OpenSettings => {
-                self.editing = Some(SettingsDraft::from_settings(&self.settings))
-            }
+            Action::OpenSettings => self.editing = Some(self.new_draft()),
             Action::Shell(c) => {
                 if let Err(e) = self.shell_action(c, ctx, now) {
                     log(Level::Warn, &format!("shell action failed: {e}"));
@@ -744,9 +952,135 @@ impl CariApp {
         }
     }
 
+    /// The settings view as it opens now.
+    fn new_draft(&self) -> SettingsDraft {
+        SettingsDraft::for_window(&self.settings, self.is_admin, self.job.is_some())
+    }
+
+    /// Takes in what the background threads sent: a finished
+    /// start-with-Windows job, the start-up reconcile, an update.
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.job {
+            match rx.try_recv() {
+                Ok(done) => {
+                    self.job = None;
+                    self.finish_job(&done, ctx);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    log(Level::Error, "start with Windows: the helper thread ended");
+                    self.job = None;
+                    if let Some(d) = &mut self.editing {
+                        d.busy = false;
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.reconciled {
+            match rx.try_recv() {
+                Ok(on) => {
+                    self.reconciled = None;
+                    if on != self.settings.start_with_windows {
+                        log(
+                            Level::Info,
+                            &format!("start with Windows is really {on}: settings follow"),
+                        );
+                        self.settings.start_with_windows = on;
+                        if let Some(dir) = &self.data_dir
+                            && let Err(e) = self.settings.save(dir)
+                        {
+                            log(Level::Warn, &format!("settings not saved: {e}"));
+                        }
+                        if let Some(d) = &mut self.editing {
+                            d.start_with_windows = on;
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.reconciled = None,
+            }
+        }
+        while let Ok(v) = self.updated.try_recv() {
+            let lang = self.view.state.lang;
+            self.view.set_update_notice(
+                cari_core::i18n::t(lang, cari_core::i18n::Msg::UiUpdated)
+                    .replace("{version}", &v.to_string()),
+            );
+            ctx.request_repaint();
+        }
+    }
+
+    /// Runs `job` (one UAC prompt) on a thread of its own; the window goes
+    /// on meanwhile and [`Self::poll_background`] takes the result.
+    fn start_job(&mut self, job: AutostartJob, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        // The job's result is the real state from now on.
+        self.reconciled = None;
+        let lang = self.view.state.lang;
+        let installed = match autostart::installed_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                self.finish_job(&AutostartDone::Failed(job, e.to_string()), ctx);
+                return;
+            }
+        };
+        let user_log = self
+            .data_dir
+            .as_ref()
+            .map(|d| d.join(cari_engine::paths::USER_LOG_FILE));
+        let deps = self.autostart;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let done = autostart::run_job(job, &deps, &installed, user_log.as_deref(), lang);
+            let _ = tx.send(done);
+            wake.request_repaint();
+        });
+        self.job = Some(rx);
+        if let Some(d) = &mut self.editing {
+            d.busy = true;
+        }
+    }
+
+    /// Shows how a job ended, and keeps the settings to the real state.
+    fn finish_job(&mut self, done: &AutostartDone, ctx: &egui::Context) {
+        let lang = self.view.state.lang;
+        let installed_data = cari_engine::paths::installed_data_dir().ok();
+        let applied = autostart::apply_done(
+            done,
+            &mut self.settings,
+            self.data_dir.as_deref(),
+            installed_data.as_deref(),
+            lang,
+        );
+        if applied.uninstalled {
+            let mut d = self.editing.take().unwrap_or_else(|| self.new_draft());
+            d.busy = false;
+            d.error = None;
+            d.uninstalled = Some(applied.notice);
+            self.editing = Some(d);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(d) = &mut self.editing {
+            d.busy = false;
+            d.start_with_windows = self.settings.start_with_windows;
+            if !matches!(done, AutostartDone::Ok(_)) {
+                d.error = Some(applied.notice.clone());
+            }
+        }
+        self.view.set_notice(applied.notice);
+        ctx.request_repaint();
+    }
+
     /// Saves `new` and applies what changed. On failure the settings view
-    /// stays open with the reason.
-    fn save_settings(&mut self, new: Settings) -> Vec<Action> {
+    /// stays open with the reason. A change of start with Windows is saved
+    /// only once its elevated helper has done its part ([`Self::start_job`]).
+    fn save_settings(&mut self, new: Settings, ctx: &egui::Context) -> Vec<Action> {
+        let (new, job) = autostart::split_save(&self.settings, new);
         let lang = self.view.state.lang;
         // The new hotkey first: if Windows refuses it, nothing is saved.
         let before = self.registered;
@@ -782,13 +1116,18 @@ impl CariApp {
             return Vec::new();
         }
         let old = std::mem::replace(&mut self.settings, new);
-        let new = &self.settings;
         self.editing = None;
         self.view.focus_query();
-        self.view.state.lang = lang_of(new, self.os_lang);
+        self.auto_update
+            .store(self.settings.auto_update, Ordering::SeqCst);
+        self.view.state.lang = lang_of(&self.settings, self.os_lang);
         if let Some(tray) = &self.tray {
             tray.set_lang(self.view.state.lang);
         }
+        if let Some(job) = job {
+            self.start_job(job, ctx);
+        }
+        let new = &self.settings;
         if old.excluded_volumes != new.excluded_volumes
             || old.excluded_folders != new.excluded_folders
         {
@@ -810,6 +1149,10 @@ impl CariApp {
         let Some(smoke) = &self.smoke else {
             return;
         };
+        // `--hidden`: `logic` reports, since a hidden window may never draw.
+        if self.smoke_hidden_at.is_some() {
+            return;
+        }
         let done = match &smoke.query {
             None if smoke.stay.is_some() => false,
             None => true,
@@ -1044,7 +1387,7 @@ mod tests {
             format!(r"Local\CariUiTest-lock-{id}"),
         );
         let held = cari_shell::claim_instance(&mutex).unwrap().unwrap();
-        let waiter = std::thread::spawn(move || become_the_window(&class, &mutex));
+        let waiter = std::thread::spawn(move || become_the_window(&class, &mutex, false));
         std::thread::sleep(Duration::from_millis(300));
         assert!(!waiter.is_finished(), "it waits while the lock is held");
         drop(held); // the holder ended without a window

@@ -242,6 +242,30 @@ pub enum Msg {
     StopNoAnswer,
     /// The indexer pipe could not be checked; `{detail}`.
     StopPipe,
+    /// The status line after an update was put on disk: `{version}`.
+    UiUpdated,
+    /// Why the start-with-Windows checkbox cannot be changed.
+    UiAutostartNeedsAdmin,
+    /// The settings view's uninstall button.
+    UiUninstall,
+    /// The uninstall button once clicked: a second click removes Cari.
+    UiUninstallConfirm,
+    /// Start with Windows was turned on.
+    UiAutostartOn,
+    /// Start with Windows was turned off.
+    UiAutostartOff,
+    /// Start with Windows could not be changed; `{detail}` is why.
+    UiAutostartFailed,
+    /// Cari could not be removed; `{detail}` is why.
+    UiUninstallFailed,
+    /// Cari was removed; `{dir}` is the data folder the user may delete.
+    UiUninstalled,
+    /// The button that opens the data folder after an uninstall.
+    UiOpenFolder,
+    /// An elevated helper exited with `{code}` and logged no reason.
+    UiHelperExitCode,
+    /// An elevated helper did not finish in time.
+    UiHelperTimedOut,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -641,6 +665,47 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::StopNoAnswer) => "The indexer did not answer: {detail}",
         (Lang::Ms, Msg::StopPipe) => "Paip pengindeks tidak dapat disemak: {detail}",
         (Lang::En, Msg::StopPipe) => "The indexer pipe could not be checked: {detail}",
+        // Spec §4 and §7.8: one line, no restart prompt (F22).
+        (Lang::Ms, Msg::UiUpdated) => "Dikemas kini ke {version}",
+        (Lang::En, Msg::UiUpdated) => "Updated to {version}",
+        (Lang::Ms, Msg::UiAutostartNeedsAdmin) => {
+            "Hanya ahli kumpulan Administrators boleh mengubah pilihan ini"
+        }
+        (Lang::En, Msg::UiAutostartNeedsAdmin) => {
+            "Only members of the Administrators group can change this"
+        }
+        (Lang::Ms, Msg::UiUninstall) => "Buang Cari dari komputer ini",
+        (Lang::En, Msg::UiUninstall) => "Remove Cari from this computer",
+        (Lang::Ms, Msg::UiUninstallConfirm) => "Klik sekali lagi untuk membuang Cari",
+        (Lang::En, Msg::UiUninstallConfirm) => "Click again to remove Cari",
+        (Lang::Ms, Msg::UiAutostartOn) => "Cari kini bermula bersama Windows",
+        (Lang::En, Msg::UiAutostartOn) => "Cari now starts with Windows",
+        (Lang::Ms, Msg::UiAutostartOff) => "Cari tidak lagi bermula bersama Windows",
+        (Lang::En, Msg::UiAutostartOff) => "Cari no longer starts with Windows",
+        (Lang::Ms, Msg::UiAutostartFailed) => {
+            "Pilihan mula bersama Windows tidak dapat diubah: {detail}"
+        }
+        (Lang::En, Msg::UiAutostartFailed) => "Start with Windows could not be changed: {detail}",
+        (Lang::Ms, Msg::UiUninstallFailed) => "Cari tidak dapat dibuang: {detail}",
+        (Lang::En, Msg::UiUninstallFailed) => "Cari could not be removed: {detail}",
+        (Lang::Ms, Msg::UiUninstalled) => {
+            "Cari telah dibuang daripada komputer ini. Tetapan dan fail indeks anda kekal dalam \
+             {dir}; padam folder itu jika tidak diperlukan lagi."
+        }
+        (Lang::En, Msg::UiUninstalled) => {
+            "Cari was removed from this computer. Your settings and index files stay in {dir}; \
+             delete that folder if you no longer need them."
+        }
+        (Lang::Ms, Msg::UiOpenFolder) => "Buka folder",
+        (Lang::En, Msg::UiOpenFolder) => "Open folder",
+        (Lang::Ms, Msg::UiHelperExitCode) => {
+            "kod keluar {code}; lihat cari-indexer-user.log dalam folder data Cari"
+        }
+        (Lang::En, Msg::UiHelperExitCode) => {
+            "exit code {code}; see cari-indexer-user.log in Cari's data folder"
+        }
+        (Lang::Ms, Msg::UiHelperTimedOut) => "tiada jawapan dalam 120 saat",
+        (Lang::En, Msg::UiHelperTimedOut) => "no answer within 120 seconds",
     }
 }
 
@@ -728,6 +793,18 @@ mod tests {
             (Msg::StopRefused, &["{detail}"][..]),
             (Msg::StopNoAnswer, &["{detail}"][..]),
             (Msg::StopPipe, &["{detail}"][..]),
+            (Msg::UiUpdated, &["{version}"][..]),
+            (Msg::UiAutostartNeedsAdmin, &[][..]),
+            (Msg::UiUninstall, &[][..]),
+            (Msg::UiUninstallConfirm, &[][..]),
+            (Msg::UiAutostartOn, &[][..]),
+            (Msg::UiAutostartOff, &[][..]),
+            (Msg::UiAutostartFailed, &["{detail}"][..]),
+            (Msg::UiUninstallFailed, &["{detail}"][..]),
+            (Msg::UiUninstalled, &["{dir}"][..]),
+            (Msg::UiOpenFolder, &[][..]),
+            (Msg::UiHelperExitCode, &["{code}"][..]),
+            (Msg::UiHelperTimedOut, &[][..]),
         ] {
             let (ms, en) = (t(Lang::Ms, m), t(Lang::En, m));
             assert!(!ms.is_empty() && !en.is_empty(), "{m:?}");
@@ -743,6 +820,17 @@ mod tests {
         assert!(t(Lang::Ms, Msg::UninstallNeedsAdmin).contains("cari buang"));
         // F21: the user learns the Run entry comes back until the task goes.
         assert!(t(Lang::En, Msg::UninstallNeedsAdmin).contains("adds it again"));
+        // F22: exactly the spec's notice.
+        assert_eq!(t(Lang::Ms, Msg::UiUpdated), "Dikemas kini ke {version}");
+        assert_eq!(t(Lang::En, Msg::UiUpdated), "Updated to {version}");
+        assert_eq!(
+            t(Lang::Ms, Msg::UiUninstall),
+            "Buang Cari dari komputer ini"
+        );
+        assert_eq!(
+            t(Lang::En, Msg::UiUninstall),
+            "Remove Cari from this computer"
+        );
     }
 
     #[test]
