@@ -9,6 +9,9 @@ pub mod persist;
 pub mod privacy;
 pub mod query;
 pub mod search;
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 
 pub use index::VolumeIndex;
 pub use model::*;

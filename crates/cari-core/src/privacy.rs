@@ -344,6 +344,42 @@ mod tests {
     }
 
     #[test]
+    fn extending_matches_recomputing_over_random_changes() {
+        use crate::testing::{Rng, random_rules, random_step};
+        for seed in 1..=8u64 {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+            let (hide, allow) = random_rules(&mut rng);
+            let mut ix = VolumeIndex::build(vol(), vec![raw(5, 5, ".", true)]);
+            let mut next_frn = 100;
+            let mut ghosts = Vec::new();
+            // What the engine keeps: a mask, and the count it was made at.
+            let mut mask = hidden_subtrees(&ix, &hide, &allow);
+            let mut made_at = ix.relinks();
+            let (mut extended, mut full, mut hidden_seen) = (0, 0, 0);
+            for step in 0..700 {
+                random_step(&mut rng, &mut ix, &mut next_frn, &mut ghosts);
+                if ix.relinks() == made_at {
+                    mask = extend_hidden_subtrees(&ix, &hide, &allow, &mask);
+                    extended += 1;
+                } else {
+                    mask = hidden_subtrees(&ix, &hide, &allow);
+                    made_at = ix.relinks();
+                    full += 1;
+                }
+                let fresh = hidden_subtrees(&ix, &hide, &allow);
+                hidden_seen += searchable_ones(&ix, &fresh).len();
+                assert_eq!(
+                    searchable_ones(&ix, &mask),
+                    searchable_ones(&ix, &fresh),
+                    "seed {seed}, step {step}, rules {hide:?} / {allow:?}"
+                );
+            }
+            assert!(extended > 100 && full > 10, "seed {seed}: {extended} extended, {full} full");
+            assert!(hidden_seen > 0, "seed {seed}: the rules never hid anything");
+        }
+    }
+
+    #[test]
     fn extending_with_nothing_new_keeps_the_mask() {
         let hide = vec![r"c:\users\ali".to_string()];
         let ix = users();

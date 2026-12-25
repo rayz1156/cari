@@ -87,23 +87,16 @@ fn mask_recompute_on_2m_entries() {
     let sid = "S-1-5-21-9-9-9-500";
 
     let masks = PrivacyMasks::new();
-    let mut v = Volume {
-        index: index(&root),
-        mode: Mode::Fast,
-        stale: false,
-        live: false,
-        warnings: Vec::new(),
-        generation: 1,
-        index_id: 1,
-        id: 1,
-        dirty: Default::default(),
-    };
+    let mut v = Volume::new(index(&root), Mode::Fast, 1);
+    // Swapped in and out to give the index a new id without copying it.
+    let mut spare = VolumeIndex::build(v.index().info().clone(), Vec::new());
     let mut worst = 0u128;
     for generation in 1..=5 {
         // A new index object each time, so the mask is recomputed in full
         // (the worst case) rather than extended.
         v.generation = generation;
-        v.index_id = generation;
+        let ix = v.replace_index(spare);
+        spare = v.replace_index(ix);
         let t = Instant::now();
         let bits = masks.get(sid, 0, &v);
         let ms = t.elapsed().as_millis();
@@ -119,7 +112,7 @@ fn mask_recompute_on_2m_entries() {
 
     let svc = Service::new(
         vec![LoadedVolume {
-            index: v.index,
+            index: v.replace_index(spare),
             mode: Mode::Fast,
             stale: false,
             save_error: None,
@@ -215,7 +208,7 @@ fn mask_after_live_writes() {
         svc.modify(0, |v| {
             for i in 0..4_096u64 {
                 let parent = FIRST_FOLDER + (round * 4_096 + i) % FOLDERS;
-                v.index
+                v.index_mut()
                     .insert(raw(next_frn, parent, format!("baru-{next_frn}.tmp"), false));
                 next_frn += 1;
             }

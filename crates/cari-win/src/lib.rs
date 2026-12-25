@@ -6,7 +6,10 @@ pub mod secure_dir;
 #[cfg(windows)]
 pub mod ui;
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use cari_core::i18n::Lang;
 
@@ -147,45 +150,99 @@ pub fn default_hidden_prefixes_with(
         enumeration_failed,
         system_drive: system_drive(),
     };
+    let on_system_drive =
+        machine.system_drive.as_deref().is_none_or(|drive| folded(drive) == folded(root));
     let mut p = hidden_prefixes_from(root, current_sid, &machine);
     if p.incomplete {
         // Plan 1 Task 14 carry: the indexer serves other users, so it must
-        // fail closed when a profile outside `Users` may be unknown.
-        p.hide.extend(profile_hive_folders(Path::new(root), &p.allow));
+        // fail closed when a profile outside `Users` may be unknown. On the
+        // system drive every other folder in `Users` is hidden already.
+        let found = cached_hive_folders(Path::new(root), !on_system_drive, Instant::now());
+        p.hide.extend(found.into_iter().filter(|dir| !p.allow.contains(dir)));
         p.hide.sort_unstable();
         p.hide.dedup();
     }
     p
 }
 
-/// The top-level folders of `root` (folded) that may be someone's profile:
-/// they hold `NTUSER.DAT`, or whether they do cannot be told. Folders in
-/// `allow` (the user's own) are left out. If `root` cannot be listed, the
-/// root itself, so that only `allow` stays visible.
-fn profile_hive_folders(root: &Path, allow: &[String]) -> Vec<String> {
-    let whole_root = || vec![folded(&root.to_string_lossy())];
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return whole_root();
-    };
+/// How long a [`profile_hive_folders`] result is reused.
+const HIVE_SCAN_TTL: Duration = Duration::from_secs(60);
+
+/// A scan of one root, with what it was made from.
+struct HiveScan {
+    at: Instant,
+    with_users: bool,
+    /// Last-write times of the root and of its `Users`: a folder added or
+    /// removed there changes them, and the scan is made again.
+    stamps: (Option<SystemTime>, Option<SystemTime>),
+    found: Vec<String>,
+}
+
+fn dir_stamp(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
+/// [`profile_hive_folders`], reused per root for [`HIVE_SCAN_TTL`] while the
+/// root's and its `Users` folder's listings stay the same. The result does
+/// not depend on the user, so it is shared by every SID.
+fn cached_hive_folders(root: &Path, with_users: bool, now: Instant) -> Vec<String> {
+    static CACHE: Mutex<Option<HashMap<String, HiveScan>>> = Mutex::new(None);
+    let key = folded(&root.to_string_lossy());
+    let stamps = (dir_stamp(root), dir_stamp(&root.join("Users")));
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(scan) = cache.get(&key)
+        && scan.with_users == with_users
+        && scan.stamps == stamps
+        && now.saturating_duration_since(scan.at) < HIVE_SCAN_TTL
+    {
+        return scan.found.clone();
+    }
+    let found = profile_hive_folders(root, with_users);
+    cache.insert(key, HiveScan { at: now, with_users, stamps, found: found.clone() });
+    found
+}
+
+/// The folders (folded) that may be someone's profile: they hold
+/// `NTUSER.DAT`, or whether they do cannot be told. Looks at the top-level
+/// folders of `root` and, with `with_users`, at those of `<root>Users`. A
+/// folder that cannot be listed is returned itself (for `root`: the whole
+/// root), so that only the user's own folders stay visible.
+fn profile_hive_folders(root: &Path, with_users: bool) -> Vec<String> {
     let mut out = Vec::new();
+    hive_children(root, &mut out);
+    let users = root.join("Users");
+    if with_users && users.is_dir() {
+        hive_children(&users, &mut out);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Adds the folders in `dir` that may hold a profile to `out`, or `dir`
+/// itself when it cannot be listed.
+fn hive_children(dir: &Path, out: &mut Vec<String>) {
+    let whole = |out: &mut Vec<String>| out.push(folded(&dir.to_string_lossy()));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return whole(out);
+    };
     for entry in entries {
         let Ok(entry) = entry else {
-            return whole_root();
+            return whole(out);
         };
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let dir = entry.path();
-        let maybe_profile = match std::fs::symlink_metadata(dir.join("NTUSER.DAT")) {
+        let child = entry.path();
+        let maybe_profile = match std::fs::symlink_metadata(child.join("NTUSER.DAT")) {
             Ok(_) => true,
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         };
-        let name = folded(&dir.to_string_lossy());
-        if maybe_profile && !allow.contains(&name) {
-            out.push(name);
+        if maybe_profile {
+            out.push(folded(&child.to_string_lossy()));
         }
     }
-    out
 }
 
 /// Whether the ProfileList key `key` belongs to `sid`. Windows renames the
@@ -951,7 +1008,46 @@ mod tests {
     fn an_unlistable_root_hides_the_root() {
         let x = TempRoot::new("hive-missing");
         let missing = x.0.join("tiada");
-        assert_eq!(profile_hive_folders(&missing, &[]), [folded(&missing.to_string_lossy())]);
+        assert_eq!(profile_hive_folders(&missing, true), [folded(&missing.to_string_lossy())]);
+    }
+
+    #[test]
+    fn ntuser_dirs_in_users_hidden_off_the_system_drive() {
+        let x = TempRoot::new("ntuser-users");
+        x.touch(r"Users\Lain\NTUSER.DAT");
+        x.touch(r"Users\Saya\NTUSER.DAT");
+        x.touch(r"Users\Kongsi\nota.txt");
+        let root = format!("{}\\", x.0.display());
+        let own = vec![(ME.to_string(), x.0.join(r"Users\Saya").display().to_string())];
+        let p = default_hidden_prefixes_with(&root, ME, Err(own));
+        assert!(p.hide.contains(&x.folded(r"Users\Lain")), "{:?}", p.hide);
+        assert!(!p.hide.contains(&x.folded(r"Users\Saya")), "{:?}", p.hide);
+        assert!(!p.hide.contains(&x.folded(r"Users\Kongsi")), "{:?}", p.hide);
+        // Without `Users` (the system drive hides all of it but the user's
+        // own anyway), only the top level is looked at.
+        assert_eq!(profile_hive_folders(&x.0, false), Vec::<String>::new());
+    }
+
+    #[test]
+    fn hive_scans_are_reused_until_stale_or_the_listing_changes() {
+        let x = TempRoot::new("hive-cache");
+        x.touch(r"Data\NTUSER.DAT");
+        x.touch(r"Kerja\laporan.docx");
+        let t0 = Instant::now();
+        assert_eq!(cached_hive_folders(&x.0, true, t0), [x.folded("Data")]);
+        // A hive in a folder that was there: the listing is the same, so
+        // the scan is reused until it is a minute old.
+        x.touch(r"Kerja\NTUSER.DAT");
+        let soon = t0 + Duration::from_secs(30);
+        assert_eq!(cached_hive_folders(&x.0, true, soon), [x.folded("Data")]);
+        let later = t0 + HIVE_SCAN_TTL + Duration::from_secs(1);
+        assert_eq!(cached_hive_folders(&x.0, true, later), [x.folded("Data"), x.folded("Kerja")]);
+        // A new top-level folder changes the root's listing: scanned again.
+        x.touch(r"Baru\NTUSER.DAT");
+        assert_eq!(
+            cached_hive_folders(&x.0, true, later),
+            [x.folded("Baru"), x.folded("Data"), x.folded("Kerja")]
+        );
     }
 
     #[test]

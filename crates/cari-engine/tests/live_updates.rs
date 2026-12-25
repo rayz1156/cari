@@ -189,7 +189,7 @@ fn stop_returns_within_2s_and_saves_dirty() {
     let serial = {
         let set = svc.volumes();
         let v = set[0].read().unwrap();
-        v.index.info().serial
+        v.index().info().serial
     };
     let file = paths::index_path_in(&data.0, serial);
     let before = modified(&file);
@@ -220,7 +220,7 @@ fn stop_returns_within_2s_and_saves_dirty() {
 fn clean_volume_is_not_saved_on_stop() {
     let root = Temp::new("clean");
     let (svc, data) = service(&[&root]);
-    let serial = svc.volumes()[0].read().unwrap().index.info().serial;
+    let serial = svc.volumes()[0].read().unwrap().index().info().serial;
     let file = paths::index_path_in(&data.0, serial);
     let before = modified(&file);
     let live = Live::start(Arc::clone(&svc), config_with(&fixed(vec![root.root()])));
@@ -233,7 +233,7 @@ fn clean_volume_is_not_saved_on_stop() {
 fn periodic_save_writes_dirty_volumes() {
     let root = Temp::new("periodic");
     let (svc, data) = service(&[&root]);
-    let serial = svc.volumes()[0].read().unwrap().index.info().serial;
+    let serial = svc.volumes()[0].read().unwrap().index().info().serial;
     let file = paths::index_path_in(&data.0, serial);
     let before = modified(&file);
     let cfg = LiveConfig {

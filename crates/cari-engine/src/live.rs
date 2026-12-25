@@ -91,8 +91,8 @@ pub use cari_win::device::DeviceEvent;
 use rayon::prelude::*;
 
 use crate::load::{
-    LoadError, LoadedVolume, Mode, excluded_folders, is_path_excluded, load_root_with, mounted_roots,
-    ntfs_open_root,
+    LoadError, LoadWarning, LoadedVolume, Mode, excluded_folders, is_path_excluded, load_root_with,
+    mounted_roots, ntfs_open_root,
 };
 use crate::paths;
 use crate::refresh::refresh_dir_with;
@@ -328,14 +328,34 @@ impl Saver {
             if !v.dirty.swap(false, Ordering::Relaxed) {
                 return false;
             }
-            v.index.clone()
+            v.index().clone()
         };
         let path = paths::index_path_in(&self.data_dir, copy.info().serial);
-        let written = write(copy, &path).is_ok();
-        if !written {
+        let result = write(copy, &path);
+        let written = result.is_ok();
+        if let Err(e) = result {
             read(vol).dirty.store(true, Ordering::Relaxed);
+            set_save_failed(vol, Some(e.to_string()));
+        } else if read(vol).warnings.iter().any(is_save_failed) {
+            // The file is current again: an older failure no longer holds.
+            set_save_failed(vol, None);
         }
         written
+    }
+}
+
+fn is_save_failed(w: &LoadWarning) -> bool {
+    matches!(w, LoadWarning::SaveFailed { .. })
+}
+
+/// Replaces the volume's [`LoadWarning::SaveFailed`] with one for `detail`,
+/// or drops it. Only the warnings change, not the index, so the generation
+/// stays.
+fn set_save_failed(vol: &RwLock<Volume>, detail: Option<String>) {
+    let mut v = vol.write().unwrap_or_else(PoisonError::into_inner);
+    v.warnings.retain(|w| !is_save_failed(w));
+    if let Some(detail) = detail {
+        v.warnings.push(LoadWarning::SaveFailed { detail });
     }
 }
 
@@ -535,7 +555,7 @@ impl Manager {
                 let v = read(v);
                 Present {
                     id: v.id,
-                    root: v.index.info().root.clone(),
+                    root: v.index().info().root.clone(),
                     mode: v.mode,
                     stale: v.stale,
                 }
@@ -1005,9 +1025,11 @@ trait Journal: Send + Sync {
     fn stat(&self, frn: u64) -> Option<Meta>;
     /// Makes a blocked [`Journal::read_wait`] return an error.
     fn cancel(&self);
-    /// The file reference of what `path` names now, without following a
-    /// final symbolic link.
-    fn file_id(&self, path: &str) -> io::Result<u64>;
+    /// The file reference of what the name `name` inside the folder
+    /// `parent_frn` is now, looked up through that folder's id (so a rename
+    /// of any folder above does not matter); `NotFound` when the folder is
+    /// gone or holds no such name.
+    fn link_id(&self, parent_frn: u64, name: &str) -> io::Result<u64>;
 }
 
 impl Journal for NtfsVolume {
@@ -1023,14 +1045,14 @@ impl Journal for NtfsVolume {
         let _ = self.cancel_io();
     }
 
-    fn file_id(&self, path: &str) -> io::Result<u64> {
-        cari_ntfs::volume::file_id_of_path(path)
+    fn link_id(&self, parent_frn: u64, name: &str) -> io::Result<u64> {
+        NtfsVolume::link_id(self, parent_frn, name)
     }
 }
 
 /// The fast volume thread; see the module notes.
 fn run_fast(ctx: &VolCtx, src: Arc<dyn Journal>, rescan: Work) -> End {
-    let Some(mut pos) = ctx.read(|v| v.index.usn.clone()) else {
+    let Some(mut pos) = ctx.read(|v| v.index().usn.clone()) else {
         return End::Stopped;
     };
     let mut pending = PendingRenames::default();
@@ -1113,9 +1135,9 @@ fn apply_batch(
                 Some(m) => m.clone(),
                 None => src.stat(frn),
             };
-            apply_usn(&mut v.index, piece, &mut stat, pending);
+            apply_usn(v.index_mut(), piece, &mut stat, pending);
             if last {
-                v.index.usn = Some(next.clone());
+                v.index_mut().usn = Some(next.clone());
             }
             v.dirty.store(true, Ordering::Relaxed);
         });
@@ -1130,8 +1152,10 @@ fn apply_batch(
 /// with the removed name, the same record as a link added, so
 /// [`apply_usn`] keeps the link (Plan 1 ruling, Task 10). Here each such
 /// link of a file with several links is looked up on disk, outside the
-/// lock: one that is gone, or now names another file, is removed. One that
-/// cannot be checked stays. `false` when the volume left the service.
+/// lock, by name inside its parent folder opened by id (the index's path
+/// may lag behind renames of folders above): one that is gone, or now
+/// names another file, is removed, and so is one whose parent folder is
+/// gone. One that cannot be checked stays. `false` when the volume left the service.
 fn remove_gone_links(ctx: &VolCtx, src: &dyn Journal, records: &[UsnRecord]) -> bool {
     let changed: BTreeSet<(u64, u64, &str)> = records
         .iter()
@@ -1146,22 +1170,19 @@ fn remove_gone_links(ctx: &VolCtx, src: &dyn Journal, records: &[UsnRecord]) -> 
     let Some(candidates) = ctx.read(|v| {
         changed
             .iter()
-            .filter(|(frn, ..)| v.index.find(*frn).len() > 1)
-            .filter_map(|&(frn, parent, name)| {
-                let slot = v.index.find_link(frn, parent, name)?;
-                Some((frn, parent, name, v.index.full_path(slot)))
-            })
+            .filter(|(frn, ..)| v.index().find(*frn).len() > 1)
+            .filter(|&&(frn, parent, name)| v.index().find_link(frn, parent, name).is_some())
+            .copied()
             .collect::<Vec<_>>()
     }) else {
         return false;
     };
     let gone: Vec<(u64, u64, &str)> = candidates
         .into_par_iter()
-        .filter(|(frn, _, _, path)| match src.file_id(path) {
-            Ok(id) => id != *frn,
+        .filter(|&(frn, parent, name)| match src.link_id(parent, name) {
+            Ok(id) => id != frn,
             Err(e) => e.kind() == io::ErrorKind::NotFound,
         })
-        .map(|(frn, parent, name, _)| (frn, parent, name))
         .collect();
     if gone.is_empty() {
         return true;
@@ -1169,7 +1190,7 @@ fn remove_gone_links(ctx: &VolCtx, src: &dyn Journal, records: &[UsnRecord]) -> 
     ctx.modify(|v| {
         for &(frn, parent, name) in &gone {
             // Never the last link: that goes with FILE_DELETE.
-            if v.index.find(frn).len() > 1 && v.index.remove_link(frn, parent, name) {
+            if v.index().find(frn).len() > 1 && v.index_mut().remove_link(frn, parent, name) {
                 v.dirty.store(true, Ordering::Relaxed);
             }
         }
@@ -1414,7 +1435,7 @@ fn refresh_round(
     next_frn: &mut Option<u64>,
 ) -> Option<Vec<Duration>> {
     let (tree, root_lower) =
-        ctx.read(|v| (Tree::build(&v.index), v.index.info().root.to_lowercase()))?;
+        ctx.read(|v| (Tree::build(v.index()), v.index().info().root.to_lowercase()))?;
     let Some(tree) = tree else {
         return Some(Vec::new());
     };
@@ -1433,7 +1454,7 @@ fn refresh_round(
         targets.insert(slot, found);
     }
     let set: HashSet<u32> = targets.keys().copied().collect();
-    let mut children = ctx.read(|v| children_of(&v.index, &set))?;
+    let mut children = ctx.read(|v| children_of(v.index(), &set))?;
     let mut order: Vec<(u32, String)> = targets.into_iter().collect();
     order.sort_by_key(|(_, rel)| (depth(rel), rel.clone()));
     let mut held = Vec::with_capacity(order.len());
@@ -1509,7 +1530,7 @@ fn refresh_one(
     let want = format!("{root_lower}{rel}");
     ctx.modify(|v| {
         let started = Instant::now();
-        if !still_at(&v.index, slot, &want) {
+        if !still_at(v.index(), slot, &want) {
             return None;
         }
         let mut walk = |p: &Path| {
@@ -1519,7 +1540,7 @@ fn refresh_one(
                 .unwrap_or_default();
             walked.remove(&key).unwrap_or_default()
         };
-        if refresh_dir_with(&mut v.index, slot, children, next_frn, listing, &mut walk).changed() {
+        if refresh_dir_with(v.index_mut(), slot, children, next_frn, listing, &mut walk).changed() {
             v.dirty.store(true, Ordering::Relaxed);
         }
         Some(started.elapsed())
@@ -1627,9 +1648,9 @@ mod tests {
         froms: Mutex<Vec<UsnState>>,
         cancelled: Mutex<bool>,
         wake: Condvar,
-        /// What each path on disk is: a file id, or an error. Paths not
-        /// listed are not found.
-        disk: Mutex<HashMap<String, Result<u64, io::ErrorKind>>>,
+        /// What each (parent folder id, name) on disk is: a file id, or an
+        /// error. Names not listed are not found.
+        disk: Mutex<HashMap<(u64, String), Result<u64, io::ErrorKind>>>,
     }
 
     impl FakeJournal {
@@ -1670,8 +1691,8 @@ mod tests {
             self.wake.notify_all();
         }
 
-        fn file_id(&self, path: &str) -> io::Result<u64> {
-            match self.disk.lock().unwrap().get(path) {
+        fn link_id(&self, parent_frn: u64, name: &str) -> io::Result<u64> {
+            match self.disk.lock().unwrap().get(&(parent_frn, name.to_string())) {
                 Some(Ok(id)) => Ok(*id),
                 Some(Err(kind)) => Err((*kind).into()),
                 None => Err(io::ErrorKind::NotFound.into()),
@@ -1719,9 +1740,9 @@ mod tests {
     fn has_name(svc: &Service, name: &str) -> bool {
         let set = svc.volumes();
         let v = read(&set[0]);
-        v.index
+        v.index()
             .iter_live()
-            .any(|s| v.index.is_searchable(s) && v.index.name(s) == name)
+            .any(|s| v.index().is_searchable(s) && v.index().name(s) == name)
     }
 
     fn wait_until(mut done: impl FnMut() -> bool) -> bool {
@@ -1757,10 +1778,10 @@ mod tests {
         {
             let set = r.svc.volumes();
             let v = read(&set[0]);
-            assert_eq!(v.index.usn, Some(usn(1, 200)));
+            assert_eq!(v.index().usn, Some(usn(1, 200)));
             assert!(v.dirty.load(Ordering::Relaxed));
-            let s = v.index.find(50)[0];
-            assert_eq!(v.index.entry(s).size, 42, "size from stat");
+            let s = v.index().find(50)[0];
+            assert_eq!(v.index().entry(s).size, 42, "size from stat");
         }
         assert_eq!(*src.froms.lock().unwrap(), [usn(1, 100), usn(1, 200)]);
         let (end, took) = stop(r, &src);
@@ -1796,13 +1817,13 @@ mod tests {
             ],
         ))]);
         src.disk.lock().unwrap().extend([
-            (r"Z:\a.txt".to_string(), Ok(70)),
-            (r"Z:\c.txt".to_string(), Err(io::ErrorKind::PermissionDenied)),
-            (r"Z:\d.txt".to_string(), Ok(70)),
+            ((ROOT_FRN, "a.txt".to_string()), Ok(70)),
+            ((ROOT_FRN, "c.txt".to_string()), Err(io::ErrorKind::PermissionDenied)),
+            ((ROOT_FRN, "d.txt".to_string()), Ok(70)),
         ]);
         let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
         assert!(wait_until(
-            || read(&r.svc.volumes()[0]).index.usn == Some(usn(1, 200))
+            || read(&r.svc.volumes()[0]).index().usn == Some(usn(1, 200))
         ));
         assert!(!has_name(&r.svc, "b.txt"), "removed link still indexed");
         for kept in ["a.txt", "c.txt", "d.txt", "satu.txt"] {
@@ -1819,15 +1840,62 @@ mod tests {
         }
         let src = FakeJournal::new(vec![Ok((usn(1, 200), vec![link_change(70, "b.txt", 110)]))]);
         // b.txt now names file 99, created after the link was removed.
-        src.disk.lock().unwrap().insert(r"Z:\b.txt".to_string(), Ok(99));
+        src.disk.lock().unwrap().insert((ROOT_FRN, "b.txt".to_string()), Ok(99));
         let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
         assert!(wait_until(
-            || read(&r.svc.volumes()[0]).index.usn == Some(usn(1, 200))
+            || read(&r.svc.volumes()[0]).index().usn == Some(usn(1, 200))
         ));
         let set = r.svc.volumes();
         let v = read(&set[0]);
-        let links: Vec<&str> = v.index.find(70).iter().map(|&s| v.index.name(s)).collect();
+        let links: Vec<&str> = v.index().find(70).iter().map(|&s| v.index().name(s)).collect();
         assert_eq!(links, ["a.txt"]);
+        drop(v);
+        drop(set);
+        stop(r, &src);
+    }
+
+    #[test]
+    fn a_link_under_a_renamed_folder_is_kept() {
+        // Folder 60 was "lama" when indexed; NTFS has since renamed it
+        // "baru", and that rename is not applied yet. File 70 has a link in
+        // it and one in the root.
+        let mut vol = fast_volume(&[], usn(1, 100));
+        vol.index.insert(raw(60, ROOT_FRN, "lama", true));
+        vol.index.insert(raw(70, 60, "a.txt", false));
+        vol.index.insert(raw(70, ROOT_FRN, "b.txt", false));
+        let record = UsnRecord { parent_frn: 60, ..link_change(70, "a.txt", 110) };
+        let src = FakeJournal::new(vec![Ok((usn(1, 200), vec![record]))]);
+        // The disk knows the link only under the folder's new name, which
+        // a lookup by path from the index (Z:\lama\a.txt) would miss.
+        src.disk.lock().unwrap().insert((60, "a.txt".to_string()), Ok(70));
+        let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
+        assert!(wait_until(
+            || read(&r.svc.volumes()[0]).index().usn == Some(usn(1, 200))
+        ));
+        let set = r.svc.volumes();
+        let v = read(&set[0]);
+        assert_eq!(v.index().find(70).len(), 2, "a link that still exists was removed");
+        drop(v);
+        drop(set);
+        stop(r, &src);
+    }
+
+    #[test]
+    fn a_link_whose_folder_is_gone_is_removed() {
+        let mut vol = fast_volume(&[], usn(1, 100));
+        vol.index.insert(raw(60, ROOT_FRN, "lama", true));
+        vol.index.insert(raw(70, 60, "a.txt", false));
+        vol.index.insert(raw(70, ROOT_FRN, "b.txt", false));
+        let record = UsnRecord { parent_frn: 60, ..link_change(70, "a.txt", 110) };
+        let src = FakeJournal::new(vec![Ok((usn(1, 200), vec![record]))]);
+        let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
+        assert!(wait_until(
+            || read(&r.svc.volumes()[0]).index().usn == Some(usn(1, 200))
+        ));
+        let set = r.svc.volumes();
+        let v = read(&set[0]);
+        let links: Vec<&str> = v.index().find(70).iter().map(|&s| v.index().name(s)).collect();
+        assert_eq!(links, ["b.txt"]);
         drop(v);
         drop(set);
         stop(r, &src);
@@ -1849,10 +1917,10 @@ mod tests {
         let journal: Arc<dyn Journal> = Arc::clone(&src) as Arc<dyn Journal>;
         let handle = thread::spawn(move || run_fast(&ctx, journal, never_rescan()));
         assert!(wait_until(
-            || read(&svc.volumes()[0]).index.usn == Some(usn(1, 9_999))
+            || read(&svc.volumes()[0]).index().usn == Some(usn(1, 9_999))
         ));
         let after = read(&svc.volumes()[0]).generation;
-        assert_eq!(read(&svc.volumes()[0]).index.live_len(), n + 1);
+        assert_eq!(read(&svc.volumes()[0]).index().live_len(), n + 1);
         // One write per piece, each with a new generation.
         assert!(after - before >= 3, "{before} -> {after}");
         stop_flag.store(true, Ordering::Relaxed);
@@ -1973,7 +2041,7 @@ mod tests {
         let svc = Service::new(vols, data.0.clone());
         std::fs::create_dir(root.0.join("jauh")).unwrap();
         std::fs::write(root.0.join(r"jauh\hilang.txt"), "x").unwrap();
-        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let root_str = read(&svc.volumes()[0]).index().info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = ctx_for(&svc, &root_str, &stop_flag);
         let walk = rescan_work(&svc, &root_str);
@@ -1997,7 +2065,7 @@ mod tests {
         assert!(vols2[0].stale);
         let svc = Service::new(vols2, data.0.clone());
         assert!(!has_name(&svc, "selepas.txt"));
-        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let root_str = read(&svc.volumes()[0]).index().info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = ctx_for(&svc, &root_str, &stop_flag);
         let walk = rescan_work(&svc, &root_str);
@@ -2091,6 +2159,24 @@ mod tests {
         let written = saver.save_with(&set[0], &|_, _| Err(io::Error::other("disk full")));
         assert!(!written);
         assert!(read(&set[0]).dirty.load(Ordering::Relaxed));
+        assert_eq!(
+            read(&set[0]).warnings,
+            [LoadWarning::SaveFailed { detail: "disk full".into() }]
+        );
+    }
+
+    #[test]
+    fn a_later_save_clears_the_save_warning() {
+        let (svc, data) = one_volume("save-clears");
+        let saver = Saver::new(&data.0);
+        let set = svc.volumes();
+        let vol = &set[0];
+        set_save_failed(vol, Some("disk full".into()));
+        read(vol).dirty.store(true, Ordering::Relaxed);
+        assert!(saver.save_with(vol, &|ix, path| persist::save_owned(ix, path)));
+        assert!(read(vol).warnings.is_empty(), "{:?}", read(vol).warnings);
+        let cari_ipc::proto::Response::Status { volumes } = svc.status() else { panic!() };
+        assert!(volumes[0].warnings.is_empty());
     }
 
     // ------------------------------------------------------------ slow mode
@@ -2112,7 +2198,7 @@ mod tests {
         let svc = walked(&root, &data);
         std::fs::write(data.0.join("index-x.tmp"), "x").unwrap();
         std::fs::write(root.0.join("biasa.txt"), "x").unwrap();
-        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let root_str = read(&svc.volumes()[0]).index().info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = ctx_for(&svc, &root_str, &stop_flag);
         let watcher = Box::new(FakeWatcher(VecDeque::from([
@@ -2151,7 +2237,7 @@ mod tests {
                 format!("d{i}")
             })
             .collect();
-        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let root_str = read(&svc.volumes()[0]).index().info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = ctx_for(&svc, &root_str, &stop_flag);
         let mut next = None;
@@ -2171,7 +2257,7 @@ mod tests {
         std::fs::remove_file(root.0.join("jadi")).unwrap();
         std::fs::create_dir(root.0.join("jadi")).unwrap();
         std::fs::write(root.0.join(r"jadi\dalam.txt"), "x").unwrap();
-        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let root_str = read(&svc.volumes()[0]).index().info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = ctx_for(&svc, &root_str, &stop_flag);
         let mut next = None;
@@ -2396,7 +2482,7 @@ mod tests {
         let root = Temp::new("track-walk");
         let data = Temp::new("track-walk-data");
         let svc = walked(&root, &data);
-        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let root_str = read(&svc.volumes()[0]).index().info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = ctx_for(&svc, &root_str, &stop_flag);
         let jobs = Arc::clone(&ctx.jobs);
@@ -2432,7 +2518,7 @@ mod tests {
         let root = Temp::new("eject");
         let data = Temp::new("eject-data");
         let svc = walked(&root, &data);
-        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let root_str = read(&svc.volumes()[0]).index().info().root.clone();
         let registered: Registered = Arc::default();
         let listed = root_str.clone();
         let cfg = LiveConfig {
@@ -2541,7 +2627,7 @@ mod tests {
             "refresh of {} dirs on {} entries: {total:?} in all; write lock per dir: \
              max {max:?}, mean {:?}",
             held.len(),
-            read(&svc.volumes()[0]).index.live_len(),
+            read(&svc.volumes()[0]).index().live_len(),
             sum / held.len().max(1) as u32,
         );
         assert_eq!(held.len(), 50);
@@ -2580,7 +2666,7 @@ mod tests {
         println!(
             "{} records applied through modify on {} entries: {took:?}",
             records.len(),
-            read(&svc.volumes()[0]).index.live_len()
+            read(&svc.volumes()[0]).index().live_len()
         );
         assert!(has_name(&svc, "t4095.txt"));
     }

@@ -12,19 +12,25 @@ use std::ptr::{NonNull, null, null_mut};
 use std::sync::mpsc;
 
 use cari_core::model::{FsKind, Meta, RawEntry, VolumeInfo};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_FOUND,
-    GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    ERROR_NO_MORE_FILES, ERROR_NOT_FOUND, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
+    FileBasicInfo, SYNCHRONIZE,
     FileIdType, FileStandardInfo, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
     GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
     GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, OpenFileById, ReadFile,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, IO_STATUS_BLOCK, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_VOLUME_DATA, MFT_ENUM_DATA_V0, NTFS_VOLUME_DATA_BUFFER,
 };
@@ -442,6 +448,50 @@ pub fn file_id_of_path(path: &str) -> io::Result<u64> {
     file_reference(&h)
 }
 
+/// `OBJ_CASE_INSENSITIVE`: names match as Win32 opens do.
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+
+/// `name` (one component) inside the open folder `dir`, opened to read its
+/// attributes without following a final reparse point.
+fn open_relative(dir: &Handle, name: &str) -> io::Result<Handle> {
+    if name.is_empty() || name.contains(['\\', '/']) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "not a single name"));
+    }
+    let mut wide_name: Vec<u16> = name.encode_utf16().collect();
+    let bytes = u16::try_from(wide_name.len() * 2)
+        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "name too long"))?;
+    let unicode = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide_name.as_mut_ptr() };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: dir.0,
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    // SAFETY: IO_STATUS_BLOCK is plain data; all zero is valid.
+    let mut status_block: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    let mut h: HANDLE = null_mut();
+    // SAFETY: every pointer is valid for the call; `unicode` and its buffer
+    // outlive it.
+    let status = unsafe {
+        NtOpenFile(
+            &mut h,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attrs,
+            &mut status_block,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+    };
+    if status < 0 {
+        // SAFETY: plain conversion of a status code.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    checked_handle(h)
+}
+
 // ---------------------------------------------------------------- NtfsVolume
 
 /// An NTFS volume opened for raw reading. Needs an elevated process.
@@ -753,9 +803,8 @@ impl NtfsVolume {
         Ok(enumeration.finish())
     }
 
-    /// Size, times and attributes of the file with reference `frn`; `None`
-    /// on any error (typically: the file is gone).
-    pub fn stat_by_frn(&self, frn: u64) -> Option<Meta> {
+    /// The file with reference `frn`, opened for `access`.
+    fn open_by_frn(&self, frn: u64, access: u32) -> io::Result<Handle> {
         let id = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -767,13 +816,38 @@ impl NtfsVolume {
             OpenFileById(
                 self.root_dir.0,
                 &id,
-                FILE_READ_ATTRIBUTES,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null(),
-                FILE_FLAG_BACKUP_SEMANTICS,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             )
         };
-        let h = checked_handle(h).ok()?;
+        checked_handle(h)
+    }
+
+    /// The file reference of what the name `name` inside the folder
+    /// `parent_frn` is now, looked up through a handle on that folder, so a
+    /// rename of the folder or of anything above it does not matter. Fails
+    /// with `NotFound` when the folder is gone (another incarnation, or no
+    /// such record) or holds no such name. A final symbolic link or
+    /// junction is not followed.
+    pub fn link_id(&self, parent_frn: u64, name: &str) -> io::Result<u64> {
+        let dir = self.open_by_frn(parent_frn, FILE_TRAVERSE | FILE_READ_ATTRIBUTES).map_err(|e| {
+            // OpenFileById reports a missing or reused record this way.
+            match e.raw_os_error().map(|c| c as u32) {
+                Some(ERROR_INVALID_PARAMETER | ERROR_FILE_NOT_FOUND) => {
+                    io::Error::new(io::ErrorKind::NotFound, e)
+                }
+                _ => e,
+            }
+        })?;
+        open_relative(&dir, name).and_then(|h| file_reference(&h))
+    }
+
+    /// Size, times and attributes of the file with reference `frn`; `None`
+    /// on any error (typically: the file is gone).
+    pub fn stat_by_frn(&self, frn: u64) -> Option<Meta> {
+        let h = self.open_by_frn(frn, FILE_READ_ATTRIBUTES).ok()?;
         let basic: FILE_BASIC_INFO = file_info(&h, FileBasicInfo)?;
         let standard: FILE_STANDARD_INFO = file_info(&h, FileStandardInfo)?;
         Some(Meta {
@@ -1136,6 +1210,43 @@ mod tests {
         }
     }
 
+    /// [`NtfsVolume::read_pass`] whose parse step fails on the fourth block.
+    fn failing_parse_pass(
+        vol: &NtfsVolume,
+        blocks: &[Block],
+        buf_len: usize,
+        parse: &mut BlockFn<'_>,
+    ) -> Result<(), ScanError> {
+        assert!(blocks.len() > 8, "{} blocks", blocks.len());
+        let mut seen = 0;
+        let result = vol.read_pass(blocks, buf_len, &mut |block, bytes| {
+            seen += 1;
+            if seen == 4 {
+                return Err(LayoutError::Incomplete.into());
+            }
+            parse(block, bytes)
+        });
+        assert_eq!(seen, 4, "parsing went on after the error");
+        result
+    }
+
+    #[test]
+    fn a_parse_error_mid_pipeline_stops_the_scan() {
+        let scratch = Scratch::new("pipeline-parse");
+        let vol = many_records(&scratch);
+        // On another thread, so a hang fails the test instead of blocking it.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = vol.scan_with(&|_, _| {}, 2 * RL as u64, failing_parse_pass);
+            let _ = tx.send(r.map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the scan hung after a parse error");
+        let err = r.unwrap_err();
+        assert_eq!(err, ScanError::from(LayoutError::Incomplete).to_string());
+    }
+
     #[test]
     fn root_frn_comes_from_record_5() {
         let scratch = Scratch::new("root");
@@ -1226,6 +1337,31 @@ mod tests {
         assert_eq!(vol.stat_by_frn(stale), None);
         // A record number far past any real $MFT.
         assert_eq!(vol.stat_by_frn(0x0001_0000_FFFF_FFF0), None);
+    }
+
+    #[test]
+    fn link_id_looks_names_up_in_the_parent_wherever_it_moved() {
+        let scratch = Scratch::new("link-id");
+        let vol = fragmented(&scratch, true);
+        let old = scratch.0.join("lama");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("a.txt"), b"x").unwrap();
+        std::fs::hard_link(old.join("a.txt"), old.join("b.txt")).unwrap();
+        let file = file_id_of_path(old.join("a.txt").to_str().unwrap()).unwrap();
+        let parent = file_id_of_path(old.to_str().unwrap()).unwrap();
+        // The folder is renamed: the lookup goes through its id, not a path.
+        let new = scratch.0.join("baru");
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(vol.link_id(parent, "a.txt").unwrap(), file);
+        assert_eq!(vol.link_id(parent, "B.TXT").unwrap(), file);
+        std::fs::remove_file(new.join("b.txt")).unwrap();
+        assert_eq!(vol.link_id(parent, "b.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(vol.link_id(parent, r"..\x").unwrap_err().kind(), io::ErrorKind::NotFound);
+        // The folder itself gone: another incarnation, or no such record.
+        let stale = parent.wrapping_add(1 << 48);
+        assert_eq!(vol.link_id(stale, "a.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&new).unwrap();
+        assert_eq!(vol.link_id(parent, "a.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

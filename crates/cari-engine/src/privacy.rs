@@ -151,16 +151,16 @@ impl PrivacyMasks {
         let p = match paths {
             Some(p) => p,
             None => {
-                read = self.hidden_paths(&v.index.info().root, sid);
+                read = self.hidden_paths(&v.index().info().root, sid);
                 &read
             }
         };
-        let relinks = v.index.relinks();
+        let relinks = v.index().relinks();
         let extendable = current.as_ref().filter(|old| {
-            old.index_id == v.index_id
+            old.index_id == v.index_id()
                 && old.relinks == relinks
                 && *old.paths == *p
-                && old.bits.len() <= v.index.slots() as usize
+                && old.bits.len() <= v.index().slots() as usize
         });
         let m = Arc::new(match extendable {
             Some(old) => {
@@ -168,20 +168,20 @@ impl PrivacyMasks {
                 Mask {
                     generation: v.generation,
                     bits: Arc::new(extend_hidden_subtrees(
-                        &v.index, &p.hide, &p.allow, &old.bits,
+                        v.index(), &p.hide, &p.allow, &old.bits,
                     )),
                     rules: Arc::clone(&old.rules),
                     paths: Arc::clone(&old.paths),
-                    index_id: v.index_id,
+                    index_id: v.index_id(),
                     relinks,
                 }
             }
             None => Mask {
                 generation: v.generation,
-                bits: Arc::new(hidden_subtrees(&v.index, &p.hide, &p.allow)),
+                bits: Arc::new(hidden_subtrees(v.index(), &p.hide, &p.allow)),
                 rules: Arc::new(PathRules::new(&p.hide, &p.allow)),
                 paths: Arc::new(p.clone()),
-                index_id: v.index_id,
+                index_id: v.index_id(),
                 relinks,
             },
         });

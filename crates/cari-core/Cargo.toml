@@ -3,6 +3,10 @@ name = "cari-core"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Random index changes for other crates' tests.
+testing = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 smallvec = { version = "1", features = ["serde"] }

@@ -1,6 +1,7 @@
 //! `VolumeIndex`: the in-memory entry table for one volume.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
@@ -13,7 +14,15 @@ const MAX_DEPTH: usize = 4096;
 const ATTR_HIDDEN: u32 = 0x2;
 const ATTR_SYSTEM: u32 = 0x4;
 
-#[derive(Clone)]
+/// Hands out the starting value of [`VolumeIndex::relinks`]: each index
+/// object (built, reassembled or cloned) starts in its own range of 2^32
+/// values, so two different objects never report the same count.
+static RELINK_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_relinks() -> u64 {
+    RELINK_EPOCH.fetch_add(1, Ordering::Relaxed) << 32
+}
+
 pub struct VolumeIndex {
     info: VolumeInfo,
     pub usn: Option<UsnState>,
@@ -40,6 +49,27 @@ pub struct VolumeIndex {
     relinks: u64,
 }
 
+impl Clone for VolumeIndex {
+    /// A copy is a different object: it gets its own [`VolumeIndex::relinks`]
+    /// range, so a table derived from the original is never taken as
+    /// current for the copy.
+    fn clone(&self) -> Self {
+        VolumeIndex {
+            info: self.info.clone(),
+            usn: self.usn.clone(),
+            entries: self.entries.clone(),
+            names: self.names.clone(),
+            lowers: self.lowers.clone(),
+            by_frn: self.by_frn.clone(),
+            root: self.root,
+            live: self.live,
+            pending_children: self.pending_children.clone(),
+            child_count: self.child_count.clone(),
+            relinks: fresh_relinks(),
+        }
+    }
+}
+
 impl VolumeIndex {
     /// Build an index from a raw scan. One entry is created per `RawEntry`
     /// (hard links are separate entries). Entries whose parent chain does not
@@ -58,7 +88,7 @@ impl VolumeIndex {
             live: 0,
             pending_children: HashMap::new(),
             child_count: Vec::with_capacity(raws.len()),
-            relinks: 0,
+            relinks: fresh_relinks(),
         };
         let mut parent_frns: Vec<u64> = Vec::with_capacity(raws.len());
         for raw in raws {
@@ -104,7 +134,7 @@ impl VolumeIndex {
             root,
             pending_children,
             child_count: Vec::new(),
-            relinks: 0,
+            relinks: fresh_relinks(),
         };
         ix.recount_children();
         ix
@@ -334,7 +364,10 @@ impl VolumeIndex {
     /// entries (always in new slots) and removing files or empty folders
     /// leave it alone: then every old slot keeps its path, so a table
     /// derived per slot (a privacy mask) stays right for the old slots and
-    /// needs computing only for the new ones. Starts at 0; not persisted.
+    /// needs computing only for the new ones. Not persisted. Each index
+    /// object starts at a value no other object in the process has had
+    /// (clones included), so equal values mean the same object, unchanged
+    /// in that way.
     pub fn relinks(&self) -> u64 {
         self.relinks
     }
@@ -730,6 +763,16 @@ mod tests {
     }
     fn with_hardlink() -> VolumeIndex {
         VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(30,5,"A",true), raw(31,5,"B",true), raw(70,30,"x.txt",false), raw(70,31,"y.txt",false)])
+    }
+
+    #[test]
+    fn every_index_object_has_its_own_relink_range() {
+        let a = VolumeIndex::build(vol(), vec![raw(5, 5, ".", true)]);
+        let b = VolumeIndex::build(vol(), vec![raw(5, 5, ".", true)]);
+        let c = a.clone();
+        assert_ne!(a.relinks(), b.relinks());
+        assert_ne!(a.relinks(), c.relinks());
+        assert_ne!(b.relinks(), c.relinks());
     }
 
     #[test] fn relinks_count_moves_of_existing_entries_only() {

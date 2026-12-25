@@ -63,7 +63,9 @@ pub const PAGE_BYTES: usize = 32 << 20;
 
 /// One loaded volume.
 pub struct Volume {
-    pub index: VolumeIndex,
+    /// Private, so that the index object can only be replaced through
+    /// [`Volume::replace_index`], which also renames it (`index_id`).
+    index: VolumeIndex,
     pub mode: Mode,
     /// The index may be missing recent changes.
     pub stale: bool,
@@ -75,12 +77,59 @@ pub struct Volume {
     /// Names the index object: new when the index is replaced (loaded,
     /// swapped in), kept while [`Service::modify`] edits it in place. A
     /// privacy mask is extended, not recomputed, only within one.
-    pub index_id: u64,
+    index_id: u64,
     /// Unique in the service, never reused.
     pub id: u64,
     /// Changed since it was last saved. Writers set it under the write
     /// lock; the saver clears it under a read lock while it writes the file.
     pub dirty: AtomicBool,
+}
+
+/// Names index objects; see [`Volume::index_id`]. Process-wide, so no two
+/// volumes of any service share one.
+static INDEX_IDS: AtomicU64 = AtomicU64::new(1);
+
+impl Volume {
+    /// A volume holding `index`, with a fresh index id and generation 0,
+    /// not stale, not live, clean, without warnings.
+    pub fn new(index: VolumeIndex, mode: Mode, id: u64) -> Volume {
+        Volume {
+            index,
+            mode,
+            stale: false,
+            live: false,
+            warnings: Vec::new(),
+            generation: 0,
+            index_id: INDEX_IDS.fetch_add(1, Ordering::Relaxed),
+            id,
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    pub fn index(&self) -> &VolumeIndex {
+        &self.index
+    }
+
+    /// The index, to edit in place (keeps its id; see the module notes on
+    /// [`Service::modify`]).
+    pub fn index_mut(&mut self) -> &mut VolumeIndex {
+        &mut self.index
+    }
+
+    /// Puts `index` in place of the current one, under a new index id, so
+    /// that no mask of the old index is taken as current for it. Returns
+    /// the old index.
+    pub fn replace_index(&mut self, index: VolumeIndex) -> VolumeIndex {
+        self.index_id = INDEX_IDS.fetch_add(1, Ordering::Relaxed);
+        std::mem::replace(&mut self.index, index)
+    }
+
+    /// Names the index object: changes with [`Volume::replace_index`] (and
+    /// differs between volumes), not with edits through
+    /// [`Volume::index_mut`].
+    pub fn index_id(&self) -> u64 {
+        self.index_id
+    }
 }
 
 /// One client connection, numbered by the pipe server (or the UI's local
@@ -286,17 +335,11 @@ impl Service {
         reserve_headroom(&mut l.index);
         let warnings = warnings_of(&mut l);
         let generation = self.next_generation();
-        Arc::new(RwLock::new(Volume {
-            index: l.index,
-            mode: l.mode,
-            stale: l.stale,
-            live: false,
-            warnings,
-            generation,
-            index_id: generation,
-            id: self.ids.fetch_add(1, Ordering::Relaxed) + 1,
-            dirty: AtomicBool::new(false),
-        }))
+        let mut v = Volume::new(l.index, l.mode, self.ids.fetch_add(1, Ordering::Relaxed) + 1);
+        v.stale = l.stale;
+        v.warnings = warnings;
+        v.generation = generation;
+        Arc::new(RwLock::new(v))
     }
 
     /// Replaces the set with `edit` applied to the current one. Kept
@@ -357,17 +400,13 @@ impl Service {
                 return false;
             };
             let live = read(&set[pos]).live;
-            set[pos] = Arc::new(RwLock::new(Volume {
-                index: l.index,
-                mode: l.mode,
-                stale: l.stale,
-                live,
-                warnings,
-                generation,
-                index_id: generation,
-                id,
-                dirty: AtomicBool::new(true),
-            }));
+            let mut v = Volume::new(l.index, l.mode, id);
+            v.stale = l.stale;
+            v.live = live;
+            v.warnings = warnings;
+            v.generation = generation;
+            v.dirty = AtomicBool::new(true);
+            set[pos] = Arc::new(RwLock::new(v));
             true
         })
     }
@@ -1263,6 +1302,104 @@ mod tests {
         found(search(&f.svc, SID, &req(2, "lama", 100)));
         assert_eq!(f.svc.masks.extensions(), 0);
         assert_eq!(f.svc.masks.computations(), 2);
+    }
+
+    #[test]
+    fn a_replaced_index_is_renamed_and_never_reuses_a_mask() {
+        let ix = || cari_core::testing::empty_index();
+        let (a, b) = (Volume::new(ix(), Mode::Fast, 1), Volume::new(ix(), Mode::Fast, 2));
+        assert_ne!(a.index_id(), b.index_id());
+        let mut v = a;
+        let before = v.index_id();
+        v.index_mut().reserve(1);
+        assert_eq!(v.index_id(), before, "an edit in place keeps the name");
+        v.replace_index(ix());
+        assert_ne!(v.index_id(), before);
+
+        let masks = PrivacyMasks::with_paths(|_: &str, _: &str| HiddenPaths {
+            hide: vec![r"c:\users".into()],
+            ..HiddenPaths::default()
+        });
+        v.generation = 1;
+        masks.get(SID, 0, &v);
+        // Same generation number by mistake, other object: recomputed.
+        v.replace_index(ix());
+        v.generation = 2;
+        masks.get(SID, 0, &v);
+        assert_eq!((masks.computations(), masks.extensions()), (2, 0));
+    }
+
+    #[test]
+    fn masks_match_recomputing_through_random_service_changes() {
+        use cari_core::privacy::hidden_subtrees;
+        use cari_core::testing::{Rng, empty_index, random_rules, random_step};
+
+        let loaded = |index: VolumeIndex| LoadedVolume {
+            index,
+            mode: Mode::Fast,
+            stale: false,
+            save_error: None,
+            warnings: Vec::new(),
+            index_file: None,
+        };
+        let data = Temp::new("random-masks-data");
+        for seed in 1..=4u64 {
+            let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ seed);
+            let (hide, allow) = random_rules(&mut rng);
+            let rules = HiddenPaths { hide: hide.clone(), allow: allow.clone(), incomplete: false };
+            let masks = PrivacyMasks::with_paths(move |_: &str, _: &str| rules.clone());
+            let svc = Service::build(vec![loaded(empty_index())], data.0.clone(), masks, PAGE_BYTES);
+            let (mut next_frn, mut ghosts) = (100u64, Vec::new());
+            for step in 0..500 {
+                let what = rng.below(100);
+                match what {
+                    // Edits in place: the mask may be extended.
+                    0..=84 => {
+                        svc.modify(0, |v| {
+                            random_step(&mut rng, v.index_mut(), &mut next_frn, &mut ghosts)
+                        })
+                        .unwrap();
+                    }
+                    // A new index object in an existing volume, with or
+                    // without a change: never extended from the old mask.
+                    85..=91 => {
+                        let mut copy = read(&svc.volumes()[0]).index().clone();
+                        if rng.below(2) == 0 {
+                            random_step(&mut rng, &mut copy, &mut next_frn, &mut ghosts);
+                        }
+                        svc.modify(0, |v| v.replace_index(copy)).unwrap();
+                    }
+                    92..=96 => {
+                        let (id, mut copy) = {
+                            let set = svc.volumes();
+                            let v = read(&set[0]);
+                            (v.id, v.index().clone())
+                        };
+                        random_step(&mut rng, &mut copy, &mut next_frn, &mut ghosts);
+                        assert!(svc.swap_index(id, loaded(copy)));
+                    }
+                    _ => {
+                        let copy = read(&svc.volumes()[0]).index().clone();
+                        svc.set_volumes(vec![loaded(copy)]);
+                    }
+                }
+                let set = svc.volumes();
+                let v = read(&set[0]);
+                let mask = svc.masks.get(SID, 0, &v);
+                let fresh = hidden_subtrees(v.index(), &hide, &allow);
+                let searchable = |bits: &FixedBitSet| {
+                    (0..v.index().slots())
+                        .filter(|&s| v.index().is_searchable(s) && bits.contains(s as usize))
+                        .collect::<Vec<u32>>()
+                };
+                assert_eq!(
+                    searchable(&mask),
+                    searchable(&fresh),
+                    "seed {seed}, step {step} (kind {what}), rules {hide:?} / {allow:?}"
+                );
+            }
+            assert!(svc.masks.extensions() > 100, "seed {seed}: {}", svc.masks.extensions());
+        }
     }
 
     #[test]
