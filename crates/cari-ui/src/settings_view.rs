@@ -5,17 +5,15 @@ use cari_core::i18n::{Lang, Msg, t};
 use cari_engine::settings::Settings;
 use eframe::egui;
 
-/// Checks a hotkey's text; `Err` holds why it is not valid. The tray task
-/// plugs in its parser; until then any non-empty text passes.
+/// Checks a hotkey's text; `Err` holds why it is not valid. Whether
+/// Windows lets Cari have it is checked when the settings are saved (the
+/// tray registers it).
 pub type HotkeyCheck = fn(&str) -> Result<(), String>;
 
-/// The check used until the hotkey parser exists: not empty.
-pub fn hotkey_not_empty(text: &str) -> Result<(), String> {
-    if text.trim().is_empty() {
-        Err("kosong / empty".to_string())
-    } else {
-        Ok(())
-    }
+/// The real check: the text parses as a hotkey ([`cari_shell::parse_hotkey`]).
+#[cfg(windows)]
+pub fn hotkey_parses(text: &str) -> Result<(), String> {
+    cari_shell::parse_hotkey(text).map(|_| ())
 }
 
 /// The language choice.
@@ -198,11 +196,11 @@ mod tests {
         let d = SettingsDraft::from_settings(&s);
         assert_eq!(d.lang, LangChoice::En);
         assert_eq!(d.excluded_folders, "C:\\tmp\nC:\\build");
-        assert_eq!(d.to_settings(Lang::Ms, hotkey_not_empty), Ok(s));
+        assert_eq!(d.to_settings(Lang::Ms, hotkey_parses), Ok(s));
         let auto = SettingsDraft::from_settings(&Settings::default());
         assert_eq!(auto.lang, LangChoice::Auto);
         assert_eq!(
-            auto.to_settings(Lang::Ms, hotkey_not_empty),
+            auto.to_settings(Lang::Ms, hotkey_parses),
             Ok(Settings::default())
         );
     }
@@ -212,7 +210,7 @@ mod tests {
         let mut d = SettingsDraft::from_settings(&Settings::default());
         d.excluded_folders = "  C:\\a  \n\n\tC:\\b\n   \n".into();
         d.excluded_volumes = "E:\\\r\n".into();
-        let s = d.to_settings(Lang::En, hotkey_not_empty).unwrap();
+        let s = d.to_settings(Lang::En, hotkey_parses).unwrap();
         assert_eq!(
             s.excluded_folders,
             vec![r"C:\a".to_string(), r"C:\b".to_string()]
@@ -225,8 +223,18 @@ mod tests {
         let mut d = SettingsDraft::from_settings(&Settings::default());
         d.hotkey = "  ".into();
         assert_eq!(
-            d.to_settings(Lang::Ms, hotkey_not_empty),
+            d.to_settings(Lang::Ms, hotkey_parses),
             Err("Kekunci pantas tidak sah: kosong / empty".to_string())
+        );
+        d.hotkey = "Ctrl+Foo".into();
+        assert_eq!(
+            d.to_settings(Lang::En, hotkey_parses),
+            Err("Invalid hotkey: kekunci tidak dikenali \"Foo\" / unknown key \"Foo\"".to_string())
+        );
+        d.hotkey = " win + shift + f ".into();
+        assert_eq!(
+            d.to_settings(Lang::En, hotkey_parses).map(|s| s.hotkey),
+            Ok("win + shift + f".to_string())
         );
         fn strict(_: &str) -> Result<(), String> {
             Err("no modifier".into())

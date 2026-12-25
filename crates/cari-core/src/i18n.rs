@@ -12,7 +12,7 @@ pub enum Lang {
 
 /// Message identifiers. Templates may contain placeholders in braces (`{pos}`,
 /// `{detail}`, `{n}`, `{total}`, `{ms}`, `{root}`, `{roots}`, `{age}`,
-/// `{mode}`, `{shown}`, `{indexed}`), which the caller substitutes.
+/// `{mode}`, `{shown}`, `{indexed}`, `{key}`), which the caller substitutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg {
     ErrUnclosedQuote,
@@ -138,6 +138,14 @@ pub enum Msg {
     UiSaveFailed,
     /// The hotkey text is not valid: `{detail}`.
     UiHotkeyInvalid,
+    /// Another program holds the hotkey `{key}`: `{detail}`.
+    UiHotkeyTaken,
+    /// The tray menu's item that shows the window.
+    TrayShow,
+    /// The tray menu's item that opens the settings.
+    TraySettings,
+    /// The tray menu's item that ends Cari (window, tray and indexer).
+    TrayExit,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -337,6 +345,18 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::UiSaveFailed) => "The settings could not be saved: {detail}",
         (Lang::Ms, Msg::UiHotkeyInvalid) => "Kekunci pantas tidak sah: {detail}",
         (Lang::En, Msg::UiHotkeyInvalid) => "Invalid hotkey: {detail}",
+        (Lang::Ms, Msg::UiHotkeyTaken) => {
+            "Kekunci pantas {key} sudah digunakan oleh program lain; pilih yang lain dalam Tetapan ({detail})"
+        }
+        (Lang::En, Msg::UiHotkeyTaken) => {
+            "The hotkey {key} is already used by another program; choose another in Settings ({detail})"
+        }
+        (Lang::Ms, Msg::TrayShow) => "Tunjuk",
+        (Lang::En, Msg::TrayShow) => "Show",
+        (Lang::Ms, Msg::TraySettings) => "Tetapan",
+        (Lang::En, Msg::TraySettings) => "Settings",
+        (Lang::Ms, Msg::TrayExit) => "Keluar",
+        (Lang::En, Msg::TrayExit) => "Exit",
     }
 }
 

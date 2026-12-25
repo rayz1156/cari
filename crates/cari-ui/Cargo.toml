@@ -20,3 +20,5 @@ skrifa = { version = "0.49", default-features = false, features = ["std", "autoh
 [target.'cfg(windows)'.dependencies]
 cari-shell = { path = "../cari-shell" }
 cari-win = { path = "../cari-win" }
+# The window's HWND, which the tray shows and hides.
+raw-window-handle = "0.6"

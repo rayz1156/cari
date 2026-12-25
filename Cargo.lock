@@ -304,6 +304,7 @@ dependencies = [
 name = "cari-shell"
 version = "0.1.0"
 dependencies = [
+ "cari-core",
  "windows",
  "windows-core",
 ]
@@ -321,6 +322,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "harfrust",
+ "raw-window-handle",
  "skrifa",
 ]
 

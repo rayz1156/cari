@@ -1,7 +1,8 @@
 //! Cari's bridge to the Windows shell (spec §7.6): opening files, showing
 //! them in Explorer, the file clipboard, the Recycle Bin, Explorer's own
-//! context menu, dragging files out of the window, file icons and starting
-//! the elevated indexer.
+//! context menu, dragging files out of the window, file icons, starting
+//! the elevated indexer, and the tray icon, global hotkey and
+//! single-instance window ([`Tray`]).
 //!
 //! Every call is wrapped in a safe function returning `io::Result`. The
 //! calls that use COM initialise it (OLE, single-threaded apartment) on the
@@ -13,12 +14,17 @@ mod drag;
 mod elevate;
 mod icons;
 mod menu;
+mod tray;
 
 pub use actions::{copy_files, drop_files_bytes, open, open_folder_select, recycle};
 pub use drag::{DropResult, drag_out};
 pub use elevate::{LaunchOutcome, is_admin_member, launch_indexer_elevated};
 pub use icons::icon_rgba;
 pub use menu::show_context_menu;
+pub use tray::{
+    InstanceLock, TRAY_CLASS, Tray, TrayEvent, WM_CARI_SHOW, claim_instance, parse_hotkey,
+    signal_existing_instance, signal_instance, window_visible,
+};
 
 #[doc(hidden)]
 pub use menu::context_menu_item_count;
@@ -54,6 +60,15 @@ impl Drop for Ole {
         // SAFETY: init succeeded on this thread.
         unsafe { OleUninitialize() };
     }
+}
+
+/// Held while asking the shell for an icon. The shell sets up its icon
+/// lists on first use, and two threads doing that at once (the tray's
+/// icon and the window's file icons at start) can leave one of them
+/// without an icon.
+pub(crate) fn shell_icons() -> std::sync::MutexGuard<'static, ()> {
+    static SHELL_ICONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SHELL_ICONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `s` as a NUL-terminated UTF-16 string.

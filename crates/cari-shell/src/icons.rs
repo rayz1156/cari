@@ -39,6 +39,7 @@ pub fn icon_rgba(ext: &str, is_dir: bool) -> Option<(u32, u32, Vec<u8>)> {
     };
     let name = wide(&name);
     let mut info = SHFILEINFOW::default();
+    let _icons = crate::shell_icons();
     // SAFETY: `name` is NUL-terminated and `info` is a valid SHFILEINFOW of
     // the size given; the icon it returns is destroyed below.
     let ok = unsafe {

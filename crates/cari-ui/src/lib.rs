@@ -4,8 +4,13 @@
 //! Shell actions (open, copy files, Recycle Bin, context menu, drag-out,
 //! icons, elevating the indexer) are [`ShellHooks`] and
 //! [`backend::BackendDeps`] function pointers, filled from `cari-shell`
-//! ([`ShellHooks::real`]) and replaceable in tests. The tray and the global
-//! hotkey (which show and hide this window) come later.
+//! ([`ShellHooks::real`]) and replaceable in tests.
+//!
+//! The window stays resident: closing it or pressing Esc hides it, and the
+//! tray icon or the global hotkey (`cari_shell::Tray`, its own thread)
+//! shows it again at once. Only the tray menu's Keluar/Exit ends the
+//! process, and it also tells the indexer to stop (spec §7.11-3). A second
+//! `cari.exe` shows this window and exits 0 ([`run_ui`]).
 
 pub mod backend;
 pub mod fonts;
@@ -16,11 +21,14 @@ pub mod view;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use cari_core::i18n::Lang;
 use cari_engine::log::{Level, UI_LOG_FILE, init_log, log};
 use cari_engine::settings::Settings;
+use cari_ipc::proto::Request;
+use cari_shell::{Tray, TrayEvent};
 use eframe::egui;
 
 use backend::{BackendDeps, BackendHandle, WakeFn};
@@ -40,6 +48,11 @@ pub struct UiOptions {
 /// first results of that query are drawn (exit 3 if none come in time).
 const SMOKE_ENV: &str = "CARI_UI_SMOKE";
 const SMOKE_QUERY_ENV: &str = "CARI_UI_SMOKE_QUERY";
+/// With `CARI_UI_SMOKE=1`: the window hides itself, prints
+/// `cari-ui smoke: tray ready`, and once the tray shows it (a second
+/// launch) prints `cari-ui smoke: shown`, hides again and exits as the
+/// tray menu's Exit does.
+const SMOKE_STAY_ENV: &str = "CARI_UI_SMOKE_STAY";
 /// How long the smoke test waits for its results.
 const SMOKE_DEADLINE: Duration = Duration::from_secs(20);
 
@@ -169,12 +182,104 @@ pub fn lang_of(settings: &Settings, os: Lang) -> Lang {
     }
 }
 
-/// Opens the search window and runs until it is closed.
+/// The tray window's class and the session mutex that make one window per
+/// session. A window talking to a test pipe (`CARI_PIPE`) gets names of
+/// its own, so test windows neither find each other nor a real Cari.
+pub fn instance_names(pipe: Option<&str>) -> (String, String) {
+    match pipe {
+        None => (
+            cari_shell::TRAY_CLASS.to_string(),
+            r"Local\Cari-UI".to_string(),
+        ),
+        Some(p) => {
+            // FNV-1a: stable across runs, unlike the std hasher.
+            let h = p.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            (
+                format!("{}-{h:016x}", cari_shell::TRAY_CLASS),
+                format!(r"Local\Cari-UI-{h:016x}"),
+            )
+        }
+    }
+}
+
+/// How long a launch that lost the race for the session mutex waits for
+/// the winner's window before giving up.
+const OTHER_WINDOW_WAIT: Duration = Duration::from_secs(10);
+
+/// Makes this process the session's Cari window, or shows the one that
+/// is. `None`: another window was shown (or holds the lock); this launch
+/// should exit 0. `Some(lock)`: go on, holding the lock while the window
+/// lives (`Some(None)` when no lock could be made, which is logged).
+fn become_the_window(class: &str, mutex: &str) -> Option<Option<cari_shell::InstanceLock>> {
+    if cari_shell::signal_instance(class) {
+        log(Level::Info, "another Cari window is open: showed it");
+        return None;
+    }
+    match cari_shell::claim_instance(mutex) {
+        Ok(Some(lock)) => Some(Some(lock)),
+        Ok(None) => {
+            // Started at the same moment as another: its window is coming.
+            let until = Instant::now() + OTHER_WINDOW_WAIT;
+            while Instant::now() < until {
+                if cari_shell::signal_instance(class) {
+                    log(
+                        Level::Info,
+                        "another Cari window opened meanwhile: showed it",
+                    );
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            log(
+                Level::Warn,
+                "another Cari holds the window lock but shows no window",
+            );
+            None
+        }
+        Err(e) => {
+            log(Level::Warn, &format!("single-instance lock: {e}"));
+            Some(None)
+        }
+    }
+}
+
+/// The hotkey to register at start: the settings' if it parses, else the
+/// default one, with the notice to show.
+pub fn startup_hotkey(lang: Lang, text: &str) -> ((u32, u32), Option<String>) {
+    match cari_shell::parse_hotkey(text) {
+        Ok(hk) => (hk, None),
+        Err(e) => {
+            let fallback = Settings::default().hotkey;
+            let hk = cari_shell::parse_hotkey(&fallback).unwrap_or((0, 0));
+            let notice = cari_core::i18n::t(lang, cari_core::i18n::Msg::UiHotkeyInvalid)
+                .replace("{detail}", &format!("{e} → {fallback}"));
+            (hk, Some(notice))
+        }
+    }
+}
+
+/// The text shown when Windows refuses the hotkey `key`.
+fn hotkey_taken(lang: Lang, key: &str, e: &io::Error) -> String {
+    cari_core::i18n::t(lang, cari_core::i18n::Msg::UiHotkeyTaken)
+        .replace("{key}", key)
+        .replace("{detail}", &e.to_string())
+}
+
+/// Opens the search window and runs until the tray's Exit (or, without a
+/// tray, until the window is closed). If another Cari window is open in
+/// this session, shows it instead and returns at once.
 pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
     let data_dir = cari_engine::paths::data_dir().ok();
     if let Some(dir) = &data_dir {
         init_log(&dir.join(UI_LOG_FILE), "ui");
     }
+    let pipe = std::env::var(cari_ipc::pipe::PIPE_ENV).ok();
+    let (class, mutex) = instance_names(pipe.as_deref());
+    let Some(_instance) = become_the_window(&class, &mutex) else {
+        return Ok(());
+    };
     let settings = match &data_dir {
         Some(dir) => {
             let (s, warning) = Settings::load(dir);
@@ -220,21 +325,63 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 o.theme_preference = egui::ThemePreference::System;
                 o.fallback_theme = fallback;
             });
+            let lang = lang_of(&settings, opts.lang);
+            let hwnd = window_hwnd(cc);
+            let (hotkey, hotkey_notice) = startup_hotkey(lang, &settings.hotkey);
+            // Smoke-test windows leave the real hotkey alone.
+            let hotkey = if smoke.is_some() { (0, 0) } else { hotkey };
+            let (tray_tx, tray_events) = mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            let tray = match Tray::start_as(
+                &class,
+                hotkey,
+                lang,
+                tray_tx,
+                Box::new(move || ctx.request_repaint()),
+            ) {
+                Ok(t) => {
+                    t.set_window(hwnd);
+                    Some(t)
+                }
+                Err(e) => {
+                    // The window still works; it just cannot hide.
+                    log(Level::Error, &format!("tray: {e}"));
+                    None
+                }
+            };
+            let mut notice = hotkey_notice;
+            let registered = match tray.as_ref().map(|t| t.hotkey_error()) {
+                Some(None) if hotkey != (0, 0) => Some(hotkey),
+                Some(Some(e)) => {
+                    log(Level::Warn, &format!("hotkey {}: {e}", settings.hotkey));
+                    notice = Some(hotkey_taken(lang, &settings.hotkey, e));
+                    None
+                }
+                _ => None,
+            };
             let ctx = cc.egui_ctx.clone();
             let wake: WakeFn = Arc::new(move || ctx.request_repaint());
             let backend = BackendHandle::start(settings.clone(), BackendDeps::real(), wake)?;
             let mut app = CariApp {
-                view: View::new(lang_of(&settings, opts.lang)),
+                view: View::new(lang),
                 backend,
                 os_lang: opts.lang,
                 settings,
                 data_dir,
                 shell: ShellHooks::real(),
-                hotkey_check: settings_view::hotkey_not_empty,
+                hotkey_check: settings_view::hotkey_parses,
                 editing: None,
                 smoke,
                 release_pending: None,
+                tray,
+                tray_events,
+                hwnd,
+                registered,
+                exiting: false,
             };
+            if let Some(n) = notice {
+                app.view.set_notice(n);
+            }
             app.view.set_icons(app.shell.icon);
             app.view.state.show_all = app.settings.show_all_files;
             app.view.state.show_system = app.settings.show_hidden_system;
@@ -249,10 +396,29 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
     )
 }
 
+/// The window's `HWND` (0 if it cannot be had).
+fn window_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
 /// What the smoke test asked for.
 struct Smoke {
     query: Option<String>,
     deadline: Instant,
+    /// `CARI_UI_SMOKE_STAY`: where the window is in that test.
+    stay: Option<Stay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stay {
+    /// Hiding itself.
+    Hiding,
+    /// Hidden; waiting for the tray to show it.
+    Waiting,
 }
 
 fn smoke_from_env() -> Option<Smoke> {
@@ -264,6 +430,9 @@ fn smoke_from_env() -> Option<Smoke> {
             .ok()
             .filter(|q| !q.is_empty()),
         deadline: Instant::now() + SMOKE_DEADLINE,
+        stay: std::env::var_os(SMOKE_STAY_ENV)
+            .is_some_and(|v| v == "1")
+            .then_some(Stay::Hiding),
     })
 }
 
@@ -283,9 +452,34 @@ struct CariApp {
     /// Where the pointer was when a drag out ended: the next frame gets a
     /// synthetic button release there.
     release_pending: Option<(egui::Pos2, egui::Modifiers)>,
+    /// The tray (icon, hotkey); `None` if it could not start, and then
+    /// the window closes instead of hiding.
+    tray: Option<Tray>,
+    tray_events: Receiver<TrayEvent>,
+    /// This window's `HWND`.
+    hwnd: isize,
+    /// The hotkey Windows gave the tray, if any.
+    registered: Option<(u32, u32)>,
+    /// The window is closing for good.
+    exiting: bool,
 }
 
 impl eframe::App for CariApp {
+    /// Runs even while the window is hidden: the tray's events and the
+    /// close button are handled here.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(ev) = self.tray_events.try_recv() {
+            self.on_tray(ev, ctx);
+        }
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if close && !self.exiting && self.tray.is_some() {
+            // Closing hides: the hotkey must find the window resident.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide(ctx);
+        }
+        self.smoke_stay(ctx);
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if let Some(at) = self.release_pending.take() {
             release_primary(raw_input, at);
@@ -319,6 +513,84 @@ impl eframe::App for CariApp {
 }
 
 impl CariApp {
+    /// Hides the window (the tray brings it back); without a tray it is
+    /// only minimised, or it could never come back.
+    fn hide(&mut self, ctx: &egui::Context) {
+        if self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    /// The tray showed or hid the window (or asks for the settings, or to
+    /// exit).
+    fn on_tray(&mut self, ev: TrayEvent, ctx: &egui::Context) {
+        if ev == TrayEvent::Exit {
+            self.quit(ctx, true);
+            return;
+        }
+        // The tray thread already showed or hid the window; tell eframe,
+        // which keeps its own idea of it.
+        let visible = cari_shell::window_visible(self.hwnd);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        if visible {
+            self.view.focus_query();
+            if ev == TrayEvent::Settings && self.editing.is_none() {
+                self.editing = Some(SettingsDraft::from_settings(&self.settings));
+            }
+        }
+        ctx.request_repaint();
+        // Shown while still hiding counts too: a launch at the same moment
+        // may signal before this window has hidden.
+        if let Some(Smoke { stay: Some(_), .. }) = self.smoke
+            && ev == TrayEvent::Show
+        {
+            eprintln!("cari-ui smoke: shown");
+            self.hide(ctx);
+            self.quit(ctx, true);
+        }
+    }
+
+    /// Ends Cari: the tray icon goes, the hotkey is let go and the window
+    /// closes. `stop_indexer`: the indexer is told to stop too (the tray's
+    /// Exit; in local mode that ends this process's own index).
+    fn quit(&mut self, ctx: &egui::Context, stop_indexer: bool) {
+        if self.exiting {
+            return;
+        }
+        self.exiting = true;
+        self.tray = None;
+        self.registered = None;
+        if stop_indexer {
+            self.backend.send(Request::Shutdown);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    /// `CARI_UI_SMOKE_STAY`: hides the window, then says when it is hidden.
+    fn smoke_stay(&mut self, ctx: &egui::Context) {
+        let Some(smoke) = &mut self.smoke else {
+            return;
+        };
+        match smoke.stay {
+            Some(_) if Instant::now() >= smoke.deadline => {
+                eprintln!("cari-ui smoke: not shown within {SMOKE_DEADLINE:?}");
+                std::process::exit(3);
+            }
+            Some(Stay::Hiding) if !cari_shell::window_visible(self.hwnd) => {
+                smoke.stay = Some(Stay::Waiting);
+                eprintln!("cari-ui smoke: tray ready");
+            }
+            Some(Stay::Hiding) => self.hide(ctx),
+            _ => {}
+        }
+        if self.smoke.as_ref().is_some_and(|s| s.stay.is_some()) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
     fn act(&mut self, a: Action, ctx: &egui::Context, now: Instant) {
         match a {
             Action::Backend(r) => self.backend.send(r),
@@ -369,9 +641,8 @@ impl CariApp {
                 self.view.refresh_soon(now);
                 Ok(())
             }
-            // The tray task hides the window instead.
             Command::Hide => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.hide(ctx);
                 Ok(())
             }
             // The menu may rename, delete or move: search again after it.
@@ -389,9 +660,34 @@ impl CariApp {
     /// stays open with the reason.
     fn save_settings(&mut self, new: Settings) -> Vec<Action> {
         let lang = self.view.state.lang;
+        // The new hotkey first: if Windows refuses it, nothing is saved.
+        let before = self.registered;
+        if let Some(tray) = &self.tray {
+            match change_hotkey(tray, before, &new.hotkey) {
+                Ok(now) => self.registered = now,
+                Err(e) => {
+                    if let Some(d) = &mut self.editing {
+                        d.error = Some(match e {
+                            HotkeyRefused::Invalid(why) => {
+                                cari_core::i18n::t(lang, cari_core::i18n::Msg::UiHotkeyInvalid)
+                                    .replace("{detail}", &why)
+                            }
+                            HotkeyRefused::Taken(e) => hotkey_taken(lang, &new.hotkey, &e),
+                        });
+                    }
+                    return Vec::new();
+                }
+            }
+        }
         if let Some(dir) = &self.data_dir
             && let Err(e) = new.save(dir)
         {
+            if let (Some(tray), Some(old)) = (&self.tray, before)
+                && self.registered != before
+                && tray.set_hotkey(old).is_ok()
+            {
+                self.registered = before;
+            }
             if let Some(d) = &mut self.editing {
                 d.error = Some(
                     cari_core::i18n::t(lang, cari_core::i18n::Msg::UiSaveFailed)
@@ -405,6 +701,9 @@ impl CariApp {
         self.editing = None;
         self.view.focus_query();
         self.view.state.lang = lang_of(new, self.os_lang);
+        if let Some(tray) = &self.tray {
+            tray.set_lang(self.view.state.lang);
+        }
         if old.excluded_volumes != new.excluded_volumes
             || old.excluded_folders != new.excluded_folders
         {
@@ -427,6 +726,7 @@ impl CariApp {
             return;
         };
         let done = match &smoke.query {
+            None if smoke.stay.is_some() => false,
             None => true,
             Some(_) if self.view.state.results_shown() => {
                 eprintln!(
@@ -447,9 +747,34 @@ impl CariApp {
         };
         if done {
             self.smoke = None;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.quit(ctx, false);
         }
     }
+}
+
+/// Why a new hotkey was not taken.
+#[derive(Debug)]
+pub enum HotkeyRefused {
+    /// The text does not parse (the reason, in both languages).
+    Invalid(String),
+    /// Windows refused it (another program has it).
+    Taken(io::Error),
+}
+
+/// Registers the hotkey written `text` with the tray unless it is the
+/// one already registered (`registered`); returns what is registered
+/// afterwards. On failure the old hotkey stays.
+pub fn change_hotkey(
+    tray: &Tray,
+    registered: Option<(u32, u32)>,
+    text: &str,
+) -> Result<Option<(u32, u32)>, HotkeyRefused> {
+    let hk = cari_shell::parse_hotkey(text).map_err(HotkeyRefused::Invalid)?;
+    if registered == Some(hk) {
+        return Ok(registered);
+    }
+    tray.set_hotkey(hk).map_err(HotkeyRefused::Taken)?;
+    Ok(Some(hk))
 }
 
 /// Shows an error in a message box, for when there is no console to print
@@ -525,6 +850,72 @@ mod tests {
         });
         assert!(e.is_err());
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn test_pipes_get_window_names_of_their_own() {
+        let (class, mutex) = instance_names(None);
+        assert_eq!(class, "CariTrayWnd");
+        assert_eq!(mutex, r"Local\Cari-UI");
+        let a = instance_names(Some(r"\\.\pipe\cari-test-a"));
+        let b = instance_names(Some(r"\\.\pipe\cari-test-b"));
+        assert_ne!(a, b);
+        assert_ne!(a.0, class);
+        assert_eq!(a, instance_names(Some(r"\\.\pipe\cari-test-a")), "stable");
+        assert!(a.0.starts_with("CariTrayWnd-") && a.1.starts_with(r"Local\Cari-UI-"));
+        assert!(!a.1[6..].contains('\\'), "one namespace prefix only");
+    }
+
+    #[test]
+    fn a_bad_hotkey_in_the_settings_falls_back_to_the_default() {
+        let default = cari_shell::parse_hotkey("Ctrl+Alt+Space").unwrap();
+        assert_eq!(startup_hotkey(Lang::En, "Ctrl+Alt+Space"), (default, None));
+        let win_f = cari_shell::parse_hotkey("Win+F").unwrap();
+        assert_eq!(startup_hotkey(Lang::En, "Win+F"), (win_f, None));
+        let (hk, notice) = startup_hotkey(Lang::En, "Ctrl+Foo");
+        assert_eq!(hk, default);
+        let notice = notice.unwrap();
+        assert!(notice.starts_with("Invalid hotkey: "), "{notice}");
+        assert!(notice.contains("Ctrl+Alt+Space"), "{notice}");
+    }
+
+    #[test]
+    fn a_hotkey_another_program_holds_is_refused_and_the_old_one_stays() {
+        let class = |t: &str| format!("CariUiTest-{t}-{}", std::process::id());
+        let (tx, _rx) = mpsc::channel();
+        let other = Tray::start_as(
+            &class("other"),
+            (0, 0),
+            Lang::En,
+            tx.clone(),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let taken = cari_shell::parse_hotkey("Ctrl+Alt+Shift+F19").unwrap();
+        other.set_hotkey(taken).unwrap();
+        let ours = Tray::start_as(&class("ours"), (0, 0), Lang::En, tx, Box::new(|| {})).unwrap();
+        let first = change_hotkey(&ours, None, "Ctrl+Alt+Shift+F18").unwrap();
+        assert_eq!(
+            first,
+            Some(cari_shell::parse_hotkey("Ctrl+Alt+Shift+F18").unwrap())
+        );
+        assert!(matches!(
+            change_hotkey(&ours, first, "Ctrl+Alt+Shift+F19"),
+            Err(HotkeyRefused::Taken(_))
+        ));
+        assert!(matches!(
+            change_hotkey(&ours, first, "Ctrl+Nope"),
+            Err(HotkeyRefused::Invalid(_))
+        ));
+        // Unchanged text: nothing to register.
+        assert_eq!(
+            change_hotkey(&ours, first, "ctrl+alt+shift+f18").unwrap(),
+            first
+        );
+        // The old one is still ours: the other tray cannot take it.
+        assert!(other.set_hotkey(first.unwrap()).is_err());
+        let text = hotkey_taken(Lang::Ms, "Ctrl+Alt+Shift+F19", &io::Error::other("x"));
+        assert!(text.starts_with("Kekunci pantas Ctrl+Alt+Shift+F19 sudah digunakan"));
     }
 
     #[test]
