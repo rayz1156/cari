@@ -17,6 +17,13 @@ C++ Build Tools). `rust-toolchain.toml` memilihnya secara automatik; rustup
 memasangnya jika belum ada. CRT dipautkan secara statik melalui
 `.cargo/config.toml`.
 
+Binaan memerlukan WinLibs MinGW-w64 (menyediakan `dlltool` dan `as`). Pasang
+sekali, kemudian buka terminal baharu supaya PATH dikemas kini:
+
+```powershell
+winget install BrechtSanders.WinLibs.POSIX.UCRT --scope user
+```
+
 ```powershell
 cargo build --release          # target\release\cari.exe
 cargo test --workspace
@@ -91,6 +98,13 @@ telemetry, no runtime dependencies.
 This machine uses the `x86_64-pc-windows-gnu` toolchain (no Visual Studio C++
 Build Tools). `rust-toolchain.toml` selects it automatically; rustup installs
 it if missing. The CRT is linked statically through `.cargo/config.toml`.
+
+Building needs WinLibs MinGW-w64 (provides `dlltool` and `as`). Install it
+once, then open a new terminal so PATH is updated:
+
+```powershell
+winget install BrechtSanders.WinLibs.POSIX.UCRT --scope user
+```
 
 ```powershell
 cargo build --release          # target\release\cari.exe

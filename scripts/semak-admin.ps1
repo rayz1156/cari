@@ -34,8 +34,8 @@ $exe = Join-Path $repo 'target\release\cari.exe'
 
 Step 'build release'       { cargo build --release 2>&1 | Out-Host }
 Step 'live cari-ntfs'      { cargo test -p cari-ntfs --release --test live -- --ignored --nocapture --test-threads=1 2>&1 | Out-Host }
-Step 'live cari-cli (1)'   { cargo test -p cari-cli --release -- --ignored --nocapture 2>&1 | Out-Host }
-Step 'live cari-cli (2)'   { cargo test -p cari-cli --release -- --ignored --nocapture 2>&1 | Out-Host }
+Step 'live cari-engine (1)' { cargo test -p cari-engine --release -- --ignored --nocapture 2>&1 | Out-Host }
+Step 'live cari-engine (2)' { cargo test -p cari-engine --release -- --ignored --nocapture 2>&1 | Out-Host }
 Step 'e2e VHD'             { & (Join-Path $repo 'scripts\e2e-vhd.ps1') -Exe $exe 2>&1 | Out-Host }
 Step 'indeks-semula'       { & $exe indeks-semula 2>&1 | Out-Host }
 Step 'status'              { & $exe status 2>&1 | Out-Host }

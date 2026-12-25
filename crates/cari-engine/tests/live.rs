@@ -1,6 +1,6 @@
 //! Loading every real volume twice. Run elevated for the fast path:
 //!
-//! `cargo test -p cari-cli --release -- --ignored --nocapture`
+//! `cargo test -p cari-engine --release -- --ignored --nocapture`
 //!
 //! Index files go to `CARI_DATA_DIR` when it is set, else to a folder in
 //! `%TEMP%`, never to the real data folder.
@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cari_cli::load::{LoadedVolume, Mode, load_all_in};
+use cari_engine::load::{LoadedVolume, Mode, load_all_in};
 
 fn data_dir() -> PathBuf {
     let dir = std::env::var_os("CARI_DATA_DIR")
@@ -24,7 +24,7 @@ fn report(label: &str, took: Duration, volumes: &[LoadedVolume], dir: &std::path
     println!("{label}: {took:?}");
     for v in volumes {
         let info = v.index.info();
-        let file = cari_cli::paths::index_path_in(dir, info.serial);
+        let file = cari_engine::paths::index_path_in(dir, info.serial);
         let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         println!(
             "  {}  {:?}  {} entries  {:?}  stale={}  file {:.1} MB  save_error={:?}  warnings={:?}",

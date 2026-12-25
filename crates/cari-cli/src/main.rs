@@ -86,15 +86,15 @@ fn main() {
 mod app {
     use std::time::{Instant, SystemTime};
 
-    use cari_cli::load::{LoadedVolume, load_all};
     use cari_cli::output::{self, Out, err_line, msg};
-    use cari_cli::paths;
     use cari_core::VolumeIndex;
     use cari_core::fuzzy::suggest;
     use cari_core::i18n::{Lang, Msg, t};
     use cari_core::privacy::hidden_subtrees;
     use cari_core::query::{self, Node, Query, Term};
     use cari_core::search::{SearchOptions, SortKey, search as run_search};
+    use cari_engine::load::{LoadedVolume, load_all};
+    use cari_engine::paths;
     use fixedbitset::FixedBitSet;
     use rayon::prelude::*;
 

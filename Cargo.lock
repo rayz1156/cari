@@ -49,15 +49,13 @@ name = "cari-cli"
 version = "0.1.0"
 dependencies = [
  "cari-core",
- "cari-fallback",
- "cari-ntfs",
+ "cari-engine",
  "cari-win",
  "chrono",
  "clap",
  "fixedbitset",
  "rayon",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]
@@ -75,6 +73,18 @@ dependencies = [
  "smallvec",
  "thiserror",
  "windows-sys",
+]
+
+[[package]]
+name = "cari-engine"
+version = "0.1.0"
+dependencies = [
+ "cari-core",
+ "cari-fallback",
+ "cari-ntfs",
+ "cari-win",
+ "rayon",
+ "thiserror",
 ]
 
 [[package]]
