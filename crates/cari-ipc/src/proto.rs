@@ -144,6 +144,10 @@ pub fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T, max: usize) -> io
 /// `InvalidData` before any of the body is read; a short body gives
 /// `UnexpectedEof`; a payload that does not decode as exactly one `T` gives
 /// `InvalidData`.
+///
+/// After any `Err` the stream position is unknown (part of a frame may
+/// have been consumed), so the caller must drop the connection rather
+/// than read another frame from it.
 pub fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R, max: usize) -> io::Result<T> {
     let mut header = [0u8; HEADER];
     r.read_exact(&mut header)?;

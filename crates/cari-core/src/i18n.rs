@@ -1,6 +1,9 @@
 //! Bilingual (Bahasa Melayu / English) user-facing text.
 
 /// Display language.
+///
+/// Variant order is part of the IPC wire format (postcard encodes the
+/// index); bump `cari_ipc::proto::PROTO_VERSION` if it changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Lang {
     Ms,

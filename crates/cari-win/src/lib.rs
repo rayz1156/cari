@@ -34,6 +34,28 @@ pub fn current_user_sid() -> std::io::Result<String> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// The SID of the user that process `pid` runs as, from its token.
+#[cfg(windows)]
+pub fn process_user_sid(pid: u32) -> std::io::Result<String> {
+    sys::process_user_sid(pid)
+}
+
+#[cfg(not(windows))]
+pub fn process_user_sid(_pid: u32) -> std::io::Result<String> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// The full Win32 path of the executable of process `pid`.
+#[cfg(windows)]
+pub fn process_image_path(pid: u32) -> std::io::Result<std::path::PathBuf> {
+    sys::process_image_path(pid)
+}
+
+#[cfg(not(windows))]
+pub fn process_image_path(_pid: u32) -> std::io::Result<std::path::PathBuf> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// `(SID, profile folder)` of every profile Windows knows of, and whether the
 /// registry was enumerated in full. A folder that cannot be read is empty; a
 /// folder with 8.3 names is listed in both forms.
@@ -381,7 +403,10 @@ mod sys {
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
         RegOpenKeyExW,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
 
     const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
@@ -391,14 +416,71 @@ mod sys {
     impl Token {
         /// The token of this process, open for queries.
         fn current() -> io::Result<Token> {
-            let mut raw: HANDLE = std::ptr::null_mut();
             // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
-            // closing; `raw` is a valid out pointer.
-            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+            // closing and stays valid for the whole call.
+            unsafe { Token::of(GetCurrentProcess()) }
+        }
+
+        /// The token of `process`, open for queries.
+        ///
+        /// # Safety
+        /// `process` must be a valid process handle for the whole call.
+        unsafe fn of(process: HANDLE) -> io::Result<Token> {
+            let mut raw: HANDLE = std::ptr::null_mut();
+            // SAFETY: the caller guarantees `process`; `raw` is a valid out
+            // pointer.
+            if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Token(raw))
         }
+    }
+
+    /// Another process, open for limited queries; closed on every path.
+    struct Process(HANDLE);
+
+    impl Process {
+        fn open(pid: u32) -> io::Result<Process> {
+            // SAFETY: plain call; a failure returns null.
+            let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Process(raw))
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful OpenProcess and is
+            // closed exactly once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub(crate) fn process_user_sid(pid: u32) -> io::Result<String> {
+        let process = Process::open(pid)?;
+        // SAFETY: `process` holds an open process handle until it drops.
+        let token = unsafe { Token::of(process.0) }?;
+        token_sid(&token)
+    }
+
+    pub(crate) fn process_image_path(pid: u32) -> io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let process = Process::open(pid)?;
+        // Win32 paths can exceed MAX_PATH; 32 Ki units is the hard limit.
+        let mut buf = vec![0u16; 32 * 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `len` is the capacity of `buf`; on success it is set to the
+        // characters written, without the NUL.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(std::ffi::OsString::from_wide(&buf[..len as usize]).into())
     }
 
     impl Drop for Token {
@@ -430,7 +512,11 @@ mod sys {
     }
 
     pub(crate) fn token_user_sid() -> io::Result<String> {
-        let token = Token::current()?;
+        token_sid(&Token::current()?)
+    }
+
+    /// The user SID of `token`.
+    fn token_sid(token: &Token) -> io::Result<String> {
         let mut size = 0u32;
         // SAFETY: a null buffer of length 0 only asks for the size.
         unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut size) };
@@ -597,6 +683,27 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn own_process_sid_and_image() {
+        let pid = std::process::id();
+        assert_eq!(process_user_sid(pid).unwrap(), current_user_sid().unwrap());
+        let exe = std::env::current_exe().unwrap();
+        let image = process_image_path(pid).unwrap();
+        assert_eq!(
+            image.to_string_lossy().to_lowercase(),
+            exe.to_string_lossy().to_lowercase()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_process_is_an_error() {
+        // Process ids are multiples of 4, so this one never exists.
+        assert!(process_user_sid(3).is_err());
+        assert!(process_image_path(3).is_err());
+    }
 
     const ME: &str = "S-1-5-21-1-2-3-1001";
     const OTHER: &str = "S-1-5-21-1-2-3-1002";

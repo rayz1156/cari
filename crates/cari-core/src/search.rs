@@ -17,6 +17,8 @@ use crate::query::{Cmp, EntryKind, Node, Query, Term, TimeRange};
 /// Slots per work item; `cancel` is checked once per chunk.
 const CHUNK: u32 = 64 * 1024;
 
+/// Variant order is part of the IPC wire format (postcard encodes the
+/// index); bump `cari_ipc::proto::PROTO_VERSION` if it changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SortKey {
     Name,
