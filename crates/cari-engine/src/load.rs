@@ -95,6 +95,9 @@ struct Ctl<'a> {
     cancel: &'a AtomicBool,
     /// Write the index file (a live rescan saves after its swap instead).
     save: bool,
+    /// Another folder whose index files may be read, never written: the
+    /// newer of the two saved indexes is used on the slow path.
+    also_read: Option<&'a Path>,
 }
 
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -103,6 +106,7 @@ impl Ctl<'_> {
     const PLAIN: Ctl<'static> = Ctl {
         cancel: &NEVER,
         save: true,
+        also_read: None,
     };
 
     fn cancelled(&self) -> bool {
@@ -321,7 +325,43 @@ pub fn load_all_at(
     cancel: &AtomicBool,
     save: bool,
 ) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
-    let ctl = Ctl { cancel, save };
+    load_all_ctl(
+        data_dir,
+        force_rescan,
+        Ctl {
+            cancel,
+            save,
+            also_read: None,
+        },
+    )
+}
+
+/// [`load_all`] with index files in `data_dir` that also reads those in
+/// `also_read` (never writing there): where a volume is loaded from its
+/// saved index as it is (slow mode), the newer of the two files is used.
+/// The unelevated command line passes the elevated indexer's folder, whose
+/// files it may read, while that indexer is not running.
+pub fn load_all_also_reading(
+    data_dir: &Path,
+    also_read: &Path,
+    force_rescan: bool,
+) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
+    load_all_ctl(
+        data_dir,
+        force_rescan,
+        Ctl {
+            cancel: &NEVER,
+            save: true,
+            also_read: Some(also_read),
+        },
+    )
+}
+
+fn load_all_ctl(
+    data_dir: &Path,
+    force_rescan: bool,
+    ctl: Ctl,
+) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
     match std::env::var_os(ROOTS_ENV) {
         Some(env) => load_roots_ctl(data_dir, &roots_from(&env), force_rescan, ctl),
         None => match list_volumes() {
@@ -376,7 +416,11 @@ pub fn load_root_with(
     cancel: &AtomicBool,
     save: bool,
 ) -> Result<LoadedVolume, LoadError> {
-    let ctl = Ctl { cancel, save };
+    let ctl = Ctl {
+        cancel,
+        save,
+        also_read: None,
+    };
     if std::env::var_os(ROOTS_ENV).is_none()
         && let Some(desc) = mounted(root)
     {
@@ -764,11 +808,7 @@ fn load_slow_ctl(
     walk: &dyn Fn() -> io::Result<Vec<RawEntry>>,
     ctl: Ctl,
 ) -> Result<LoadedVolume, LoadError> {
-    // The file is named after the serial; the root must match too, or its
-    // paths would point at another drive letter.
-    let saved = persist::load(path)
-        .ok()
-        .filter(|ix| ix.info().serial == info.serial && ix.info().root == info.root);
+    let saved = saved_index(&info, path, ctl.also_read);
     let stale = |index, warnings| LoadedVolume {
         index,
         mode: Mode::Slow,
@@ -801,6 +841,26 @@ fn load_slow_ctl(
         stale: false,
         save_error,
         warnings: Vec::new(),
+    })
+}
+
+/// The saved index of the volume `info` describes: the file at `path`, or
+/// the file of the same name in `also_read`, the newer first. The file is
+/// named after the serial; the root must match too, or its paths would
+/// point at another drive letter. A file that does not load or match gives
+/// way to the other.
+fn saved_index(info: &VolumeInfo, path: &Path, also_read: Option<&Path>) -> Option<VolumeIndex> {
+    let mut files = vec![path.to_path_buf()];
+    if let (Some(dir), Some(name)) = (also_read, path.file_name()) {
+        files.push(dir.join(name));
+    }
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    // Newest first; a file whose time is unknown last.
+    files.sort_by_key(|p| std::cmp::Reverse(modified(p)));
+    files.iter().find_map(|p| {
+        persist::load(p)
+            .ok()
+            .filter(|ix| ix.info().serial == info.serial && ix.info().root == info.root)
     })
 }
 
@@ -1365,6 +1425,7 @@ mod tests {
         let ctl = Ctl {
             cancel: &cancel,
             save: true,
+            also_read: None,
         };
         let r = load_slow_ctl(
             walked_info(),
@@ -1386,6 +1447,7 @@ mod tests {
         let ctl = Ctl {
             cancel: &NEVER,
             save: false,
+            also_read: None,
         };
         let v = load_slow_ctl(walked_info(), &t.index(), true, &|| Ok(walked()), ctl).unwrap();
         assert!(searchable(&v.index, 2));
@@ -1442,6 +1504,67 @@ mod tests {
         });
         assert!(matches!(r, Err(LoadError::RootUnreadable(_))));
         assert!(!t.index().exists());
+    }
+
+    /// A slow load that also reads the index files in `other`.
+    fn slow_also_reading(
+        path: &Path,
+        other: &Path,
+        walk: &dyn Fn() -> io::Result<Vec<RawEntry>>,
+    ) -> Result<LoadedVolume, LoadError> {
+        let ctl = Ctl {
+            cancel: &NEVER,
+            save: true,
+            also_read: Some(other),
+        };
+        load_slow_ctl(walked_info(), path, false, walk, ctl)
+    }
+
+    /// Saves an index holding `base_entries` plus file `frn` named `name`.
+    fn save_index_with(path: &Path, frn: u64, name: &str) {
+        let mut entries = base_entries();
+        entries.push(raw(frn, 30, name, false, 1));
+        persist::save(&VolumeIndex::build(ntfs_info(), entries), path).unwrap();
+    }
+
+    #[test]
+    fn the_newer_of_the_two_saved_indexes_is_used() {
+        let own = Temp::new("slow-also-own");
+        let other = Temp::new("slow-also-other");
+        save_index_with(&own.index(), 50, "milik-sendiri.txt");
+        std::thread::sleep(Duration::from_millis(50));
+        save_index_with(&other.index(), 60, "milik-pengindeks.txt");
+
+        let v = slow_also_reading(&own.index(), &other.0, &no_walk).unwrap();
+        assert!(v.stale);
+        assert!(searchable(&v.index, 60) && !searchable(&v.index, 50));
+
+        // Now the own file is the newer one.
+        std::thread::sleep(Duration::from_millis(50));
+        save_index_with(&own.index(), 50, "milik-sendiri.txt");
+        let v = slow_also_reading(&own.index(), &other.0, &no_walk).unwrap();
+        assert!(searchable(&v.index, 50) && !searchable(&v.index, 60));
+        // Reading never writes the other folder's file.
+        assert!(persist::load(&other.index()).is_ok());
+    }
+
+    #[test]
+    fn an_unusable_newer_index_falls_back_to_the_older() {
+        let own = Temp::new("slow-also-bad-own");
+        let other = Temp::new("slow-also-bad-other");
+        save_index_with(&own.index(), 50, "milik-sendiri.txt");
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(other.index(), b"not an index").unwrap();
+
+        let v = slow_also_reading(&own.index(), &other.0, &no_walk).unwrap();
+        assert!(searchable(&v.index, 50));
+
+        // Only the other folder has one: it is used, and nothing is walked.
+        let empty = Temp::new("slow-also-none");
+        save_index_with(&other.index(), 60, "milik-pengindeks.txt");
+        let v = slow_also_reading(&empty.index(), &other.0, &no_walk).unwrap();
+        assert!(v.stale && searchable(&v.index, 60));
+        assert!(!empty.index().exists());
     }
 
     #[test]

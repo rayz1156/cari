@@ -204,6 +204,7 @@ $savedEnv = @{
     CARI_DATA_DIR = $env:CARI_DATA_DIR
     CARI_ROOTS    = $env:CARI_ROOTS
     CARI_LANG     = $env:CARI_LANG
+    CARI_PIPE     = $env:CARI_PIPE
 }
 $setupFailed = $false
 
@@ -240,6 +241,9 @@ try {
     $env:CARI_DATA_DIR = $dataDir
     $env:CARI_LANG = 'en'
     Remove-Item Env:\CARI_ROOTS -ErrorAction SilentlyContinue
+    # A pipe no indexer listens on: the commands load the volumes here and
+    # never ask a real indexer that may be running.
+    $env:CARI_PIPE = 'cari-e2e-none-' + [guid]::NewGuid().ToString('N')
 
     # ------------------------------------------------------------ populate
     Write-Host 'Mengisi volum / populating the volume...'

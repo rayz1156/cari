@@ -11,8 +11,8 @@ pub enum Lang {
 }
 
 /// Message identifiers. Templates may contain placeholders in braces (`{pos}`,
-/// `{detail}`, `{n}`, `{total}`, `{ms}`, `{root}`, `{age}`), which the caller
-/// substitutes.
+/// `{detail}`, `{n}`, `{total}`, `{ms}`, `{root}`, `{roots}`, `{age}`,
+/// `{mode}`), which the caller substitutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg {
     ErrUnclosedQuote,
@@ -24,7 +24,8 @@ pub enum Msg {
     ErrTooComplex,
     /// Search summary: `{n}` shown, `{total}` matched, `{ms}` milliseconds.
     Summary,
-    /// Appended to [`Msg::Summary`] when a volume's index may be out of date.
+    /// Appended to [`Msg::Summary`] when some volume's index may be out of
+    /// date: `{roots}` names those volumes.
     SummaryStale,
     /// Heading of the suggestions after a search that found nothing.
     DidYouMean,
@@ -59,6 +60,13 @@ pub enum Msg {
     WarnUnknownUser,
     /// Placeholder text of the search window's search box.
     UiSearchHint,
+    /// First line of `status` when the indexer answered: `{mode}` is
+    /// [`Msg::ModeFast`] or [`Msg::ModeSlow`].
+    IndexerRunning,
+    /// First line of `status` when no indexer answered.
+    IndexerNotRunning,
+    /// `indeks-semula` handed to the running indexer.
+    ReindexStarted,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -92,8 +100,8 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::Ms, Msg::Summary) => "{n} daripada {total} hasil ({ms} ms)",
         (Lang::En, Msg::Summary) => "{n} of {total} results ({ms} ms)",
-        (Lang::Ms, Msg::SummaryStale) => " · mod perlahan, hasil mungkin lapuk",
-        (Lang::En, Msg::SummaryStale) => " · slow mode, results may be stale",
+        (Lang::Ms, Msg::SummaryStale) => " · {roots} mungkin lapuk",
+        (Lang::En, Msg::SummaryStale) => " · {roots} may be stale",
         (Lang::Ms, Msg::DidYouMean) => "Mungkin maksud anda:",
         (Lang::En, Msg::DidYouMean) => "Did you mean:",
         (Lang::Ms, Msg::ModeFast) => "laju",
@@ -142,5 +150,15 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::Ms, Msg::UiSearchHint) => "Cari fail dan folder",
         (Lang::En, Msg::UiSearchHint) => "Search files and folders",
+        (Lang::Ms, Msg::IndexerRunning) => "pengindeks: berjalan ({mode})",
+        (Lang::En, Msg::IndexerRunning) => "indexer: running ({mode})",
+        (Lang::Ms, Msg::IndexerNotRunning) => "pengindeks: tidak berjalan",
+        (Lang::En, Msg::IndexerNotRunning) => "indexer: not running",
+        (Lang::Ms, Msg::ReindexStarted) => {
+            "Pengindeks sedang membina semula indeks di latar; jalankan status untuk melihat kemajuannya"
+        }
+        (Lang::En, Msg::ReindexStarted) => {
+            "The indexer is rebuilding the index in the background; run status to follow it"
+        }
     }
 }

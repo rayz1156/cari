@@ -1,14 +1,17 @@
 //! The `cari` binary end to end, on a temporary folder tree.
 //!
 //! `CARI_ROOTS` replaces the machine's volumes with the given folders (walked,
-//! slow mode) and `CARI_DATA_DIR` keeps index files out of the real data
-//! folder, so no test touches a real volume or `%LOCALAPPDATA%`.
+//! slow mode), `CARI_DATA_DIR` keeps index files out of the real data
+//! folder and `CARI_PIPE` gives each test a pipe of its own, so no test
+//! touches a real volume, `%LOCALAPPDATA%` or a real indexer. Tests that
+//! want an indexer start `cari --indexer` with the same variables.
 #![cfg(windows)]
 
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// A unique temp directory, removed on drop.
 struct Temp(PathBuf);
@@ -28,10 +31,12 @@ impl Drop for Temp {
     }
 }
 
-/// A fixture tree (`root`) and an empty data folder (`data`).
+/// A fixture tree (`root`), an empty data folder (`data`) and a pipe name
+/// of its own.
 struct Fixture {
     root: Temp,
     data: Temp,
+    pipe: String,
 }
 
 const LAPORAN: [&str; 4] = [
@@ -57,7 +62,8 @@ impl Fixture {
         ] {
             std::fs::write(dir.join(name), b"isi").unwrap();
         }
-        Fixture { root, data }
+        let pipe = format!(r"\\.\pipe\cari-cli-test-{}-{tag}", std::process::id());
+        Fixture { root, data, pipe }
     }
 
     fn command(&self, lang: &str, args: &[&str]) -> Command {
@@ -65,12 +71,60 @@ impl Fixture {
         c.args(args)
             .env("CARI_ROOTS", &self.root.0)
             .env("CARI_DATA_DIR", &self.data.0)
+            .env("CARI_PIPE", &self.pipe)
             .env("CARI_LANG", lang);
         c
     }
 
     fn run(&self, lang: &str, args: &[&str]) -> Output {
         self.command(lang, args).output().unwrap()
+    }
+
+    /// The root as the index records it: the folder with a backslash.
+    fn root_name(&self) -> String {
+        format!("{}\\", self.root.0.display())
+    }
+
+    /// Starts `cari --indexer` on this fixture's pipe, folders and data,
+    /// and waits until it answers.
+    fn start_indexer(&self) -> Indexer {
+        let child = self
+            .command("en", &["--indexer"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ix = Indexer(child);
+        let started = Instant::now();
+        loop {
+            let o = self.run("en", &["status"]);
+            if stdout(&o).starts_with("indexer: running") {
+                return ix;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the indexer never answered: {}",
+                stdout(&o)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A running indexer, killed on drop.
+struct Indexer(Child);
+
+impl Indexer {
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for Indexer {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -142,7 +196,7 @@ fn plain_output_is_one_path_per_line_with_a_summary() {
     assert_eq!(lines, [root_str(&f.root.0.join("nota.txt"))]);
     let err = stderr(&o);
     assert!(err.contains("1 of 1 results"), "{err}");
-    assert!(!err.contains("slow mode"), "{err}");
+    assert!(!err.contains("may be stale"), "{err}");
 
     let o = f.run("ms", &["cari", "nota"]);
     assert!(stderr(&o).contains("1 daripada 1 hasil"), "{}", stderr(&o));
@@ -154,17 +208,12 @@ fn second_run_uses_the_saved_index_and_says_it_may_be_stale() {
     assert_eq!(f.run("en", &["cari", "nota"]).status.code(), Some(0));
     let o = f.run("en", &["cari", "nota"]);
     assert_eq!(o.status.code(), Some(0));
-    assert!(
-        stderr(&o).contains("slow mode, results may be stale"),
-        "{}",
-        stderr(&o)
-    );
+    // The note names the stale volume.
+    let note = format!(" · {} may be stale", f.root_name());
+    assert!(stderr(&o).trim_end().ends_with(&note), "{}", stderr(&o));
     let o = f.run("ms", &["cari", "nota"]);
-    assert!(
-        stderr(&o).contains("mod perlahan, hasil mungkin lapuk"),
-        "{}",
-        stderr(&o)
-    );
+    let note = format!(" · {} mungkin lapuk", f.root_name());
+    assert!(stderr(&o).trim_end().ends_with(&note), "{}", stderr(&o));
     let o = f.run("en", &["cari", "nota", "--json"]);
     assert_eq!(json_lines(&o)[0]["stale"], true);
 }
@@ -244,9 +293,16 @@ fn status_lists_the_root() {
     let o = f.run("en", &["status"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let out = stdout(&o);
+    assert_eq!(out.lines().next(), Some("indexer: not running"), "{out}");
     assert!(out.contains(&root_str(&f.root.0)), "{out}");
     assert!(out.contains("slow"), "{out}");
     let o = f.run("ms", &["status"]);
+    assert_eq!(
+        stdout(&o).lines().next(),
+        Some("pengindeks: tidak berjalan"),
+        "{}",
+        stdout(&o)
+    );
     assert!(stdout(&o).contains("perlahan"), "{}", stdout(&o));
     // The index file exists now, and the saved index is stale.
     assert!(stdout(&o).contains("lapuk"), "{}", stdout(&o));
@@ -372,4 +428,148 @@ fn system_files_are_suggested_only_with_sistem() {
     assert!(stderr(&o).contains("  failsistem.txt"), "{}", stderr(&o));
     let o = f.run("en", &["cari", "failsistem", "--system"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
+
+// ------------------------------------------------------------ with an indexer
+
+#[test]
+fn cli_uses_indexer_when_running() {
+    let f = Fixture::new("ix-uses");
+    let _ix = f.start_indexer();
+
+    let o = f.run("en", &["status"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let out = stdout(&o);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("indexer: running ("), "{out}");
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[1].starts_with(&f.root_name()), "{out}");
+    assert!(lines[1].contains(" entries  slow  current"), "{out}");
+    let o = f.run("ms", &["status"]);
+    assert!(
+        stdout(&o).starts_with("pengindeks: berjalan ("),
+        "{}",
+        stdout(&o)
+    );
+
+    let o = f.run("en", &["cari", "laporan"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o).lines().count(), 4, "{}", stdout(&o));
+    assert!(stderr(&o).contains("4 of 4 results"), "{}", stderr(&o));
+
+    // Errors, no hits and suggestions as without an indexer.
+    let o = f.run("en", &["cari", "\"abc"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("Unclosed quote"), "{}", stderr(&o));
+    let o = f.run("ms", &["cari", "laporam"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("  laporan.docx"), "{}", stderr(&o));
+
+    // `indeks-semula` is handed to the indexer, which keeps answering.
+    let o = f.run("en", &["indeks-semula"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stdout(&o).starts_with("indexer: running ("),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stderr(&o).contains("rebuilding"), "{}", stderr(&o));
+    let o = f.run("en", &["cari", "nota"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
+
+#[test]
+fn cli_sees_new_file_via_indexer_without_reindex() {
+    let f = Fixture::new("ix-new");
+    let _ix = f.start_indexer();
+    std::fs::write(f.root.0.join("baharu-sekali.txt"), b"x").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let o = f.run("en", &["cari", "baharu-sekali"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o).trim_end(),
+        root_str(&f.root.0.join("baharu-sekali.txt"))
+    );
+    // Kept current: no stale note.
+    assert!(!stderr(&o).contains("may be stale"), "{}", stderr(&o));
+}
+
+#[test]
+fn cli_falls_back_when_indexer_killed() {
+    let f = Fixture::new("ix-killed");
+    let mut ix = f.start_indexer();
+    assert_eq!(f.run("en", &["cari", "laporan"]).status.code(), Some(0));
+    ix.kill();
+
+    let started = Instant::now();
+    let o = f.run("en", &["cari", "laporan"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(stdout(&o).lines().count(), 4, "{}", stdout(&o));
+    // Loaded here, from the index file the indexer saved: stale.
+    let note = format!("{} may be stale", f.root_name());
+    assert!(stderr(&o).contains(&note), "{}", stderr(&o));
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let o = f.run("en", &["status"]);
+    assert_eq!(
+        stdout(&o).lines().next(),
+        Some("indexer: not running"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn json_identical_between_paths() {
+    let f = Fixture::new("ix-json");
+    let args = ["cari", "laporan", "--json", "--sort", "path"];
+    let via_indexer = {
+        let _ix = f.start_indexer();
+        let o = f.run("en", &args);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        o
+    };
+    // Loaded here: no indexer, and an empty data folder of its own, so the
+    // folder is walked afresh (not stale) as the indexer's was.
+    let data = Temp::new("ix-json-local-data");
+    let mut c = f.command("en", &args);
+    c.env("CARI_DATA_DIR", &data.0)
+        .env("CARI_PIPE", format!("{}-none", f.pipe));
+    let local = c.output().unwrap();
+    assert_eq!(local.status.code(), Some(0), "{}", stderr(&local));
+
+    assert_eq!(json_lines(&via_indexer).len(), 4);
+    // Byte for byte, in the same order.
+    assert_eq!(stdout(&via_indexer), stdout(&local));
+}
+
+#[test]
+fn limit_pages_through_results() {
+    let f = Fixture::new("ix-limit");
+    let many = f.root.0.join("banyak");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..25_000 {
+        std::fs::write(many.join(format!("berkas-{i:05}.txt")), b"").unwrap();
+    }
+    let _ix = f.start_indexer();
+
+    let o = f.run("en", &["cari", "berkas-", "--limit", "0"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let lines: Vec<String> = stdout(&o).lines().map(str::to_string).collect();
+    assert_eq!(lines.len(), 25_000);
+    assert_eq!(lines.iter().collect::<BTreeSet<_>>().len(), 25_000);
+    assert!(
+        stderr(&o).contains("25000 of 25000 results"),
+        "{}",
+        stderr(&o)
+    );
+
+    let o = f.run("en", &["cari", "berkas-", "--limit", "12345", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let names: Vec<String> = json_lines(&o)
+        .iter()
+        .map(|v| v["name"].as_str().unwrap().to_string())
+        .collect();
+    let want: Vec<String> = (0..12_345).map(|i| format!("berkas-{i:05}.txt")).collect();
+    assert_eq!(names, want);
 }

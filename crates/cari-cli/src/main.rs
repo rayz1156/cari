@@ -2,6 +2,12 @@
 //! indexer (see `indexer.rs`); with a subcommand, search every volume, show
 //! the index status, or rebuild it.
 //!
+//! The commands ask the running indexer first (`remote.rs`). When none
+//! answers, or it stops answering, they load the volumes here as Plan 1
+//! did; they never start an indexer (no UAC, spec §7.11-3). Both ways print
+//! the same lines, NDJSON, summary and exit codes; only `status` says which
+//! was used, on its first line.
+//!
 //! Exit codes: 0 = results (or the command succeeded), 1 = no results,
 //! 2 = error. A volume that fails to load is reported on stderr but is not an
 //! error while at least one volume loaded.
@@ -137,17 +143,20 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
-    use std::time::{Instant, SystemTime};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant, SystemTime};
 
     use cari_cli::output::{self, Out, err_line, msg};
+    use cari_cli::remote::{Failure, Remote};
     use cari_core::VolumeIndex;
     use cari_core::fuzzy::{suggest, suggestion_term};
     use cari_core::i18n::{Lang, Msg, t};
     use cari_core::privacy::hidden_subtrees;
-    use cari_core::query;
+    use cari_core::query::{self, Query};
     use cari_core::search::{SearchOptions, SortKey, search as run_search};
-    use cari_engine::load::{LoadedVolume, load_all_at};
+    use cari_engine::load::{self, LoadedVolume};
     use cari_engine::paths;
+    use cari_ipc::proto::{SearchReq, VolumeStatus};
     use fixedbitset::FixedBitSet;
     use rayon::prelude::*;
 
@@ -160,8 +169,12 @@ mod app {
     /// Most "did you mean" names shown.
     const MAX_SUGGESTIONS: usize = 5;
 
-    /// `cari cari`. The query is parsed before loading, so a mistake in it
-    /// is reported at once.
+    type StdoutOut = Out<std::io::StdoutLock<'static>>;
+
+    /// `cari cari`. The query is parsed first, so a mistake in it is
+    /// reported at once. Then the indexer is asked; if it is not running,
+    /// or stops answering part way, the volumes are loaded here and the
+    /// rows already printed are not printed again.
     pub fn search(lang: Lang, args: &SearchArgs) -> u8 {
         let text = args.query.join(" ");
         let q = match query::parse(&text, chrono::Local::now()) {
@@ -171,7 +184,111 @@ mod app {
                 return ERROR;
             }
         };
-        let Some(volumes) = load(lang, false) else {
+        let mut out = Out::new(std::io::stdout().lock());
+        let mut written = 0usize;
+        let failure = match Remote::connect() {
+            Ok(mut remote) => {
+                match search_remote(lang, args, &text, &mut remote, &mut out, &mut written) {
+                    Ok(code) => return code,
+                    Err(f) => f,
+                }
+            }
+            Err(f) => f,
+        };
+        match failure {
+            Failure::Indexer(_) => search_local(lang, args, &q, &mut out, written),
+            Failure::Server(m) => {
+                let _ = out.flush();
+                err_line(&m);
+                ERROR
+            }
+            Failure::Output(e) => output_error(lang, &e),
+        }
+    }
+
+    fn output_error(lang: Lang, e: &std::io::Error) -> u8 {
+        err_line(&msg(lang, Msg::ErrOutput, &[("detail", &e.to_string())]));
+        ERROR
+    }
+
+    fn sort_key(s: Sort) -> SortKey {
+        match s {
+            Sort::Name => SortKey::Name,
+            Sort::Path => SortKey::Path,
+            Sort::Size => SortKey::Size,
+            Sort::Modified => SortKey::Modified,
+        }
+    }
+
+    /// `cari cari` answered by the indexer. `written` counts the rows
+    /// printed, also when this fails.
+    fn search_remote(
+        lang: Lang,
+        args: &SearchArgs,
+        text: &str,
+        remote: &mut Remote,
+        out: &mut StdoutOut,
+        written: &mut usize,
+    ) -> Result<u8, Failure> {
+        let req = SearchReq {
+            seq: 0,
+            query: text.to_string(),
+            page: 0,
+            sort: sort_key(args.sort),
+            descending: args.desc,
+            show_all: args.all,
+            show_system: args.system,
+            lang,
+        };
+        let found = remote.search(req, args.limit, &mut |row| {
+            let line = if args.json {
+                output::json_row(row)
+            } else {
+                row.path.clone()
+            };
+            out.line(&line)?;
+            *written += 1;
+            Ok(!out.is_closed())
+        })?;
+        out.flush().map_err(Failure::Output)?;
+        let total = usize::try_from(found.total).unwrap_or(usize::MAX);
+        if !args.json {
+            // Which volumes are stale, only when some is.
+            let stale_roots: Vec<String> = if found.stale {
+                remote
+                    .status()
+                    .map(|vols| {
+                        vols.into_iter()
+                            .filter(|v| v.stale)
+                            .map(|v| v.root)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let took = Duration::from_millis(u64::from(found.elapsed_ms));
+            err_line(&output::summary(lang, *written, total, took, &stale_roots));
+            if total == 0 {
+                for line in output::suggestions(lang, &found.suggestions) {
+                    err_line(&line);
+                }
+            }
+        }
+        Ok(if total > 0 { HITS } else { NO_HITS })
+    }
+
+    /// `cari cari` over volumes loaded here. The first `skip` rows were
+    /// already printed (by the indexer, before it stopped answering).
+    fn search_local(
+        lang: Lang,
+        args: &SearchArgs,
+        q: &Query,
+        out: &mut StdoutOut,
+        skip: usize,
+    ) -> u8 {
+        let Some((volumes, _)) = load_here(lang, false) else {
+            let _ = out.flush();
             return ERROR;
         };
         let hidden = if args.all {
@@ -187,25 +304,20 @@ mod app {
             } else {
                 args.limit
             },
-            sort: match args.sort {
-                Sort::Name => SortKey::Name,
-                Sort::Path => SortKey::Path,
-                Sort::Size => SortKey::Size,
-                Sort::Modified => SortKey::Modified,
-            },
+            sort: sort_key(args.sort),
             descending: args.desc,
             show_system: args.system,
             hidden: hidden_refs.clone(),
             cancel: None,
         };
         let started = Instant::now();
-        let result = run_search(&indexes, &q, &opts);
+        let result = run_search(&indexes, q, &opts);
         let took = started.elapsed();
 
-        let mut out = Out::new(std::io::stdout().lock());
         let written = result
             .hits
             .iter()
+            .skip(skip)
             .try_for_each(|h| {
                 let v = &volumes[usize::from(h.vol)];
                 let line = if args.json {
@@ -217,21 +329,24 @@ mod app {
             })
             .and_then(|()| out.flush());
         if let Err(e) = written {
-            err_line(&msg(lang, Msg::ErrOutput, &[("detail", &e.to_string())]));
-            return ERROR;
+            return output_error(lang, &e);
         }
 
         if !args.json {
-            let stale = volumes.iter().any(|v| v.stale);
+            let stale_roots: Vec<String> = volumes
+                .iter()
+                .filter(|v| v.stale)
+                .map(|v| v.index.info().root.clone())
+                .collect();
             err_line(&output::summary(
                 lang,
                 result.hits.len(),
                 result.total,
                 took,
-                stale,
+                &stale_roots,
             ));
             if result.total == 0
-                && let Some(term) = suggestion_term(&q)
+                && let Some(term) = suggestion_term(q)
             {
                 let names = suggest(&indexes, &term, MAX_SUGGESTIONS, &hidden_refs, args.system);
                 for line in output::suggestions(lang, &names) {
@@ -242,38 +357,107 @@ mod app {
         if result.total > 0 { HITS } else { NO_HITS }
     }
 
-    /// `status`, or `indeks-semula` when `rescan`: one line per volume.
+    /// `status`, or `indeks-semula` when `rescan`: whether the indexer
+    /// runs, then one line per volume.
     pub fn status(lang: Lang, rescan: bool) -> u8 {
-        let Some(volumes) = load(lang, rescan) else {
+        let failure = match Remote::connect() {
+            Ok(mut remote) => match status_remote(lang, rescan, &mut remote) {
+                Ok(code) => return code,
+                Err(f) => f,
+            },
+            Err(f) => f,
+        };
+        match failure {
+            Failure::Indexer(_) => status_local(lang, rescan),
+            Failure::Server(m) => {
+                err_line(&m);
+                ERROR
+            }
+            Failure::Output(e) => output_error(lang, &e),
+        }
+    }
+
+    /// `status` answered by the indexer; `rescan` hands it a reindex,
+    /// which runs in the background.
+    fn status_remote(lang: Lang, rescan: bool, remote: &mut Remote) -> Result<u8, Failure> {
+        if rescan {
+            remote.reindex()?;
+        }
+        let volumes = remote.status()?;
+        for v in &volumes {
+            for w in &v.warnings {
+                err_line(&msg(
+                    lang,
+                    Msg::Warning,
+                    &[("root", &v.root), ("detail", w)],
+                ));
+            }
+        }
+        let code = print_status(lang, Some(remote.elevated()), &volumes);
+        if rescan && code == HITS {
+            err_line(t(lang, Msg::ReindexStarted));
+        }
+        Ok(code)
+    }
+
+    /// `status` over volumes loaded here (`rescan`: walked or scanned
+    /// again).
+    fn status_local(lang: Lang, rescan: bool) -> u8 {
+        let Some((volumes, dirs)) = load_here(lang, rescan) else {
             return ERROR;
         };
-        let dir = paths::data_dir().ok();
-        let mut out = Out::new(std::io::stdout().lock());
-        let written = volumes
+        let statuses: Vec<VolumeStatus> = volumes
             .iter()
-            .try_for_each(|v| {
-                let age = dir.as_deref().and_then(|d| {
-                    let file = paths::index_path_in(d, v.index.info().serial);
-                    let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
-                    Some(
-                        SystemTime::now()
-                            .duration_since(modified)
-                            .unwrap_or_default(),
-                    )
-                });
-                out.line(&output::status_line(lang, v, age))
+            .map(|v| output::volume_status(v, index_age(&dirs, v.index.info().serial)))
+            .collect();
+        print_status(lang, None, &statuses)
+    }
+
+    /// The indexer line and one line per volume; `running` as for
+    /// [`output::indexer_line`].
+    fn print_status(lang: Lang, running: Option<bool>, volumes: &[VolumeStatus]) -> u8 {
+        let mut out = Out::new(std::io::stdout().lock());
+        let written = out
+            .line(&output::indexer_line(lang, running))
+            .and_then(|()| {
+                volumes
+                    .iter()
+                    .try_for_each(|v| out.line(&output::status_line(lang, v)))
             })
             .and_then(|()| out.flush());
         if let Err(e) = written {
-            err_line(&msg(lang, Msg::ErrOutput, &[("detail", &e.to_string())]));
+            return output_error(lang, &e);
+        }
+        if volumes.is_empty() {
+            err_line(t(lang, Msg::ErrNoVolumes));
             return ERROR;
         }
         HITS
     }
 
-    /// Loads every volume and reports problems on stderr. `None` (after an
-    /// error message) when no volume loaded.
-    fn load(lang: Lang, rescan: bool) -> Option<Vec<LoadedVolume>> {
+    /// Age of the newest index file of volume `serial` in `dirs`; `None`
+    /// when there is none.
+    fn index_age(dirs: &[PathBuf], serial: u32) -> Option<Duration> {
+        dirs.iter()
+            .filter_map(|d| {
+                std::fs::metadata(paths::index_path_in(d, serial))
+                    .and_then(|m| m.modified())
+                    .ok()
+            })
+            .max()
+            .map(|newest| SystemTime::now().duration_since(newest).unwrap_or_default())
+    }
+
+    /// Loads every volume here and reports problems on stderr. Returns the
+    /// volumes and the folders whose index files may have been read; `None`
+    /// (after an error message) when no volume loaded.
+    ///
+    /// Elevated, the index files are the protected ones the elevated
+    /// indexer uses; the folder is held while they are written. Not
+    /// elevated, they are the data folder's, and the elevated indexer's
+    /// (which the user may read, not write) are read too: the newer file
+    /// of a volume loaded as saved is used.
+    fn load_here(lang: Lang, rescan: bool) -> Option<(Vec<LoadedVolume>, Vec<PathBuf>)> {
         // The settings' exclusions apply here too. An unusable settings
         // file means the defaults; the indexer logs why.
         let dir = match paths::data_dir() {
@@ -283,13 +467,11 @@ mod app {
                 return None;
             }
         };
-        let _ = cari_engine::load::apply_settings(&dir);
-        // Elevated, the index files are the protected ones the elevated
-        // indexer uses; the folder is held while they are written.
-        let protected = if cari_win::is_elevated() {
+        let _ = load::apply_settings(&dir);
+        let (volumes, errors, dirs) = if cari_win::is_elevated() {
             let sid = cari_win::current_user_sid().unwrap_or_default();
-            match cari_cli::hooks::protected_dir(&dir, &sid) {
-                Ok(p) => Some(p),
+            let protected = match cari_cli::hooks::protected_dir(&dir, &sid) {
+                Ok(p) => p,
                 Err(e) => {
                     err_line(&format!(
                         "cari: {}",
@@ -297,14 +479,15 @@ mod app {
                     ));
                     return None;
                 }
-            }
+            };
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let (volumes, errors) = load::load_all_at(protected.path(), rescan, &never, true);
+            (volumes, errors, vec![protected.path().to_path_buf()])
         } else {
-            None
+            let indexer_dir = dir.join(paths::INDEXER_DIR);
+            let (volumes, errors) = load::load_all_also_reading(&dir, &indexer_dir, rescan);
+            (volumes, errors, vec![dir, indexer_dir])
         };
-        let index_dir = protected.as_ref().map_or(dir.as_path(), |p| p.path());
-        let never = std::sync::atomic::AtomicBool::new(false);
-        let (volumes, errors) = load_all_at(index_dir, rescan, &never, true);
-        drop(protected);
         for line in output::load_problems(lang, &volumes, &errors) {
             err_line(&line);
         }
@@ -312,7 +495,7 @@ mod app {
             err_line(t(lang, Msg::ErrNoVolumes));
             return None;
         }
-        Some(volumes)
+        Some((volumes, dirs))
     }
 
     /// The default privacy filter: one hidden set per volume, in order, built
