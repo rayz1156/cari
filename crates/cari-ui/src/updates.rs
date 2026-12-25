@@ -27,22 +27,47 @@ pub enum UpdateSource {
     InstalledByIndexer { state_file: PathBuf, exe: PathBuf },
 }
 
+/// Whether a window started from `exe` may write in the exe's folder and
+/// the data folder for the update (cleanup, state file, swap). Not when it
+/// is `elevated` and portable: those folders are the user's, and elevated
+/// code never writes where a normal user can plant a link. The installed
+/// copy only reads the indexer's protected state file.
+pub fn may_self_update(exe: &Path, elevated: bool) -> bool {
+    !elevated || cari_win::install::is_installed_copy(exe)
+}
+
 /// Where the update of `exe` (the path captured at start) comes from, with
 /// `data_dir` the window's data folder. `None` in a build without a
-/// release repository and key: such a build never updates.
-pub fn update_source(exe: &Path, data_dir: &Path) -> Option<UpdateSource> {
+/// release repository and key, and in an `elevated` portable window
+/// ([`may_self_update`]): such a window never updates.
+pub fn update_source(exe: &Path, data_dir: &Path, elevated: bool) -> Option<UpdateSource> {
+    update_source_with(exe, data_dir, elevated, embedded_config)
+}
+
+/// [`update_source`] with the release config taken from `embedded`.
+fn update_source_with(
+    exe: &Path,
+    data_dir: &Path,
+    elevated: bool,
+    embedded: impl FnOnce(PathBuf, PathBuf) -> Option<UpdateConfig>,
+) -> Option<UpdateSource> {
     if cari_win::install::is_installed_copy(exe) {
         return Some(UpdateSource::InstalledByIndexer {
             state_file: indexer_dir(data_dir).join(STATE_FILE),
             exe: exe.to_path_buf(),
         });
     }
-    embedded_config(exe.to_path_buf(), data_dir.join(STATE_FILE)).map(UpdateSource::SelfUpdate)
+    if !may_self_update(exe, elevated) {
+        return None;
+    }
+    embedded(exe.to_path_buf(), data_dir.join(STATE_FILE)).map(UpdateSource::SelfUpdate)
 }
 
-/// What the start-up log says about updates (F27).
-pub fn describe(src: Option<&UpdateSource>) -> &'static str {
+/// What the start-up log says about updates (F27); `elevated` as given to
+/// [`update_source`].
+pub fn describe(src: Option<&UpdateSource>, elevated: bool) -> &'static str {
     match src {
+        None if elevated => "update: off (window elevated)",
         None => "update: off (this build has no release key)",
         Some(UpdateSource::SelfUpdate(_)) => "update: on (this copy updates itself)",
         Some(UpdateSource::InstalledByIndexer { .. }) => {
@@ -380,7 +405,7 @@ mod tests {
             return;
         };
         let data = Path::new(r"C:\nowhere\Cari");
-        match update_source(&exe, data) {
+        match update_source(&exe, data, true) {
             Some(UpdateSource::InstalledByIndexer {
                 state_file,
                 exe: got,
@@ -391,7 +416,7 @@ mod tests {
             _ => panic!("the installed exe is not read as the installed copy"),
         }
         assert_eq!(
-            describe(update_source(&exe, data).as_ref()),
+            describe(update_source(&exe, data, true).as_ref(), true),
             "update: by the indexer (installed copy, no network here)"
         );
     }
@@ -400,14 +425,54 @@ mod tests {
     fn update_source_is_none_in_dev_build() {
         let dir = Temp::new("dev");
         let exe = dir.0.join("app").join("cari.exe");
-        let src = update_source(&exe, &dir.0);
+        let src = update_source(&exe, &dir.0, false);
         if option_env!("CARI_UPDATE_REPO").is_none() {
             assert!(src.is_none());
             assert_eq!(
-                describe(src.as_ref()),
+                describe(src.as_ref(), false),
                 "update: off (this build has no release key)"
             );
         }
+    }
+
+    /// Final review I1: an elevated portable window neither updates nor
+    /// cleans up, even in a release build that has a key.
+    #[test]
+    fn elevated_portable_window_never_self_updates() {
+        let dir = Temp::new("elevated");
+        let exe = dir.0.join("app").join("cari.exe");
+        let config = |exe: PathBuf, state_file: PathBuf| {
+            Some(UpdateConfig {
+                repo: REPO.into(),
+                public_key: TEST_PUB.into(),
+                current: v("1.1.0"),
+                target_exe: exe,
+                state_file,
+            })
+        };
+        assert!(may_self_update(&exe, false));
+        assert!(!may_self_update(&exe, true));
+        assert!(matches!(
+            update_source_with(&exe, &dir.0, false, config),
+            Some(UpdateSource::SelfUpdate(_))
+        ));
+        let src = update_source_with(&exe, &dir.0, true, |_, _| {
+            panic!("an elevated portable window reads no release config")
+        });
+        assert!(src.is_none());
+        assert_eq!(
+            describe(src.as_ref(), true),
+            "update: off (window elevated)"
+        );
+    }
+
+    /// The installed copy may run elevated: it only reads.
+    #[test]
+    fn elevated_installed_copy_still_reads_the_indexer_state() {
+        let Ok(exe) = cari_win::install::installed_exe() else {
+            return;
+        };
+        assert!(may_self_update(&exe, true));
     }
 
     #[test]

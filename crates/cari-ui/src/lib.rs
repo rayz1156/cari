@@ -365,7 +365,12 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
     let test_hooks = pipe.is_some() || std::env::var_os(SMOKE_ENV).is_some();
     // Captured once: after a self-update the running exe has another name.
     let exe = std::env::current_exe().ok();
-    if let Some(exe) = &exe {
+    let elevated = cari_win::is_elevated();
+    // An elevated portable window leaves the user's folders alone (I1).
+    if let Some(exe) = exe
+        .as_ref()
+        .filter(|e| updates::may_self_update(e, elevated))
+    {
         let removed = cari_update::swap::cleanup(exe);
         if removed > 0 {
             log(
@@ -375,10 +380,13 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
         }
     }
     let update_src = match (&exe, &data_dir) {
-        (Some(exe), Some(dir)) => updates::update_source(exe, dir),
+        (Some(exe), Some(dir)) => updates::update_source(exe, dir, elevated),
         _ => None,
     };
-    log(Level::Info, updates::describe(update_src.as_ref()));
+    log(
+        Level::Info,
+        updates::describe(update_src.as_ref(), elevated),
+    );
     let autostart = AutostartDeps::real();
     let is_admin = (autostart.is_admin)();
     let mut viewport = egui::ViewportBuilder::default()
