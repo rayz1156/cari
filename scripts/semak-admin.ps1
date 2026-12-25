@@ -1,4 +1,4 @@
-# Semakan admin Cari (Pelan 1 dan Pelan 2) / Cari elevated checks (Plans 1 and 2).
+# Semakan admin Cari (Pelan 1, 2 dan 3) / Cari elevated checks (Plans 1, 2 and 3).
 #
 # Buka PowerShell sebagai pentadbir (klik kanan PowerShell, "Run as administrator"),
 # tampal baris ini dan tekan Enter:
@@ -90,6 +90,24 @@ function Step($name, [scriptblock]$body) {
 # Native output as plain text in the log (stderr lines included).
 function Out-Text { process { Write-Host "$_" } }
 
+# Runs `cargo test <args>` for elevated #[ignore] tests named by a filter.
+# Passes only when cargo exits 0 AND at least one test ran: a test filter
+# given under the wrong crate runs zero tests and still exits 0 (F16).
+function Test-Elevated([string[]]$CargoArgs) {
+    $out = @(& cargo test @CargoArgs 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    $out | Out-Text
+    $ran = 0
+    foreach ($line in $out) {
+        if ($line -match 'test result: \w+\. (\d+) passed; (\d+) failed') { $ran += [int]$Matches[1] + [int]$Matches[2] }
+    }
+    if ($code -eq 0 -and $ran -eq 0) {
+        Write-Host 'tiada ujian dijalankan (crate atau nama salah?) / no test ran (wrong crate or name?)'
+        $code = 1
+    }
+    $global:LASTEXITCODE = $code
+}
+
 # The MFT scan's speed-up line, echoed again under the summary.
 $script:speedUp = @()
 function Find-SpeedUp { process { if ("$_" -match 'speed-up over the 39 s') { $script:speedUp += "$_".Trim() }; $_ } }
@@ -111,7 +129,20 @@ Step 'cari-engine live (load_all_twice)' { cargo test -p cari-engine --release -
 # Task 6: a new file is seen within 1 s in fast mode; stop < 2 s.
 Step 'cari-engine live_updates' { cargo test -p cari-engine --release --test live_updates -- --ignored --nocapture 2>&1 | Out-Text }
 # Task 7: the protected <data>\indexer folder and its DACL.
-Step 'cari-win secure_dir' { cargo test -p cari-win --lib -- --ignored --nocapture protected_dir_is_made_and_remade_with_the_expected_dacl 2>&1 | Out-Text }
+Step 'cari-win secure_dir' { Test-Elevated -CargoArgs @('-p', 'cari-win', '--lib', '--', '--ignored', '--nocapture', 'protected_dir_is_made_and_remade_with_the_expected_dacl') }
+# Plan 3. Each test on the crate that holds it; Test-Elevated fails a step
+# that ran no test.
+# Task 6: a new folder in Program Files counts as protected.
+Step 'cari-win install (Program Files dilindungi / protected)' { Test-Elevated -CargoArgs @('-p', 'cari-win', '--lib', '--', '--ignored', '--nocapture', 'fresh_install_dir_is_protected') }
+# Task 6: register, run and delete a logon task (in \CariTest\<pid>, never
+# the real \Cari\<SID> task).
+Step 'cari-shell autostart (tugas / task)' { Test-Elevated -CargoArgs @('-p', 'cari-shell', '--lib', '--', '--ignored', '--nocapture', 'register_run_delete_roundtrip') }
+# Task 7: an admin-owned protected folder is removed by remove_all.
+Step 'cari-win secure_dir remove_all' { Test-Elevated -CargoArgs @('-p', 'cari-win', '--lib', '--', '--ignored', '--nocapture', 'remove_all_deletes_a_protected_dir') }
+# Task 9: the user can read the update state file in the protected folder.
+Step 'cari-cli indexer (fail keadaan / state file)' { Test-Elevated -CargoArgs @('-p', 'cari-cli', '--test', 'indexer', '--', '--ignored', '--nocapture', 'state_file_in_the_protected_folder_is_readable_by_the_user') }
+# Task 9: a file symbolic link is refused when reading a user file.
+Step 'cari-win userfile (pautan simbolik / symlink)' { Test-Elevated -CargoArgs @('-p', 'cari-win', '--lib', '--', '--ignored', '--nocapture', 'a_file_symlink_is_refused') }
 # Not here, because they need a person: cari-shell launch_indexer_elevated_asks_uac
 # (answers UAC) and tray_by_hand (clicks the tray). See docs\manual-checklist-pelan-2.md.
 
@@ -150,7 +181,7 @@ if ($failed.Count -eq 0) {
     Write-Host "$($failed.Count) daripada $($results.Count) langkah GAGAL: $(($failed | ForEach-Object { $_.Langkah }) -join ', ')" -ForegroundColor Red
     Write-Host "Sila hantar fail log ini kepada pembangun / please send this log file: $log" -ForegroundColor Red
 }
-Write-Host 'Semakan manual (perlu orang): docs\manual-checklist-pelan-2.md / manual checks for a person.'
+Write-Host 'Semakan manual (perlu orang): docs\manual-checklist-pelan-2.md dan docs\manual-checklist-pelan-3.md / manual checks for a person.'
 Stop-Transcript | Out-Null
 Write-Host "Log: $log"
 if ($failed.Count -gt 0) { exit 1 }

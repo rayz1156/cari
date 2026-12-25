@@ -1,0 +1,185 @@
+# Builds, checks and signs a release when a tag v* is pushed, then creates a
+# DRAFT GitHub release. Drafts are not served by releases/latest, so no copy
+# of Cari updates to it until the owner checks the draft and publishes it
+# (owner step M3 in docs/manual-checklist-pelan-3.md).
+#
+# Every third-party action is pinned to a full commit SHA, with its tag in a
+# comment. `PIN_ME_<tag>` marks one still to be pinned: owner step M2
+# replaces it (the workflow cannot run before that).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # No secrets in this job. No build cache either: a release is built from a
+  # clean state.
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+        with:
+          persist-credentials: false
+
+      # Only binutils (dlltool, as, objdump): rustc links with its bundled
+      # self-contained linker, so cari.exe stays on msvcrt.dll.
+      - uses: msys2/setup-msys2@PIN_ME_v2 # TODO(M2): pin to the commit SHA of v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-binutils
+          path-type: inherit
+
+      - name: MinGW binutils on PATH
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:MSYS2_LOCATION 'mingw64\bin')
+
+      - name: Check binutils
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dlltool --version
+          as --version
+
+      - name: Rust toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install
+          rustup show
+
+      - name: Tag matches the workspace version
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $meta = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $versions = @($meta.packages | ForEach-Object { $_.version } | Sort-Object -Unique)
+          if ($versions.Count -ne 1) { throw "the workspace crates disagree on the version: $($versions -join ', ')" }
+          $want = "v$($versions[0])"
+          if ($env:GITHUB_REF_NAME -cne $want) { throw "tag $env:GITHUB_REF_NAME does not match the workspace version (expected $want)" }
+          Write-Host "tag $env:GITHUB_REF_NAME = workspace version $($versions[0])"
+
+      # CARI_UPDATE_REPO is read at compile time: only this build checks for
+      # updates (local and dev builds never use the network).
+      - name: Release build
+        env:
+          CARI_UPDATE_REPO: ${{ github.repository }}
+        run: cargo build --release --locked
+
+      - name: Size and imports of cari.exe
+        run: ./scripts/check-exe.ps1 target\release\cari.exe
+
+      - name: Third-party licences
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo install cargo-about --version 0.9.3 --features cli --locked
+          cargo about generate --locked --workspace --fail about.hbs -o THIRD_PARTY_LICENSES.html
+
+      - name: Collect the assets
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item -LiteralPath target\release\cari.exe -Destination dist\cari.exe
+          Move-Item -LiteralPath THIRD_PARTY_LICENSES.html -Destination dist\THIRD_PARTY_LICENSES.html
+          $hash = (Get-FileHash -LiteralPath dist\cari.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          # sha256sum format, LF line ending.
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), "$hash  cari.exe`n")
+          Get-Content -LiteralPath dist\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that sees the signing key or can write to the repository.
+  # The `release` environment is protected: the owner approves each run, and
+  # only tags v* may deploy to it (owner step M2).
+  sign-and-draft:
+    needs: build
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      # minisign 2.x. Its default key type is SLH-DSA, which Cari cannot
+      # verify; the owner's key is made with `minisign -G -E` (Ed25519) and
+      # the checks below refuse anything else.
+      MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip
+      MINISIGN_SHA256: c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9
+    steps:
+      # keys/minisign.pub for the check after signing, and a git checkout so
+      # `gh release create --verify-tag` knows the repository.
+      - uses: actions/checkout@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: The exe is the one the build job hashed
+        run: |
+          $line = (Get-Content -LiteralPath dist\SHA256SUMS.txt -TotalCount 1)
+          $want = ($line -split '\s+')[0]
+          $have = (Get-FileHash -LiteralPath dist\cari.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($have -cne $want) { throw "cari.exe hash $have does not match SHA256SUMS.txt ($want)" }
+
+      - name: Install minisign
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'minisign.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'minisign'
+          Invoke-WebRequest -Uri $env:MINISIGN_URL -OutFile $zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $env:MINISIGN_SHA256) { throw "minisign zip SHA256 $hash, expected $env:MINISIGN_SHA256" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $exe = @(Get-ChildItem -LiteralPath $dir -Recurse -Filter minisign.exe | Where-Object { $_.Directory.Name -eq 'x86_64' })
+          if ($exe.Count -ne 1) { throw "expected one x86_64\minisign.exe in the zip, found $($exe.Count)" }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "MINISIGN=$($exe[0].FullName)"
+          & $exe[0].FullName -v
+
+      - name: Sign
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $env:MINISIGN_SECRET_KEY) { throw 'the secret MINISIGN_SECRET_KEY is empty or missing' }
+          $key = Join-Path $env:RUNNER_TEMP 'minisign.key'
+          [IO.File]::WriteAllText($key, $env:MINISIGN_SECRET_KEY.Trim() + "`n")
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          & $env:MINISIGN -S -s $key -m dist\cari.exe -x dist\cari.exe.minisig -t "cari $ver x86_64-pc-windows-gnu"
+
+      - name: Delete the key file
+        if: always()
+        run: Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'minisign.key') -Force -ErrorAction SilentlyContinue
+
+      # Fails if keys/minisign.pub is still the placeholder or does not match
+      # the secret key, if the key or the signature is not Ed25519 (prehashed),
+      # or if the trusted comment is not exactly what Cari expects.
+      - name: Verify the signature
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & $env:MINISIGN -V -p keys/minisign.pub -m dist\cari.exe -x dist\cari.exe.minisig
+          $pub = @(Get-Content -LiteralPath keys/minisign.pub)
+          if ($pub.Count -lt 2 -or -not $pub[1].StartsWith('RW')) { throw 'keys/minisign.pub is not an Ed25519 minisign public key (make it with minisign -G -E)' }
+          $sig = @(Get-Content -LiteralPath dist\cari.exe.minisig)
+          if ($sig.Count -lt 4 -or -not $sig[1].StartsWith('RU')) { throw 'the signature is not an Ed25519 prehashed minisign signature' }
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          if ($sig[2] -cne "trusted comment: cari $ver x86_64-pc-windows-gnu") { throw "unexpected trusted comment: $($sig[2])" }
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create $env:GITHUB_REF_NAME --draft --verify-tag --generate-notes dist\cari.exe dist\cari.exe.minisig dist\SHA256SUMS.txt dist\THIRD_PARTY_LICENSES.html
