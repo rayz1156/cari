@@ -43,7 +43,13 @@
 //! stopped and its handles closed before the request is answered, so
 //! "Safely Remove Hardware" works while Cari runs; if the removal is
 //! cancelled the thread starts again, and once it is done the volume is
-//! removed from the service.
+//! removed from the service. The thread's rescans and walks, and a load of
+//! the same root, are cancelled too and waited for (until shortly before the
+//! answer is due). A rebuild from the `$MFT` cannot be interrupted: while one
+//! runs its handle stays open, and Windows may refuse the removal. The
+//! manager looks for removal requests between the files of a periodic save
+//! and between volume removals, so a request waits for at most one save and
+//! one stop.
 //!
 //! **Writes.** Every index change goes through [`Service::modify`], so the
 //! volume gets a new generation before its write lock is released; a
@@ -56,7 +62,8 @@
 //! **Saving** takes a copy of the index under its read lock (and clears
 //! [`Volume::dirty`] there, so no change slips between the copy and the
 //! mark); compressing and writing the file happen after the lock is
-//! released, so live writes do not wait for the disk. A failed write marks
+//! released, so live writes do not wait for the disk. The copy is the only
+//! one: `persist::save_owned` compacts it in place when needed. A failed write marks
 //! the volume dirty again. Live saves are made one at a time, so a file is
 //! never overwritten by an older copy. Background rescans and walks save
 //! nothing themselves: they are saved after they are swapped in, and a
@@ -98,6 +105,9 @@ const STOP_WAIT: Duration = Duration::from_millis(1_500);
 const STOP_TOTAL: Duration = Duration::from_millis(2_000);
 /// How long a removal request waits for the volume's handles to close.
 const ACK_WAIT: Duration = Duration::from_secs(5);
+/// Taken off [`ACK_WAIT`] when waiting for a volume's jobs, so the answer
+/// reaches Windows in time.
+const ACK_MARGIN: Duration = Duration::from_millis(500);
 /// Read errors in a row before a fast thread gives up for a while.
 const MAX_READ_ERRORS: u32 = 5;
 
@@ -271,8 +281,9 @@ struct Saver {
     lock: Mutex<()>,
 }
 
-/// Writes an index to a file (`persist::save`; tests inject failures).
-type WriteFn<'a> = &'a dyn Fn(&VolumeIndex, &Path) -> io::Result<()>;
+/// Writes an owned index copy to a file (`persist::save_owned`; tests inject
+/// failures).
+type WriteFn<'a> = &'a dyn Fn(VolumeIndex, &Path) -> io::Result<()>;
 
 impl Saver {
     fn new(data_dir: &Path) -> Saver {
@@ -297,11 +308,12 @@ impl Saver {
     }
 
     fn save(&self, vol: &RwLock<Volume>) {
-        self.save_with(vol, &|ix, path| persist::save(ix, path));
+        self.save_with(vol, &|ix, path| persist::save_owned(ix, path));
     }
 
-    /// Copies the index under the read lock, then writes the copy with
-    /// `write` after releasing it. Returns whether a file was written.
+    /// Copies the index under the read lock, then hands the copy to `write`
+    /// after releasing it; that is the only copy (`save_owned` compacts it in
+    /// place). Returns whether a file was written.
     fn save_with(&self, vol: &RwLock<Volume>, write: WriteFn) -> bool {
         let _one_at_a_time = lock(&self.lock);
         let copy = {
@@ -314,7 +326,7 @@ impl Saver {
             v.index.clone()
         };
         let path = paths::index_path_in(&self.data_dir, copy.info().serial);
-        let written = write(&copy, &path).is_ok();
+        let written = write(copy, &path).is_ok();
         if !written {
             read(vol).dirty.store(true, Ordering::Relaxed);
         }
@@ -342,12 +354,50 @@ struct VolThread {
     journal: Option<Arc<dyn Journal>>,
     /// The device notification on the thread's handle.
     registration: Option<Box<dyn Send>>,
+    /// The rescans and walks the thread started.
+    jobs: Jobs,
 }
 
 /// A background job (rescan, walk or load); cancelled when dropped.
 struct Job {
     rx: Receiver<Result<LoadedVolume, LoadError>>,
+    watch: JobWatch,
+}
+
+/// What others keep of a [`Job`]: a way to cancel it and to see it end.
+#[derive(Clone, Default)]
+struct JobWatch {
     cancel: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+impl JobWatch {
+    /// The job's thread has returned (or never started).
+    fn finished(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+}
+
+/// The jobs a volume thread started, for the manager to cancel when the
+/// drive is about to be removed.
+type Jobs = Arc<Mutex<Vec<JobWatch>>>;
+
+/// Cancels `watches` and waits until they all ended or `deadline` passed.
+/// Returns whether they all ended. A job that does not look at its flag
+/// (an `$MFT` scan) runs on regardless.
+fn cancel_and_wait(watches: &[JobWatch], deadline: Instant) -> bool {
+    for w in watches {
+        w.cancel.store(true, Ordering::Relaxed);
+    }
+    loop {
+        if watches.iter().all(JobWatch::finished) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Work for a [`Job`]: gives up once its flag is set.
@@ -358,19 +408,23 @@ impl Job {
     /// failure (`Disconnected`).
     fn start(name: &str, work: &Work) -> Job {
         let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
+        let watch = JobWatch::default();
+        let theirs = watch.clone();
         let work = Arc::clone(work);
-        let _ = thread::Builder::new().name(name.into()).spawn(move || {
-            let _ = tx.send(work(&flag));
+        let spawned = thread::Builder::new().name(name.into()).spawn(move || {
+            let _ = tx.send(work(&theirs.cancel));
+            theirs.done.store(true, Ordering::Relaxed);
         });
-        Job { rx, cancel }
+        if spawned.is_err() {
+            watch.done.store(true, Ordering::Relaxed);
+        }
+        Job { rx, watch }
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.watch.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -380,6 +434,8 @@ struct DevEvent {
     id: u64,
     event: DeviceEvent,
     ack: Option<Sender<()>>,
+    /// When the callback sent it; the answer is due [`ACK_WAIT`] later.
+    sent: Instant,
 }
 
 struct Manager {
@@ -447,12 +503,23 @@ impl Manager {
                 self.next_poll = Instant::now() + self.shared.cfg.poll_volumes;
             }
             if now >= self.next_save {
-                self.shared.saver.save_dirty(self.svc());
+                self.save_all(&|ix, path| persist::save_owned(ix, path));
                 self.next_save = Instant::now() + self.shared.cfg.save_every;
             }
             thread::park_timeout(TICK);
         }
         // Dropping `self` stops the volume threads and saves.
+    }
+
+    /// Writes every changed volume with `write`, acting on device events
+    /// between the files, so a removal request is not kept waiting for all
+    /// of them.
+    fn save_all(&mut self, write: WriteFn) {
+        let set = self.svc().volumes();
+        for v in set.iter() {
+            self.shared.saver.save_with(v, write);
+            self.device_events();
+        }
     }
 
     fn present(&self) -> Vec<Present> {
@@ -543,7 +610,16 @@ impl Manager {
             let (ack_tx, ack_rx) = mpsc::channel();
             let wait = event == DeviceEvent::QueryRemove;
             let ack = wait.then_some(ack_tx);
-            if tx.send(DevEvent { id, event, ack }).is_err() {
+            let sent = Instant::now();
+            if tx
+                .send(DevEvent {
+                    id,
+                    event,
+                    ack,
+                    sent,
+                })
+                .is_err()
+            {
                 return;
             }
             if let Some(t) = lock(&shared.manager).as_ref() {
@@ -571,7 +647,9 @@ impl Manager {
             root: p.root.clone(),
             stop: Arc::clone(&stop),
             saver: Arc::clone(&self.shared.saver),
+            jobs: Jobs::default(),
         };
+        let jobs = Arc::clone(&ctx.jobs);
         let rescan = rescan_work(self.svc(), &p.root);
         let retry = Some(Instant::now() + self.shared.cfg.poll_volumes);
         let (handle, journal, registration) = match p.mode {
@@ -618,6 +696,7 @@ impl Manager {
                         handle,
                         journal,
                         registration,
+                        jobs,
                     },
                 );
             }
@@ -696,8 +775,24 @@ impl Manager {
         match e.event {
             DeviceEvent::QueryRemove => {
                 // Close the handles before Windows goes on: the thread's
-                // own, and the manager's copy of the journal.
+                // own, the manager's copy of the journal, and those of the
+                // jobs reading the drive (rescans, walks, a load of its
+                // root). An `$MFT` scan cannot be interrupted: its handle
+                // stays open until the scan ends, which may make Windows
+                // refuse the removal.
+                let jobs = self.threads.get(&e.id).map(|t| Arc::clone(&t.jobs));
+                let key = self
+                    .present()
+                    .into_iter()
+                    .find(|p| p.id == e.id)
+                    .map(|p| root_key(&p.root));
                 let reg = self.stop_threads(&[e.id]).pop().map(|(_, r)| r);
+                let mut watches: Vec<JobWatch> = jobs.map(|j| lock(&j).clone()).unwrap_or_default();
+                if let Some(job) = key.and_then(|k| self.loading.remove(&k)) {
+                    watches.push(job.watch.clone());
+                }
+                let due = e.sent + ACK_WAIT.saturating_sub(ACK_MARGIN);
+                cancel_and_wait(&watches, due);
                 let reg = match self.held.remove(&e.id) {
                     Some(Some(old)) => Some(old),
                     _ => reg,
@@ -733,6 +828,7 @@ impl Manager {
         for p in self.present() {
             if !listed.contains_key(&root_key(&p.root)) {
                 self.remove(p.id);
+                self.device_events();
             }
         }
         self.failed.retain(|k| listed.contains_key(k));
@@ -809,9 +905,21 @@ struct VolCtx {
     root: String,
     stop: Arc<AtomicBool>,
     saver: Arc<Saver>,
+    /// The jobs started, for the manager to cancel (see [`Jobs`]).
+    jobs: Jobs,
 }
 
 impl VolCtx {
+    /// Starts a [`Job`] and lists it in [`VolCtx::jobs`] (ended ones are
+    /// dropped from the list).
+    fn start_job(&self, name: &str, work: &Work) -> Job {
+        let job = Job::start(name, work);
+        let mut jobs = lock(&self.jobs);
+        jobs.retain(|w| !w.finished());
+        jobs.push(job.watch.clone());
+        job
+    }
+
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -857,7 +965,7 @@ impl VolCtx {
     /// (it is cancelled then), and swaps the result in. The old index stays
     /// searchable meanwhile.
     fn rescan_and_swap(&self, rescan: &Work) -> Swap {
-        let job = Job::start("cari-live-rescan", rescan);
+        let job = self.start_job("cari-live-rescan", rescan);
         let loaded = loop {
             if self.stopped() {
                 return Swap::Stopped;
@@ -1047,7 +1155,7 @@ fn run_slow(
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     let mut first_event: Option<Instant> = None;
     let mut last_event: Option<Instant> = None;
-    let mut walking: Option<Job> = stale.then(|| Job::start("cari-live-walk", &walk));
+    let mut walking: Option<Job> = stale.then(|| ctx.start_job("cari-live-walk", &walk));
     // Above every frn the index has held; found by the first round.
     let mut next_frn: Option<u64> = None;
     loop {
@@ -1078,7 +1186,7 @@ fn run_slow(
                 // Anything may have changed. A walk already running may
                 // have read past some of the lost changes: start it again
                 // (dropping the old job cancels it).
-                walking = Some(Job::start("cari-live-walk", &walk));
+                walking = Some(ctx.start_job("cari-live-walk", &walk));
                 dirs.clear();
                 first_event = None;
             }
@@ -1346,6 +1454,7 @@ fn refresh_one(
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Condvar, Mutex};
 
     use cari_core::model::{FsKind, VolumeInfo};
@@ -1495,6 +1604,7 @@ mod tests {
             root: root.into(),
             stop: Arc::clone(stop),
             saver: Arc::new(Saver::new(svc.data_dir())),
+            jobs: Jobs::default(),
         }
     }
 
@@ -1682,6 +1792,7 @@ mod tests {
             root: r"Z:\".into(),
             stop: Arc::new(AtomicBool::new(false)),
             saver: Arc::new(Saver::new(&data.0)),
+            jobs: Jobs::default(),
         };
         assert_eq!(run_fast(&ctx, src, never_rescan()), End::Stopped);
     }
@@ -1810,7 +1921,7 @@ mod tests {
         let written = saver.save_with(vol, &|ix, path| {
             // The volume can be written to while the file is written.
             free_while_writing.store(vol.try_write().is_ok(), Ordering::Relaxed);
-            persist::save(ix, path)
+            persist::save_owned(ix, path)
         });
         assert!(written);
         assert!(free_while_writing.load(Ordering::Relaxed));
@@ -1984,6 +2095,7 @@ mod tests {
                     handle,
                     journal: None,
                     registration: None,
+                    jobs: Jobs::default(),
                 },
             );
         }
@@ -2000,19 +2112,153 @@ mod tests {
         let (mut m, _) = manager_for(&svc);
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(fast_volume(&["lewat.txt"], usn(1, 1)))).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        m.loading.insert(
-            r"y:\".into(),
-            Job {
-                rx,
-                cancel: Arc::clone(&cancel),
-            },
-        );
+        let watch = JobWatch::default();
+        let cancel = Arc::clone(&watch.cancel);
+        m.loading.insert(r"y:\".into(), Job { rx, watch });
         m.listed = Some(HashSet::from([r"z:\".to_string()]));
         m.collect_loads();
         assert_eq!(svc.volumes().len(), 1);
         assert!(m.loading.is_empty());
         assert!(cancel.load(Ordering::Relaxed), "a dropped job is cancelled");
+    }
+
+    /// Work that runs until cancelled, then takes `linger` to end.
+    fn until_cancelled(linger: Duration) -> Work {
+        Arc::new(move |cancel: &AtomicBool| {
+            while !cancel.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(linger);
+            Err(LoadError::Cancelled)
+        })
+    }
+
+    fn query_remove(id: u64) -> (DevEvent, Receiver<()>) {
+        let (ack, ack_rx) = mpsc::channel();
+        let e = DevEvent {
+            id,
+            event: DeviceEvent::QueryRemove,
+            ack: Some(ack),
+            sent: Instant::now(),
+        };
+        (e, ack_rx)
+    }
+
+    #[test]
+    fn query_remove_is_answered_between_saves() {
+        let data = Temp::new("busy-save");
+        let vols = (0..3).map(|_| fast_volume(&["a.txt"], usn(1, 1))).collect();
+        let svc = Service::new(vols, data.0.clone());
+        for v in svc.volumes().iter() {
+            read(v).dirty.store(true, Ordering::Relaxed);
+        }
+        let id = read(&svc.volumes()[2]).id;
+        let (mut m, _) = manager_for(&svc);
+        let tx = m.events_tx.clone();
+        let (event, ack_rx) = query_remove(id);
+        let event = Mutex::new(Some(event));
+        let writes = AtomicUsize::new(0);
+        let acked_before_second = AtomicBool::new(false);
+        m.save_all(&|_, _| {
+            match writes.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    if let Some(e) = lock(&event).take() {
+                        tx.send(e).unwrap();
+                    }
+                }
+                1 => acked_before_second.store(ack_rx.try_recv().is_ok(), Ordering::Relaxed),
+                _ => {}
+            }
+            Ok(())
+        });
+        assert_eq!(writes.load(Ordering::Relaxed), 3);
+        assert!(acked_before_second.load(Ordering::Relaxed));
+        assert!(m.held.contains_key(&id));
+    }
+
+    #[test]
+    fn query_remove_cancels_the_volume_jobs_and_waits_for_them() {
+        let (svc, _data) = one_volume("eject-jobs");
+        let id = read(&svc.volumes()[0]).id;
+        let (mut m, _) = manager_for(&svc);
+        let linger = Duration::from_millis(150);
+        // A walk started by the volume's thread, still held by it.
+        let walk = Job::start("test-walk", &until_cancelled(linger));
+        let jobs = Jobs::default();
+        lock(&jobs).push(walk.watch.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            End::Stopped
+        });
+        m.threads.insert(
+            id,
+            VolThread {
+                stop,
+                handle,
+                journal: None,
+                registration: None,
+                jobs,
+            },
+        );
+        // A load of the same root.
+        let load = Job::start("test-load", &until_cancelled(linger));
+        let load_watch = load.watch.clone();
+        m.loading.insert(root_key(r"Z:\"), load);
+
+        let (event, ack_rx) = query_remove(id);
+        let started = Instant::now();
+        m.device_event(event);
+        let took = started.elapsed();
+        assert!(ack_rx.try_recv().is_ok());
+        assert!(took >= linger && took < ACK_WAIT, "{took:?}");
+        assert!(walk.watch.finished() && load_watch.finished());
+        assert!(m.loading.is_empty());
+        assert!(!m.threads.contains_key(&id));
+    }
+
+    #[test]
+    fn query_remove_answers_in_time_when_a_job_cannot_be_interrupted() {
+        let (svc, _data) = one_volume("eject-stuck");
+        let id = read(&svc.volumes()[0]).id;
+        let (mut m, _) = manager_for(&svc);
+        // Like an $MFT scan: ignores its cancel flag.
+        let stuck: Work = Arc::new(|_: &AtomicBool| {
+            thread::sleep(Duration::from_secs(8));
+            Err(LoadError::Cancelled)
+        });
+        m.loading
+            .insert(root_key(r"Z:\"), Job::start("test-mft", &stuck));
+        let (event, ack_rx) = query_remove(id);
+        let started = Instant::now();
+        m.device_event(event);
+        let took = started.elapsed();
+        assert!(ack_rx.try_recv().is_ok());
+        assert!(took < ACK_WAIT - ACK_MARGIN / 2, "{took:?}");
+    }
+
+    #[test]
+    fn slow_thread_registers_its_walk_job() {
+        let root = Temp::new("track-walk");
+        let data = Temp::new("track-walk-data");
+        let svc = walked(&root, &data);
+        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_for(&svc, &root_str, &stop_flag);
+        let jobs = Arc::clone(&ctx.jobs);
+        let watcher = Box::new(FakeWatcher(VecDeque::new()));
+        let walk = until_cancelled(Duration::ZERO);
+        let handle =
+            thread::spawn(move || run_slow(&ctx, watcher, Duration::from_millis(20), walk, true));
+        assert!(wait_until(|| lock(&jobs).len() == 1));
+        let watch = lock(&jobs)[0].clone();
+        assert!(!watch.finished());
+        stop_flag.store(true, Ordering::Relaxed);
+        assert_eq!(handle.join().unwrap(), End::Stopped);
+        assert!(wait_until(|| watch.finished()));
     }
 
     /// Callbacks given to the fake registration, in order.

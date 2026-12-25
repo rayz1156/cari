@@ -69,8 +69,6 @@ impl FrnTable {
         }
     }
 
-    /// Double the table and re-insert every registered slot. Tombstones are
-    /// dropped.
     /// Makes room for `more` further inserts without growing.
     pub(crate) fn reserve(&mut self, more: usize, entries: &[Entry]) {
         while (self.used + more) * 4 > self.cells.len() * 3 {
@@ -78,6 +76,8 @@ impl FrnTable {
         }
     }
 
+    /// Double the table and re-insert every registered slot. Tombstones are
+    /// dropped.
     fn grow(&mut self, entries: &[Entry]) {
         let old = std::mem::take(&mut self.cells);
         self.cells = vec![EMPTY; (old.len() * 2).max(MIN_CELLS)];

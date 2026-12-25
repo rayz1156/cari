@@ -69,7 +69,14 @@ fn config_with(roots: &Arc<Mutex<Vec<String>>>) -> LiveConfig {
     }
 }
 
+/// Tries a search gives up after when every try raced a volume set change.
+const FIND_TRIES: usize = 5;
+
 /// Names of the rows `query` finds, every file shown.
+///
+/// A search that races a change of the volume set (a volume added, removed or
+/// swapped by the live manager) answers `Error` with an empty message; that is
+/// retried, up to `FIND_TRIES` times.
 fn find(svc: &Service, query: &str) -> Vec<String> {
     let req = SearchReq {
         seq: 1,
@@ -81,13 +88,21 @@ fn find(svc: &Service, query: &str) -> Vec<String> {
         show_system: true,
         lang: Lang::En,
     };
-    match svc.search(SID, ConnId(1), &req, &AtomicBool::new(false)) {
-        Response::Results { rows, .. } => rows
-            .into_iter()
-            .map(|r| r.path[r.name_start as usize..].to_string())
-            .collect(),
-        other => panic!("expected results, got {other:?}"),
+    for _ in 0..FIND_TRIES {
+        match svc.search(SID, ConnId(1), &req, &AtomicBool::new(false)) {
+            Response::Results { rows, .. } => {
+                return rows
+                    .into_iter()
+                    .map(|r| r.path[r.name_start as usize..].to_string())
+                    .collect();
+            }
+            Response::Error { message, .. } if message.is_empty() => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("expected results, got {other:?}"),
+        }
     }
+    panic!("search raced a volume set change {FIND_TRIES} times in a row")
 }
 
 /// Polls until `done` holds, up to `within`; returns the time taken.

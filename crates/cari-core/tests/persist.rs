@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use cari_core::persist::{PersistError, load, save};
+use cari_core::persist::{PersistError, load, save, save_owned};
 use cari_core::query::parse;
 use cari_core::search::{SearchOptions, search};
 use cari_core::{FsKind, RawEntry, UsnState, VolumeIndex, VolumeInfo};
@@ -154,6 +154,35 @@ fn many_tombstones_are_compacted_on_save_only() {
     let back = round_trip(&ix, "many");
     assert_eq!(ix.slots(), slots, "save must not modify its argument");
     assert_eq!(back.slots() as usize, back.live_len());
+    assert_same(&ix, &back);
+}
+
+/// `save_owned` compacts the index it is given, in place, and writes the same
+/// file `save` would.
+#[test]
+fn save_owned_compacts_its_own_copy() {
+    let mut ix = sample();
+    for frn in 200..210 {
+        ix.remove_frn(frn);
+    }
+    let dir = Temp::new("owned");
+    save_owned(ix.clone(), &dir.file()).unwrap();
+    let back = load(&dir.file()).unwrap();
+    assert_eq!(back.slots() as usize, back.live_len());
+    assert_same(&ix, &back);
+    let borrowed = std::fs::read(dir.file()).unwrap();
+    save(&ix, &dir.file()).unwrap();
+    assert_eq!(std::fs::read(dir.file()).unwrap(), borrowed);
+}
+
+#[test]
+fn save_owned_keeps_few_tombstones() {
+    let mut ix = sample();
+    ix.remove_frn(200);
+    let dir = Temp::new("owned-few");
+    save_owned(ix.clone(), &dir.file()).unwrap();
+    let back = load(&dir.file()).unwrap();
+    assert_eq!(back.slots(), ix.slots());
     assert_same(&ix, &back);
 }
 

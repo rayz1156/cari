@@ -91,19 +91,32 @@ fn write_file(snap: &Snapshot, path: &Path) -> io::Result<()> {
     write_payload(&payload, path)
 }
 
+/// Whether more than 10% of `ix`'s slots are tombstones.
+fn worth_compacting(ix: &VolumeIndex) -> bool {
+    let slots = ix.slots() as usize;
+    (slots - ix.live_len()) * 10 > slots
+}
+
 /// Write `ix` to `path`, atomically replacing any earlier file. If more than
 /// 10% of the slots are tombstones, a compacted copy is written instead.
 pub fn save(ix: &VolumeIndex, path: &Path) -> io::Result<()> {
-    let slots = ix.slots() as usize;
-    let compacted;
-    let ix = if (slots - ix.live_len()) * 10 > slots {
-        let mut copy = ix.clone();
-        copy.compact();
-        compacted = copy;
-        &compacted
+    if worth_compacting(ix) {
+        save_owned(ix.clone(), path)
     } else {
-        ix
-    };
+        write_index(ix, path)
+    }
+}
+
+/// Like [`save`], for an index the caller no longer needs (such as a copy
+/// taken under a lock): it is compacted in place, so no second copy is made.
+pub fn save_owned(mut ix: VolumeIndex, path: &Path) -> io::Result<()> {
+    if worth_compacting(&ix) {
+        ix.compact();
+    }
+    write_index(&ix, path)
+}
+
+fn write_index(ix: &VolumeIndex, path: &Path) -> io::Result<()> {
     let snap = Snapshot {
         info: Cow::Borrowed(ix.info()),
         usn: ix.usn.clone(),
