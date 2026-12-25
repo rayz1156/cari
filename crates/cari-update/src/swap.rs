@@ -1,6 +1,8 @@
 //! Replaces an exe that may be running, and removes what that leaves behind.
 //! Beside `<stem>.exe` it uses `<stem>.new.exe`, `<stem>.old.exe`,
-//! `<stem>.old-<unix secs>.exe` and `<stem>.update.lock`.
+//! `<stem>.old-<unix secs>.exe` and `<stem>.update.lock`. In the protected
+//! install folder, [`INSTALLED_VERSION_FILE`] records the version of the
+//! exe there, for every user's indexer.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -12,12 +14,65 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_NONE, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW, OPEN_ALWAYS,
+    CreateFileW, DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_NONE, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS,
 };
 use windows::core::PCWSTR;
 
-use crate::UpdateError;
+use crate::{UpdateError, Version};
+
+/// The record of the installed exe's version, beside it in the protected
+/// install folder (`<Program Files>\Cari`): written by whoever puts an exe
+/// there (the installer role, an indexer's update), read by every user's
+/// indexer before it downloads, so none installs a version not newer than
+/// what another user's indexer installed.
+pub const INSTALLED_VERSION_FILE: &str = "cari.installed-version";
+/// A larger record is not one Cari wrote.
+const MAX_RECORD: u64 = 64;
+
+/// The version in `dir`'s [`INSTALLED_VERSION_FILE`]. Missing is
+/// [`io::ErrorKind::NotFound`]; a record that is not a version is
+/// [`io::ErrorKind::InvalidData`].
+pub fn read_installed_version(dir: &Path) -> io::Result<Version> {
+    use std::io::Read;
+    let mut text = String::new();
+    File::open(dir.join(INSTALLED_VERSION_FILE))?
+        .take(MAX_RECORD + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_RECORD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record too large",
+        ));
+    }
+    Version::parse(text.trim()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a version: {:?}", text.trim()),
+        )
+    })
+}
+
+/// Records `version` as the exe's in `dir`: written beside the record,
+/// flushed, then renamed over it with `MOVEFILE_WRITE_THROUGH`.
+pub fn write_installed_version(dir: &Path, version: Version) -> io::Result<()> {
+    let record = dir.join(INSTALLED_VERSION_FILE);
+    let tmp = dir.join(format!(
+        "{INSTALLED_VERSION_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    let written = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(version.to_string().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&tmp, &record)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
 
 /// Puts `bytes` at `target`, which may be a running exe or not exist yet.
 /// The exe it replaces stays beside it under an old name until [`cleanup`].
@@ -190,6 +245,20 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Renames over an existing file, and returns once it is on disk.
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated and outlive the call.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }?;
+    Ok(())
+}
+
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -297,6 +366,25 @@ pub(crate) mod tests {
     impl Drop for Running {
         fn drop(&mut self) {
             self.kill();
+        }
+    }
+
+    #[test]
+    fn installed_version_record_round_trips() {
+        let dir = TempDir::new("record");
+        let v = |s| Version::parse(s).unwrap();
+        let missing = read_installed_version(&dir.0).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        write_installed_version(&dir.0, v("1.2.0")).unwrap();
+        assert_eq!(read_installed_version(&dir.0).unwrap(), v("1.2.0"));
+        // Replaced in place, nothing left beside it.
+        write_installed_version(&dir.0, v("1.10.3")).unwrap();
+        assert_eq!(read_installed_version(&dir.0).unwrap(), v("1.10.3"));
+        assert_eq!(dir.names(), [INSTALLED_VERSION_FILE]);
+        for bad in [&b"garbage"[..], b"1.2", &[b'1'; 100]] {
+            dir.file(INSTALLED_VERSION_FILE, bad);
+            let e = read_installed_version(&dir.0).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{bad:?}");
         }
     }
 

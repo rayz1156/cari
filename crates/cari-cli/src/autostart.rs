@@ -161,6 +161,12 @@ pub fn turn_on(
             ))
         })?;
         cari_update::swap::cleanup(&target);
+        // The copied exe is this process's image: this build's version. A
+        // record that cannot be written leaves the indexers to compare
+        // with their own versions, which they log.
+        if let Some(version) = cari_update::Version::parse(env!("CARGO_PKG_VERSION")) {
+            let _ = cari_update::swap::write_installed_version(install_dir, version);
+        }
         (deps.after_copy)();
     }
     tasks.register(sid, &target)?;
@@ -577,6 +583,8 @@ mod tests {
     use std::cell::RefCell;
     use std::process::{Child, Command, Stdio};
 
+    use cari_update::swap::INSTALLED_VERSION_FILE;
+
     use super::*;
 
     const SID: &str = "S-1-5-21-1-2-3-1001";
@@ -691,7 +699,15 @@ mod tests {
         );
         // The folder made was checked; the portable marker stays behind.
         assert_eq!(*checked.borrow(), std::slice::from_ref(&install));
-        assert_eq!(names(&install), ["cari.exe"]);
+        assert_eq!(names(&install), ["cari.exe", INSTALLED_VERSION_FILE]);
+        // I2: the version of the copied exe, this build's, for every
+        // user's indexer.
+        assert_eq!(
+            cari_update::swap::read_installed_version(&install)
+                .unwrap()
+                .to_string(),
+            env!("CARGO_PKG_VERSION")
+        );
 
         // Again, over an older installed exe: replaced, nothing left over.
         fs::write(&src, b"MZ cari 1.3.0").unwrap();
@@ -700,7 +716,7 @@ mod tests {
             fs::read(install.join("cari.exe")).unwrap(),
             b"MZ cari 1.3.0"
         );
-        assert_eq!(names(&install), ["cari.exe"]);
+        assert_eq!(names(&install), ["cari.exe", INSTALLED_VERSION_FILE]);
     }
 
     #[test]

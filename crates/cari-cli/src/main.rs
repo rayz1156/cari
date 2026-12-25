@@ -131,12 +131,16 @@ fn role(arg: &str) -> Option<fn() -> i32> {
 }
 
 /// The command line's language: the settings' when they name one (as the
-/// window does), else Windows'. Only read: the data folder is not made.
+/// window does), else Windows'. Only read (safely when elevated): the
+/// data folder is not made.
 #[cfg(windows)]
 fn cli_lang() -> cari_core::i18n::Lang {
     let os = cari_win::ui_lang();
     match cari_engine::paths::data_dir_path() {
-        Ok(dir) => cari_ui::lang_of(&cari_engine::settings::Settings::load(&dir).0, os),
+        Ok(dir) => {
+            let settings = cari_engine::settings::Settings::load_for(&dir, cari_win::is_elevated());
+            cari_ui::lang_of(&settings.0, os)
+        }
         Err(_) => os,
     }
 }
@@ -700,7 +704,7 @@ mod app {
                 return None;
             }
         };
-        let _ = load::apply_settings(&dir);
+        let _ = load::apply_settings_for(&dir, cari_win::is_elevated());
         let (volumes, errors) = if cari_win::is_elevated() {
             let sid = cari_win::current_user_sid().unwrap_or_default();
             let protected = match cari_cli::hooks::protected_dir(&dir, &sid) {

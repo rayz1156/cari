@@ -12,21 +12,11 @@ use std::time::Duration;
 use cari_engine::log::{Level, log};
 use cari_engine::paths::indexer_dir;
 use cari_update::{
-    Fetch, Outcome, STATE_FILE, SkipReason, UpdateConfig, UpdateState, Version, embedded_config,
+    Fetch, Outcome, STATE_FILE, Severity, UpdateConfig, UpdateState, Version, embedded_config,
     run_check, spawn_loop,
 };
 
-pub use cari_update::UpdateThread;
-
-/// How long after the window starts the first check waits.
-pub const FIRST_AFTER: Duration = Duration::from_secs(120);
-/// How often the thread looks again (the state file's rate limit decides
-/// whether a check is due).
-pub const EVERY: Duration = Duration::from_secs(3600);
-
-/// The log line of a check skipped because the exe's folder cannot be
-/// written (F34).
-pub const SKIPPED_NOT_WRITABLE: &str = "update: skipped (folder not writable)";
+pub use cari_update::{EVERY, FIRST_AFTER, SKIPPED_NOT_WRITABLE, UpdateThread};
 
 /// Who updates the running exe.
 pub enum UpdateSource {
@@ -103,22 +93,18 @@ pub fn start(
     }
 }
 
-/// The log line of a check's outcome; `None` for [`Outcome::NotDue`],
-/// which happens every tick.
+/// The log line of a check's outcome ([`cari_update::outcome_line`]) at
+/// the log's level; `None` for [`Outcome::NotDue`].
 pub fn outcome_line(outcome: &Outcome) -> Option<(Level, String)> {
-    Some(match outcome {
-        Outcome::NotDue => return None,
-        Outcome::UpToDate => (Level::Info, "update: up to date".to_string()),
-        Outcome::Installed(v) => (Level::Info, format!("update: installed {v}")),
-        Outcome::Skipped(SkipReason::NotWritable) => {
-            (Level::Info, SKIPPED_NOT_WRITABLE.to_string())
-        }
-        Outcome::Skipped(SkipReason::Busy) => (
-            Level::Info,
-            "update: skipped (another update in progress)".to_string(),
-        ),
-        Outcome::Failed(e) => (Level::Warn, format!("update: failed: {e}")),
-    })
+    cari_update::outcome_line(outcome).map(|(severity, line)| (level_of(severity), line))
+}
+
+/// The log level of an update outcome's [`Severity`].
+pub fn level_of(severity: Severity) -> Level {
+    match severity {
+        Severity::Info => Level::Info,
+        Severity::Warn => Level::Warn,
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +113,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Instant;
 
+    use cari_update::SkipReason;
     use cari_update::testing::{FakeFetch, PAYLOAD, REPO, TEST_PUB};
 
     use super::*;

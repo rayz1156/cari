@@ -70,6 +70,13 @@ fn read_capped(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+/// [`read_capped`] for an elevated process (see [`Settings::load_for`]).
+#[cfg(windows)]
+fn read_safely(path: &Path) -> io::Result<String> {
+    let bytes = cari_win::userfile::read_user_file_safely(path, MAX_FILE_BYTES)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 impl Settings {
     /// Cuts each list to [`MAX_LIST`] entries; returns the names of the
     /// lists that were cut.
@@ -90,8 +97,29 @@ impl Settings {
     /// The settings in `dir`, and a warning when the file was there but
     /// could not be used (the defaults are returned then).
     pub fn load(dir: &Path) -> (Settings, Option<String>) {
+        Settings::load_with(dir, &read_capped)
+    }
+
+    /// [`Settings::load`], read safely when `elevated`: the data folder is
+    /// the user's, so an elevated process opens the file with
+    /// [`cari_win::userfile::read_user_file_safely`] (no final link
+    /// followed, identification-only impersonation, an ordinary disk file
+    /// only). A file refused that way means the defaults, with a warning.
+    pub fn load_for(dir: &Path, elevated: bool) -> (Settings, Option<String>) {
+        #[cfg(windows)]
+        if elevated {
+            return Settings::load_with(dir, &read_safely);
+        }
+        let _ = elevated;
+        Settings::load(dir)
+    }
+
+    fn load_with(
+        dir: &Path,
+        read: &dyn Fn(&Path) -> io::Result<String>,
+    ) -> (Settings, Option<String>) {
         let path = dir.join(SETTINGS_FILE);
-        let text = match read_capped(&path) {
+        let text = match read(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
             Err(e) => {
@@ -325,5 +353,28 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.excluded_folder_paths(), vec![PathBuf::from(r"C:\tmp")]);
+    }
+
+    /// The elevated read: a plain file is read, a folder at the name means
+    /// the defaults with a warning (and no hang).
+    #[cfg(windows)]
+    #[test]
+    fn elevated_load_reads_files_and_refuses_other_objects() {
+        let dir = Temp::new("elevated");
+        std::fs::write(dir.0.join(SETTINGS_FILE), "auto_update = false\n").unwrap();
+        let (s, warning) = Settings::load_for(&dir.0, true);
+        assert!(!s.auto_update && warning.is_none(), "{warning:?}");
+        assert_eq!(Settings::load_for(&dir.0, false).0, s);
+
+        std::fs::remove_file(dir.0.join(SETTINGS_FILE)).unwrap();
+        assert_eq!(
+            Settings::load_for(&dir.0, true),
+            (Settings::default(), None)
+        );
+
+        std::fs::create_dir(dir.0.join(SETTINGS_FILE)).unwrap();
+        let (s, warning) = Settings::load_for(&dir.0, true);
+        assert_eq!(s, Settings::default());
+        assert!(warning.is_some_and(|w| w.contains("cannot be read")));
     }
 }

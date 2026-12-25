@@ -20,7 +20,18 @@ pub const API_BASE: &str = "https://api.github.com/repos/";
 /// How long dropping an [`UpdateThread`] waits for a check in progress.
 const STOP_WAIT: Duration = Duration::from_secs(1);
 
+/// How long after the start the first check waits (window and indexer).
+pub const FIRST_AFTER: Duration = Duration::from_secs(120);
+/// How often the update thread looks again (the state file's rate limit
+/// decides whether a check is due).
+pub const EVERY: Duration = Duration::from_secs(3600);
+
+/// The log line of a check skipped because the exe's folder cannot be
+/// written (F34).
+pub const SKIPPED_NOT_WRITABLE: &str = "update: skipped (folder not writable)";
+
 /// What to update, from where, and where the rate limit is kept.
+#[derive(Clone)]
 pub struct UpdateConfig {
     /// "owner/name" on GitHub.
     pub repo: String,
@@ -50,9 +61,47 @@ pub enum SkipReason {
     Busy,
 }
 
+/// How serious a logged outcome is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Info,
+    Warn,
+}
+
+/// The log line of a check's outcome; `None` for [`Outcome::NotDue`],
+/// which happens every tick.
+pub fn outcome_line(outcome: &Outcome) -> Option<(Severity, String)> {
+    Some(match outcome {
+        Outcome::NotDue => return None,
+        Outcome::UpToDate => (Severity::Info, "update: up to date".to_string()),
+        Outcome::Installed(v) => (Severity::Info, format!("update: installed {v}")),
+        Outcome::Skipped(SkipReason::NotWritable) => {
+            (Severity::Info, SKIPPED_NOT_WRITABLE.to_string())
+        }
+        Outcome::Skipped(SkipReason::Busy) => (
+            Severity::Info,
+            "update: skipped (another update in progress)".to_string(),
+        ),
+        Outcome::Failed(e) => (Severity::Warn, format!("update: failed: {e}")),
+    })
+}
+
 /// Checks for a newer release and installs it, at most as often as the state
 /// file allows. `now` is in Unix seconds.
 pub fn run_check(cfg: &UpdateConfig, fetch: &dyn Fetch, now: i64) -> Outcome {
+    run_check_above(cfg, fetch, now, None)
+}
+
+/// [`run_check`], where the release must also be newer than `installed`:
+/// the version another process already put at the target (the elevated
+/// indexers read it from [`crate::swap::INSTALLED_VERSION_FILE`]). One not
+/// newer is [`Outcome::UpToDate`], with nothing downloaded but the JSON.
+pub fn run_check_above(
+    cfg: &UpdateConfig,
+    fetch: &dyn Fetch,
+    now: i64,
+    installed: Option<Version>,
+) -> Outcome {
     let mut state = UpdateState::load(&cfg.state_file);
     if !state.is_due(now) {
         return Outcome::NotDue;
@@ -65,7 +114,7 @@ pub fn run_check(cfg: &UpdateConfig, fetch: &dyn Fetch, now: i64) -> Outcome {
     if let Err(e) = state.save(&cfg.state_file) {
         return Outcome::Failed(UpdateError::Io(e.to_string()).to_string());
     }
-    let outcome = check(cfg, fetch, &mut state);
+    let outcome = check(cfg, fetch, &mut state, installed);
     state.last_ok = !matches!(
         outcome,
         Outcome::Failed(_) | Outcome::Skipped(SkipReason::Busy)
@@ -75,7 +124,12 @@ pub fn run_check(cfg: &UpdateConfig, fetch: &dyn Fetch, now: i64) -> Outcome {
     outcome
 }
 
-fn check(cfg: &UpdateConfig, fetch: &dyn Fetch, state: &mut UpdateState) -> Outcome {
+fn check(
+    cfg: &UpdateConfig,
+    fetch: &dyn Fetch,
+    state: &mut UpdateState,
+    installed: Option<Version>,
+) -> Outcome {
     let folder = match cfg.target_exe.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
@@ -83,7 +137,8 @@ fn check(cfg: &UpdateConfig, fetch: &dyn Fetch, state: &mut UpdateState) -> Outc
     if !dir_writable(folder) {
         return Outcome::Skipped(SkipReason::NotWritable);
     }
-    match update(cfg, fetch, state.pending_version(&cfg.target_exe)) {
+    let floor = state.pending_version(&cfg.target_exe).max(installed);
+    match update(cfg, fetch, floor) {
         Ok(Some(version)) => {
             state.set_pending(version, &cfg.target_exe);
             Outcome::Installed(version)
@@ -94,7 +149,8 @@ fn check(cfg: &UpdateConfig, fetch: &dyn Fetch, state: &mut UpdateState) -> Outc
     }
 }
 
-/// The version installed; `None` when there is nothing newer.
+/// The version installed; `None` when there is nothing newer than the
+/// running version and `pending` (the newest known to be on disk).
 fn update(
     cfg: &UpdateConfig,
     fetch: &dyn Fetch,
@@ -351,6 +407,38 @@ mod tests {
             Outcome::Installed(v("1.2.0"))
         );
         assert_eq!(fs::read(&cfg.target_exe).unwrap(), PAYLOAD);
+    }
+
+    /// Another user's indexer installed 1.3.0; a "latest" 1.2.0 (a
+    /// withdrawn release) is not installed over it.
+    #[test]
+    fn a_newer_installed_record_blocks_a_downgrade() {
+        let (_dir, cfg) = setup("record-newer");
+        let fetch = FakeFetch::release_1_2_0();
+        assert_eq!(
+            run_check_above(&cfg, &fetch, NOW, Some(v("1.3.0"))),
+            Outcome::UpToDate
+        );
+        assert_eq!(fetch.calls(), 1, "only the JSON");
+        assert_eq!(fs::read(&cfg.target_exe).unwrap(), OLD);
+    }
+
+    #[test]
+    fn an_installed_record_equal_to_the_offer_downloads_nothing() {
+        let (_dir, cfg) = setup("record-equal");
+        let fetch = FakeFetch::release_1_2_0();
+        assert_eq!(
+            run_check_above(&cfg, &fetch, NOW, Some(v("1.2.0"))),
+            Outcome::UpToDate
+        );
+        assert_eq!(fetch.calls(), 1);
+        assert_eq!(fs::read(&cfg.target_exe).unwrap(), OLD);
+        // An older record does not stop a newer release.
+        let (_dir, cfg) = setup("record-older");
+        assert_eq!(
+            run_check_above(&cfg, &fetch, NOW, Some(v("1.0.0"))),
+            Outcome::Installed(v("1.2.0"))
+        );
     }
 
     #[test]

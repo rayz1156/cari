@@ -6,14 +6,22 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use cari_cli::indexer::{
+    Tick, UPDATE_OFF_NOT_INSTALLED, UPDATE_SKIPPED_NO_STATE_FOLDER, UPDATE_SKIPPED_UNPROTECTED,
+    start_updates, update_plan_with, update_tick,
+};
 use cari_ipc::pipe::{PipeClient, PipeConn};
 use cari_ipc::proto::{
     Lang, MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, SearchReq, SortKey,
     read_frame, write_frame,
 };
+use cari_update::swap::{read_installed_version, write_installed_version};
+use cari_update::testing::{FakeFetch, PAYLOAD, REPO, TEST_PUB};
+use cari_update::{Fetch, Outcome, STATE_FILE, UpdateConfig, UpdateError, Version};
 
 const EXE: &str = env!("CARGO_BIN_EXE_cari");
 
@@ -817,15 +825,6 @@ fn client_that_stops_reading_loses_its_connection() {
 
 // ----- Task 9: the elevated indexer updates the installed copy -----
 
-use std::sync::Arc;
-
-use cari_cli::indexer::{
-    Tick, UPDATE_OFF_NOT_INSTALLED, UPDATE_SKIPPED_NO_STATE_FOLDER, UPDATE_SKIPPED_UNPROTECTED,
-    start_updates, update_plan_with, update_tick,
-};
-use cari_update::testing::{FakeFetch, PAYLOAD, REPO, TEST_PUB};
-use cari_update::{Fetch, Outcome, STATE_FILE, UpdateConfig, UpdateError, Version};
-
 fn v(s: &str) -> Version {
     Version::parse(s).unwrap()
 }
@@ -916,6 +915,11 @@ fn opt_out_is_read_from_settings_each_tick() {
     );
     assert_eq!(fetch.calls(), 3);
     assert_eq!(std::fs::read(&cfg.target_exe).unwrap(), PAYLOAD);
+    // I2: the swap is recorded beside the exe, for every user's indexer.
+    assert_eq!(
+        read_installed_version(install_dir(&cfg)).unwrap(),
+        v("1.2.0")
+    );
 
     set_auto_update(&dir.0, false);
     let state = std::fs::read(&cfg.state_file).unwrap();
@@ -947,6 +951,78 @@ fn opt_out_is_read_from_settings_each_tick() {
     assert_eq!(fetch.calls(), 5);
 }
 
+fn install_dir(cfg: &UpdateConfig) -> &Path {
+    cfg.target_exe.parent().unwrap()
+}
+
+/// I2: another user's indexer installed 1.3.0 (recorded in the protected
+/// install folder); this one, still at 1.1.0 with no pending version of
+/// its own, is offered 1.2.0 as "latest" (a withdrawn release) and does
+/// not install it over 1.3.0.
+#[test]
+fn another_users_newer_install_blocks_a_downgrade() {
+    let (dir, cfg) = installed_setup("record-newer");
+    write_installed_version(install_dir(&cfg), v("1.3.0")).unwrap();
+    let fetch = FakeFetch::release_1_2_0();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW),
+        Tick::Checked(Outcome::UpToDate)
+    );
+    assert_eq!(fetch.calls(), 1, "only the JSON");
+    assert_eq!(std::fs::read(&cfg.target_exe).unwrap(), b"the running exe");
+    assert_eq!(
+        read_installed_version(install_dir(&cfg)).unwrap(),
+        v("1.3.0")
+    );
+}
+
+#[test]
+fn installed_record_equal_to_the_offer_downloads_nothing() {
+    let (dir, cfg) = installed_setup("record-equal");
+    write_installed_version(install_dir(&cfg), v("1.2.0")).unwrap();
+    let fetch = FakeFetch::release_1_2_0();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW),
+        Tick::Checked(Outcome::UpToDate)
+    );
+    assert_eq!(fetch.calls(), 1, "no signature or exe download");
+    assert_eq!(std::fs::read(&cfg.target_exe).unwrap(), b"the running exe");
+}
+
+/// An unreadable record falls back to the running and pending versions.
+#[test]
+fn unreadable_installed_record_falls_back() {
+    let (dir, cfg) = installed_setup("record-bad");
+    std::fs::write(
+        install_dir(&cfg).join(cari_update::swap::INSTALLED_VERSION_FILE),
+        b"not a version",
+    )
+    .unwrap();
+    let fetch = FakeFetch::release_1_2_0();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW),
+        Tick::Checked(Outcome::Installed(v("1.2.0")))
+    );
+    assert_eq!(
+        read_installed_version(install_dir(&cfg)).unwrap(),
+        v("1.2.0")
+    );
+}
+
+/// I1: the per-tick read refuses a settings "file" that is not an
+/// ordinary disk file (here a folder): defaults, so the update still runs,
+/// and no hang.
+#[test]
+fn settings_that_are_not_a_file_mean_the_default() {
+    let (dir, cfg) = installed_setup("settings-folder");
+    std::fs::create_dir(dir.0.join("settings.toml")).unwrap();
+    let fetch = FakeFetch::release_1_2_0();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW),
+        Tick::Checked(Outcome::Installed(v("1.2.0")))
+    );
+}
+
 /// One [`FakeFetch`] the test keeps counting while the thread owns it.
 struct Shared(Arc<FakeFetch>);
 
@@ -965,13 +1041,7 @@ fn update_thread_follows_the_opt_out_while_it_runs() {
     let fetch = Arc::new(FakeFetch::release_1_2_0());
     let tick = Duration::from_millis(50);
     let thread = start_updates(
-        UpdateConfig {
-            repo: cfg.repo.clone(),
-            public_key: cfg.public_key.clone(),
-            current: cfg.current,
-            target_exe: cfg.target_exe.clone(),
-            state_file: cfg.state_file.clone(),
-        },
+        cfg.clone(),
         dir.0.clone(),
         Box::new(Shared(Arc::clone(&fetch))),
         Box::new(protected),

@@ -271,7 +271,13 @@ pub fn is_path_excluded(path: &Path) -> bool {
 /// mode, command line). Returns the settings and the warning of an
 /// unusable file (the defaults are used then).
 pub fn apply_settings(data_dir: &Path) -> (Settings, Option<String>) {
-    let (settings, warning) = Settings::load(data_dir);
+    apply_settings_for(data_dir, false)
+}
+
+/// [`apply_settings`], with the file read safely when `elevated`
+/// ([`Settings::load_for`]).
+pub fn apply_settings_for(data_dir: &Path, elevated: bool) -> (Settings, Option<String>) {
+    let (settings, warning) = Settings::load_for(data_dir, elevated);
     set_exclusions(exclusions_of(&settings));
     (settings, warning)
 }

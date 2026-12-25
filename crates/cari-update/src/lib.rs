@@ -23,8 +23,9 @@ pub use release::{MAX_EXE, Release, parse_latest};
 pub use state::{CHECK_EVERY_S, RETRY_AFTER_FAIL_S, STATE_FILE, UpdateState};
 #[cfg(windows)]
 pub use updater::{
-    API_BASE, MAX_JSON, MAX_SIG, Outcome, SkipReason, UpdateConfig, UpdateThread, embedded_config,
-    run_check, spawn_loop,
+    API_BASE, EVERY, FIRST_AFTER, MAX_JSON, MAX_SIG, Outcome, SKIPPED_NOT_WRITABLE, Severity,
+    SkipReason, UpdateConfig, UpdateThread, embedded_config, outcome_line, run_check,
+    run_check_above, spawn_loop,
 };
 pub use verify::{TARGET, trusted_comment, verify_release};
 pub use version::Version;

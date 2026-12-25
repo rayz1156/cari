@@ -97,10 +97,10 @@ use cari_ipc::pipe::{PIPE_ENV, PipeConn, PipeServer, PipeWaker, indexer_pipe_nam
 use cari_ipc::proto::{
     Lang, MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
 };
-use cari_ui::updates::outcome_line;
+use cari_update::swap::{read_installed_version, write_installed_version};
 use cari_update::{
-    Fetch, Outcome, STATE_FILE, UpdateConfig, UpdateThread, WinHttp, embedded_config, run_check,
-    spawn_loop,
+    Fetch, Outcome, STATE_FILE, Severity, UpdateConfig, UpdateThread, WinHttp, embedded_config,
+    outcome_line, run_check_above, spawn_loop,
 };
 use cari_win::install::{install_dir_is_protected, is_installed_copy};
 use cari_win::secure_dir::{ProtectedDir, on_console_event};
@@ -142,7 +142,7 @@ const CONSOLE_WAIT: Duration = Duration::from_secs(4);
 /// What Windows shows while logoff or shutdown waits for the save.
 const SESSION_REASON: &str = "Cari sedang menyimpan indeks / Cari is saving its index";
 
-pub use cari_ui::updates::{EVERY as UPDATE_EVERY, FIRST_AFTER as UPDATE_FIRST_AFTER};
+pub use cari_update::{EVERY as UPDATE_EVERY, FIRST_AFTER as UPDATE_FIRST_AFTER};
 
 /// The start-up log line of an indexer not started from the installed
 /// copy (F27). The others: not elevated, install folder not protected, no
@@ -273,11 +273,17 @@ pub enum Tick {
 }
 
 /// One tick of the installed copy's update thread. The settings in
-/// `data_dir` are read again, for `auto_update` only (a missing or invalid
-/// file means on). The state file's folder must exist: it is the protected
-/// folder, and [`cari_update::UpdateState::save`] would otherwise create an
-/// unprotected one. The install folder must still be `protected`. Then
-/// [`run_check`].
+/// `data_dir` are read again, safely ([`Settings::load_for`]: the folder
+/// is the user's), for `auto_update` only (a missing, refused or invalid
+/// file means on). The state file's folder must exist: it is the
+/// protected folder, and [`cari_update::UpdateState::save`] would
+/// otherwise create an unprotected one. The install folder must still be
+/// `protected`. Only then is its
+/// [`cari_update::swap::INSTALLED_VERSION_FILE`] read: the release must be
+/// newer than it too, so one user's indexer never installs what is not
+/// newer than another's install (missing or unreadable: logged, and the
+/// check compares with the running and pending versions only). Then
+/// [`run_check_above`]; after an install the record is written.
 pub fn update_tick(
     cfg: &UpdateConfig,
     data_dir: &Path,
@@ -285,7 +291,7 @@ pub fn update_tick(
     protected: &dyn Fn(&Path) -> io::Result<bool>,
     now: i64,
 ) -> Tick {
-    if !Settings::load(data_dir).0.auto_update {
+    if !Settings::load_for(data_dir, true).0.auto_update {
         return Tick::OptedOut;
     }
     if !cfg.state_file.parent().is_some_and(Path::is_dir) {
@@ -295,7 +301,36 @@ pub fn update_tick(
     if !matches!(protected(install_dir), Ok(true)) {
         return Tick::Refused(UPDATE_SKIPPED_UNPROTECTED);
     }
-    Tick::Checked(run_check(cfg, fetch, now))
+    let record = read_installed_version(install_dir);
+    let outcome = run_check_above(cfg, fetch, now, record.as_ref().ok().copied());
+    if outcome != Outcome::NotDue
+        && let Err(e) = &record
+    {
+        log(
+            Level::Info,
+            &format!("{UPDATE_NO_RECORD} ({e}); compared with the running and pending versions"),
+        );
+    }
+    if let Outcome::Installed(version) = outcome
+        && let Err(e) = write_installed_version(install_dir, version)
+    {
+        log(
+            Level::Warn,
+            &format!("update: the installed-version record not written: {e}"),
+        );
+    }
+    Tick::Checked(outcome)
+}
+
+/// The start of the log line of a check made without the installed-version
+/// record.
+pub const UPDATE_NO_RECORD: &str = "update: no installed-version record";
+
+fn level_of(severity: Severity) -> Level {
+    match severity {
+        Severity::Info => Level::Info,
+        Severity::Warn => Level::Warn,
+    }
 }
 
 /// Whether a folder is one only administrators can change, as
@@ -325,8 +360,8 @@ pub fn start_updates(
             }
             Tick::Checked(outcome) => {
                 refused = None;
-                if let Some((level, line)) = outcome_line(&outcome) {
-                    log(level, &line);
+                if let Some((severity, line)) = outcome_line(&outcome) {
+                    log(level_of(severity), &line);
                 }
             }
         }
@@ -377,7 +412,7 @@ fn run(
     elevated: bool,
     update: Result<PathBuf, &'static str>,
 ) -> i32 {
-    let (_, warning) = load::apply_settings(dir);
+    let (_, warning) = load::apply_settings_for(dir, elevated);
     if let Some(w) = warning {
         log(Level::Warn, &w);
     }
@@ -450,10 +485,11 @@ fn run(
         }
         None => {}
     }
-    // Stops with the live threads; a download in progress is left to end
-    // with the process.
-    drop(updates);
+    // The live volumes are saved first: at logoff the seconds Windows
+    // allows are not spent waiting for the update thread. Then the thread
+    // stops; a download in progress is left to end with the process.
     live.stop();
+    drop(updates);
     if let Ok(h) = watchdog {
         let _ = h.join();
     }
@@ -1010,11 +1046,12 @@ fn start_reindex(ctx: &Ctx) {
     let data_dir = ctx.data_dir.clone();
     let index_dir = ctx.index_dir.clone();
     let cancel = Arc::clone(&ctx.reindex_cancel);
+    let elevated = ctx.elevated;
     let spawned = thread::Builder::new()
         .name("cari-reindex".into())
         .spawn(move || {
             log(Level::Info, "reindex started");
-            let (_, warning) = load::apply_settings(&data_dir);
+            let (_, warning) = load::apply_settings_for(&data_dir, elevated);
             if let Some(w) = warning {
                 log(Level::Warn, &w);
             }
