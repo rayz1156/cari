@@ -814,3 +814,347 @@ fn client_that_stops_reading_loses_its_connection() {
     assert!(matches!(hello(&mut fresh), Response::Hello { .. }));
     shutdown(&mut ix, &mut fresh);
 }
+
+// ----- Task 9: the elevated indexer updates the installed copy -----
+
+use std::sync::Arc;
+
+use cari_cli::indexer::{
+    Tick, UPDATE_OFF_NOT_INSTALLED, UPDATE_SKIPPED_NO_STATE_FOLDER, UPDATE_SKIPPED_UNPROTECTED,
+    start_updates, update_plan_with, update_tick,
+};
+use cari_update::testing::{FakeFetch, PAYLOAD, REPO, TEST_PUB};
+use cari_update::{Fetch, Outcome, STATE_FILE, UpdateConfig, UpdateError, Version};
+
+fn v(s: &str) -> Version {
+    Version::parse(s).unwrap()
+}
+
+#[test]
+fn update_plan_cases() {
+    let exe = Path::new(r"C:\Program Files\Cari\cari.exe");
+    let yes = |_: &Path| true;
+    let no = |_: &Path| false;
+    let protected = |_: &Path| Ok(true);
+    let open = |_: &Path| Ok(false);
+    let unreadable = |_: &Path| Err(std::io::Error::other("no such folder"));
+    type Installed<'a> = &'a dyn Fn(&Path) -> bool;
+    type Protected<'a> = &'a dyn Fn(&Path) -> std::io::Result<bool>;
+    let cases: [(&str, bool, Installed, Protected, bool); 5] = [
+        ("not elevated", false, &yes, &protected, false),
+        ("elevated, another exe", true, &no, &protected, false),
+        ("installed, folder not protected", true, &yes, &open, false),
+        (
+            "installed, folder unreadable",
+            true,
+            &yes,
+            &unreadable,
+            false,
+        ),
+        ("all hold", true, &yes, &protected, true),
+    ];
+    for (name, elevated, installed, prot, want) in cases {
+        let got = update_plan_with(exe, elevated, installed, prot);
+        assert_eq!(got.is_some(), want, "{name}");
+        if want {
+            assert_eq!(got.as_deref(), Some(exe), "{name}");
+        }
+    }
+    // The folder checked is the exe's own.
+    let seen = std::sync::Mutex::new(None);
+    let record = |dir: &Path| {
+        *seen.lock().unwrap() = Some(dir.to_path_buf());
+        Ok(true)
+    };
+    update_plan_with(exe, true, &yes, &record);
+    assert_eq!(
+        seen.lock().unwrap().as_deref(),
+        Some(Path::new(r"C:\Program Files\Cari"))
+    );
+}
+
+/// A 1.1.0 "installed" `cari.exe` in `<temp>\app`, the state file in a
+/// `<temp>\indexer` folder that exists (the protected folder, held by the
+/// indexer), and the settings in `<temp>`.
+fn installed_setup(tag: &str) -> (Temp, UpdateConfig) {
+    let dir = Temp::new(&format!("upd-{tag}"));
+    std::fs::create_dir_all(dir.0.join("app")).unwrap();
+    std::fs::create_dir_all(dir.0.join("indexer")).unwrap();
+    let exe = dir.0.join("app").join("cari.exe");
+    std::fs::write(&exe, b"the running exe").unwrap();
+    let cfg = UpdateConfig {
+        repo: REPO.into(),
+        public_key: TEST_PUB.into(),
+        current: v("1.1.0"),
+        target_exe: exe,
+        state_file: dir.0.join("indexer").join(STATE_FILE),
+    };
+    (dir, cfg)
+}
+
+fn set_auto_update(data: &Path, on: bool) {
+    std::fs::write(data.join("settings.toml"), format!("auto_update = {on}\n")).unwrap();
+}
+
+const NOW: i64 = 1_800_000_000;
+const DAY: i64 = 86_400;
+
+fn protected(_: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// F28: the clock moves a day between ticks, so each check is due and only
+/// the opt-out can stop it.
+#[test]
+fn opt_out_is_read_from_settings_each_tick() {
+    let (dir, cfg) = installed_setup("optout");
+    let fetch = FakeFetch::release_1_2_0();
+    // No settings file: auto_update is on by default.
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW),
+        Tick::Checked(Outcome::Installed(v("1.2.0")))
+    );
+    assert_eq!(fetch.calls(), 3);
+    assert_eq!(std::fs::read(&cfg.target_exe).unwrap(), PAYLOAD);
+
+    set_auto_update(&dir.0, false);
+    let state = std::fs::read(&cfg.state_file).unwrap();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW + DAY),
+        Tick::OptedOut
+    );
+    assert_eq!(fetch.calls(), 3, "no fetch after the opt-out");
+    assert_eq!(
+        std::fs::read(&cfg.state_file).unwrap(),
+        state,
+        "no check recorded"
+    );
+
+    // Turned on again, the next tick checks (the 1.2.0 on disk is pending).
+    set_auto_update(&dir.0, true);
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW + DAY),
+        Tick::Checked(Outcome::UpToDate)
+    );
+    assert_eq!(fetch.calls(), 4);
+
+    // An invalid settings file is the default: on.
+    std::fs::write(dir.0.join("settings.toml"), "auto_update = = [").unwrap();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW + 2 * DAY),
+        Tick::Checked(Outcome::UpToDate)
+    );
+    assert_eq!(fetch.calls(), 5);
+}
+
+/// One [`FakeFetch`] the test keeps counting while the thread owns it.
+struct Shared(Arc<FakeFetch>);
+
+impl Fetch for Shared {
+    fn get(&self, url: &str, max: usize) -> Result<Vec<u8>, UpdateError> {
+        self.0.get(url, max)
+    }
+}
+
+/// The thread reads the opt-out on every tick: off from the start, no
+/// request; turned on while it runs, the update happens.
+#[test]
+fn update_thread_follows_the_opt_out_while_it_runs() {
+    let (dir, cfg) = installed_setup("thread");
+    set_auto_update(&dir.0, false);
+    let fetch = Arc::new(FakeFetch::release_1_2_0());
+    let tick = Duration::from_millis(50);
+    let thread = start_updates(
+        UpdateConfig {
+            repo: cfg.repo.clone(),
+            public_key: cfg.public_key.clone(),
+            current: cfg.current,
+            target_exe: cfg.target_exe.clone(),
+            state_file: cfg.state_file.clone(),
+        },
+        dir.0.clone(),
+        Box::new(Shared(Arc::clone(&fetch))),
+        Box::new(protected),
+        Duration::ZERO,
+        tick,
+    );
+    std::thread::sleep(tick * 4);
+    assert_eq!(fetch.calls(), 0);
+    set_auto_update(&dir.0, true);
+    let until = Instant::now() + Duration::from_secs(5);
+    while fetch.calls() < 3 {
+        assert!(Instant::now() < until, "no update after turning it on");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    thread.stop().expect("the update loop did not panic");
+    assert_eq!(std::fs::read(&cfg.target_exe).unwrap(), PAYLOAD);
+}
+
+/// `install_dir_is_protected` is asked again before every check.
+#[test]
+fn unprotected_install_folder_is_not_updated() {
+    let (dir, cfg) = installed_setup("unprotected");
+    let fetch = FakeFetch::release_1_2_0();
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let open = |d: &Path| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(d, cfg.target_exe.parent().unwrap());
+        Ok(false)
+    };
+    let unreadable = |_: &Path| Err(std::io::Error::other("gone"));
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &open, NOW),
+        Tick::Refused(UPDATE_SKIPPED_UNPROTECTED)
+    );
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &open, NOW + 1),
+        Tick::Refused(UPDATE_SKIPPED_UNPROTECTED)
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &unreadable, NOW + 2),
+        Tick::Refused(UPDATE_SKIPPED_UNPROTECTED)
+    );
+    assert_eq!(fetch.calls(), 0);
+    assert!(!cfg.state_file.exists());
+    assert_eq!(std::fs::read(&cfg.target_exe).unwrap(), b"the running exe");
+}
+
+/// Fail-closed: `UpdateState::save` would create a missing folder, which
+/// for the elevated indexer would be an unprotected one. A missing state
+/// folder stops the check instead.
+#[test]
+fn missing_state_folder_is_not_created() {
+    let (dir, cfg) = installed_setup("nofolder");
+    std::fs::remove_dir(dir.0.join("indexer")).unwrap();
+    let fetch = FakeFetch::release_1_2_0();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW),
+        Tick::Refused(UPDATE_SKIPPED_NO_STATE_FOLDER)
+    );
+    assert_eq!(fetch.calls(), 0);
+    assert!(!dir.0.join("indexer").exists());
+}
+
+/// F27: a portable indexer says at start that it does not update, and
+/// never logs anything else about updates.
+#[test]
+fn indexer_from_portable_path_never_checks() {
+    let f = Fixture::new("portable");
+    let mut ix = f.start();
+    let mut c = connect(&f.pipe);
+    assert!(matches!(hello(&mut c), Response::Hello { .. }));
+    assert_eq!(search(&mut c, 1, "nota", 10).0, 1);
+    shutdown(&mut ix, &mut c);
+    let log = f.log();
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("update:")).collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].ends_with(UPDATE_OFF_NOT_INSTALLED), "{log}");
+}
+
+/// The window of the installed copy runs unelevated and reads the state
+/// file the elevated indexer writes: files in the protected folder inherit
+/// read and execute (`FILE_GENERIC_READ` and more) for the user.
+#[test]
+fn protected_folder_lets_the_user_read_its_files() {
+    let sid = "S-1-5-21-1-2-3-1001";
+    let sddl = cari_win::secure_dir::protected_dir_sddl(sid);
+    let ace = format!("(A;OICI;0x1200a9;;;{sid})");
+    assert!(sddl.contains(&ace), "{sddl}");
+    // FILE_GENERIC_READ = READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA |
+    // FILE_READ_EA | FILE_READ_ATTRIBUTES.
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    assert_eq!(
+        cari_win::secure_dir::USER_READ_MASK & FILE_GENERIC_READ,
+        FILE_GENERIC_READ
+    );
+    assert_eq!(cari_win::secure_dir::USER_READ_MASK, 0x0012_00a9);
+}
+
+/// The owner and DACL of `path` in SDDL form.
+fn file_sddl(path: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid NUL-terminated path; out pointers are locals; the
+    // descriptor is freed with LocalFree below.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(
+        rc,
+        ERROR_SUCCESS,
+        "GetNamedSecurityInfoW {}",
+        path.display()
+    );
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: sd is a valid descriptor from the call above.
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            info,
+            &mut text,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0);
+    // SAFETY: text is a NUL-terminated wide string from the call above.
+    let s = unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    };
+    // SAFETY: both were allocated by the calls above with LocalAlloc.
+    unsafe {
+        LocalFree(text.cast());
+        LocalFree(sd);
+    }
+    s
+}
+
+/// The state file the elevated indexer writes in its protected folder
+/// grants the user read (inherited), and nothing more.
+#[test]
+#[ignore = "needs an elevated terminal"]
+fn state_file_in_the_protected_folder_is_readable_by_the_user() {
+    assert!(cari_win::is_elevated(), "run from an elevated terminal");
+    let sid = cari_win::current_user_sid().unwrap();
+    let (dir, mut cfg) = installed_setup("dacl");
+    std::fs::remove_dir(dir.0.join("indexer")).unwrap();
+    let held = cari_win::secure_dir::open_protected_dir(&dir.0.join("indexer"), &sid).unwrap();
+    cfg.state_file = held.path().join(STATE_FILE);
+    let fetch = FakeFetch::release_1_2_0();
+    assert_eq!(
+        update_tick(&cfg, &dir.0, &fetch, &protected, NOW),
+        Tick::Checked(Outcome::Installed(v("1.2.0")))
+    );
+    let sddl = file_sddl(&cfg.state_file).to_uppercase();
+    let sid = sid.to_uppercase();
+    assert!(
+        sddl.contains(&format!("(A;ID;0X1200A9;;;{sid})")),
+        "user read not inherited: {sddl}"
+    );
+    assert!(
+        !sddl.contains(&format!(";FA;;;{sid})")),
+        "user has more than read: {sddl}"
+    );
+    held.remove_all().unwrap();
+}

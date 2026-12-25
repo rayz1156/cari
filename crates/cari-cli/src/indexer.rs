@@ -57,6 +57,21 @@
 //! volumes read from the `$MFT`. "Papar semua fail" turns the mask off and
 //! shows them there.
 //!
+//! **Updates** (spec §7.8, §7.11-1). The installed copy,
+//! `<Program Files>\Cari\cari.exe`, is updated only by its own elevated
+//! indexer ([`update_plan`]): elevated, started from that path (captured at
+//! start: after a swap the running image has another name), and its folder
+//! one only administrators can change. Then the `.old`/`.new` leftovers of
+//! the last swap are removed, and a thread ([`start_updates`]) checks
+//! [`UPDATE_FIRST_AFTER`] after the start and then every [`UPDATE_EVERY`],
+//! with the rate limit in `update-state.toml` in the protected folder (the
+//! window of the installed copy reads it there; the user may read the
+//! folder's files). Before each check it reads the settings again, only
+//! for `auto_update`, and checks the install folder again. The running
+//! indexer is not restarted: the new exe runs from the next start. Any
+//! other indexer logs [`UPDATE_OFF_NOT_INSTALLED`] (or why not) and never
+//! checks; a portable copy is updated by its window.
+//!
 //! [`PIPE_ENV`], `CARI_ROOTS` and `CARI_DATA_DIR` are test hooks. An
 //! elevated indexer in a release build ignores them (and logs a warning),
 //! so nobody can point a privileged process at other files or a pipe of
@@ -77,10 +92,17 @@ use cari_engine::log::{LOG_FILE, Level, init_log, log};
 use cari_engine::paths;
 use cari_engine::privacy::PrivacyMasks;
 use cari_engine::service::{ConnId, Service};
+use cari_engine::settings::Settings;
 use cari_ipc::pipe::{PIPE_ENV, PipeConn, PipeServer, PipeWaker, indexer_pipe_name};
 use cari_ipc::proto::{
     Lang, MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
 };
+use cari_ui::updates::outcome_line;
+use cari_update::{
+    Fetch, Outcome, STATE_FILE, UpdateConfig, UpdateThread, WinHttp, embedded_config, run_check,
+    spawn_loop,
+};
+use cari_win::install::{install_dir_is_protected, is_installed_copy};
 use cari_win::secure_dir::{ProtectedDir, on_console_event};
 use cari_win::session;
 
@@ -120,8 +142,30 @@ const CONSOLE_WAIT: Duration = Duration::from_secs(4);
 /// What Windows shows while logoff or shutdown waits for the save.
 const SESSION_REASON: &str = "Cari sedang menyimpan indeks / Cari is saving its index";
 
+pub use cari_ui::updates::{EVERY as UPDATE_EVERY, FIRST_AFTER as UPDATE_FIRST_AFTER};
+
+/// The start-up log line of an indexer not started from the installed
+/// copy (F27). The others: not elevated, install folder not protected, no
+/// release key in this build.
+pub const UPDATE_OFF_NOT_INSTALLED: &str = "update: off (not the installed copy)";
+const UPDATE_OFF_NOT_ELEVATED: &str = "update: off (not elevated)";
+const UPDATE_OFF_UNPROTECTED: &str = "update: off (the install folder is not protected)";
+const UPDATE_OFF_NO_KEY: &str = "update: off (this build has no release key)";
+const UPDATE_OFF_NO_EXE: &str = "update: off (own path unknown)";
+const UPDATE_ON: &str = "update: on (installed copy, checked by this indexer)";
+/// Logged (once while it lasts) when a check is skipped because the
+/// install folder is no longer one only administrators can change.
+pub const UPDATE_SKIPPED_UNPROTECTED: &str =
+    "update: skipped (the install folder is not protected)";
+/// Logged (once while it lasts) when the protected folder for the state
+/// file is missing: it is never created here (fail-closed).
+pub const UPDATE_SKIPPED_NO_STATE_FOLDER: &str =
+    "update: skipped (the folder of the state file is missing)";
+
 /// Runs the indexer until a client asks it to stop. Returns the exit code.
 pub fn run_indexer() -> i32 {
+    // Captured first: after a swap the running image has another name.
+    let exe = std::env::current_exe().ok();
     let elevated = cari_win::is_elevated();
     // SAFETY: nothing else runs yet: this is the first thing the indexer
     // does, before any thread is started.
@@ -168,12 +212,171 @@ pub fn run_indexer() -> i32 {
             &format!("{name} ignored: test hooks are off in an elevated release build"),
         );
     }
-    let code = run(&dir, &index_dir, server, &name, elevated);
+    let update = match &exe {
+        Some(exe) => plan(exe, elevated, &is_installed_copy, &install_dir_is_protected),
+        None => Err(UPDATE_OFF_NO_EXE),
+    };
+    let code = run(&dir, &index_dir, server, &name, elevated, update);
     drop(protected);
     code
 }
 
-fn run(dir: &Path, index_dir: &Path, server: PipeServer, name: &str, elevated: bool) -> i32 {
+/// The exe the indexer updates: `exe` itself, when the indexer is
+/// elevated, `exe` is the installed copy and its folder is protected.
+/// `None` otherwise: a portable copy is updated by its window.
+pub fn update_plan(
+    exe: &Path,
+    elevated: bool,
+    protected: &dyn Fn(&Path) -> io::Result<bool>,
+) -> Option<PathBuf> {
+    update_plan_with(exe, elevated, &is_installed_copy, protected)
+}
+
+/// [`update_plan`] with the installed-copy test given.
+pub fn update_plan_with(
+    exe: &Path,
+    elevated: bool,
+    is_installed: &dyn Fn(&Path) -> bool,
+    protected: &dyn Fn(&Path) -> io::Result<bool>,
+) -> Option<PathBuf> {
+    plan(exe, elevated, is_installed, protected).ok()
+}
+
+/// [`update_plan_with`], or the log line saying why not.
+fn plan(
+    exe: &Path,
+    elevated: bool,
+    is_installed: &dyn Fn(&Path) -> bool,
+    protected: &dyn Fn(&Path) -> io::Result<bool>,
+) -> Result<PathBuf, &'static str> {
+    if !is_installed(exe) {
+        return Err(UPDATE_OFF_NOT_INSTALLED);
+    }
+    if !elevated {
+        return Err(UPDATE_OFF_NOT_ELEVATED);
+    }
+    let dir = exe.parent().ok_or(UPDATE_OFF_NOT_INSTALLED)?;
+    match protected(dir) {
+        Ok(true) => Ok(exe.to_path_buf()),
+        _ => Err(UPDATE_OFF_UNPROTECTED),
+    }
+}
+
+/// What one tick of the update thread did.
+#[derive(Debug, PartialEq)]
+pub enum Tick {
+    /// `auto_update = false` in the settings: nothing was done.
+    OptedOut,
+    /// Not checked, for the reason given (a log line).
+    Refused(&'static str),
+    Checked(Outcome),
+}
+
+/// One tick of the installed copy's update thread. The settings in
+/// `data_dir` are read again, for `auto_update` only (a missing or invalid
+/// file means on). The state file's folder must exist: it is the protected
+/// folder, and [`cari_update::UpdateState::save`] would otherwise create an
+/// unprotected one. The install folder must still be `protected`. Then
+/// [`run_check`].
+pub fn update_tick(
+    cfg: &UpdateConfig,
+    data_dir: &Path,
+    fetch: &dyn Fetch,
+    protected: &dyn Fn(&Path) -> io::Result<bool>,
+    now: i64,
+) -> Tick {
+    if !Settings::load(data_dir).0.auto_update {
+        return Tick::OptedOut;
+    }
+    if !cfg.state_file.parent().is_some_and(Path::is_dir) {
+        return Tick::Refused(UPDATE_SKIPPED_NO_STATE_FOLDER);
+    }
+    let install_dir = cfg.target_exe.parent().unwrap_or(Path::new(""));
+    if !matches!(protected(install_dir), Ok(true)) {
+        return Tick::Refused(UPDATE_SKIPPED_UNPROTECTED);
+    }
+    Tick::Checked(run_check(cfg, fetch, now))
+}
+
+/// Whether a folder is one only administrators can change, as
+/// [`install_dir_is_protected`] answers.
+pub type InstallDirCheck = dyn Fn(&Path) -> io::Result<bool> + Send;
+
+/// Starts the update thread: [`update_tick`] after `first_after`, then
+/// every `every`. Each outcome but [`Outcome::NotDue`] is logged; a
+/// refusal once while it lasts. Dropping the thread stops it.
+pub fn start_updates(
+    cfg: UpdateConfig,
+    data_dir: PathBuf,
+    fetch: Box<dyn Fetch>,
+    protected: Box<InstallDirCheck>,
+    first_after: Duration,
+    every: Duration,
+) -> UpdateThread {
+    let mut refused: Option<&'static str> = None;
+    spawn_loop(first_after, every, move |now| {
+        match update_tick(&cfg, &data_dir, fetch.as_ref(), protected.as_ref(), now) {
+            Tick::OptedOut => refused = None,
+            Tick::Refused(why) => {
+                if refused != Some(why) {
+                    log(Level::Warn, why);
+                    refused = Some(why);
+                }
+            }
+            Tick::Checked(outcome) => {
+                refused = None;
+                if let Some((level, line)) = outcome_line(&outcome) {
+                    log(level, &line);
+                }
+            }
+        }
+    })
+}
+
+/// The update thread of the installed copy, after removing the leftovers
+/// of the last swap; `None` (logged why) when this indexer does not update.
+fn updates_for(
+    update: Result<PathBuf, &'static str>,
+    data_dir: &Path,
+    index_dir: &Path,
+) -> Option<UpdateThread> {
+    let target = match update {
+        Ok(target) => target,
+        Err(why) => {
+            log(Level::Info, why);
+            return None;
+        }
+    };
+    let removed = cari_update::swap::cleanup(&target);
+    if removed > 0 {
+        log(
+            Level::Info,
+            &format!("update: removed {removed} old exe(s)"),
+        );
+    }
+    let Some(cfg) = embedded_config(target, index_dir.join(STATE_FILE)) else {
+        log(Level::Info, UPDATE_OFF_NO_KEY);
+        return None;
+    };
+    log(Level::Info, UPDATE_ON);
+    Some(start_updates(
+        cfg,
+        data_dir.to_path_buf(),
+        Box::new(WinHttp),
+        Box::new(install_dir_is_protected),
+        UPDATE_FIRST_AFTER,
+        UPDATE_EVERY,
+    ))
+}
+
+fn run(
+    dir: &Path,
+    index_dir: &Path,
+    server: PipeServer,
+    name: &str,
+    elevated: bool,
+    update: Result<PathBuf, &'static str>,
+) -> i32 {
     let (_, warning) = load::apply_settings(dir);
     if let Some(w) = warning {
         log(Level::Warn, &w);
@@ -197,6 +400,8 @@ fn run(dir: &Path, index_dir: &Path, server: PipeServer, name: &str, elevated: b
     let done = Arc::new(Done::default());
     watch_console(&stop, &by_console, &server.waker(), &done);
 
+    // Before the volumes load, so the leftovers of the last swap go at once.
+    let updates = updates_for(update, dir, index_dir);
     let volumes = load_volumes(index_dir, false, &AtomicBool::new(false), true);
     let svc = Service::with_privacy(volumes, index_dir.to_path_buf(), PrivacyMasks::default());
     let live = Live::start(Arc::clone(&svc), LiveConfig::default());
@@ -245,6 +450,9 @@ fn run(dir: &Path, index_dir: &Path, server: PipeServer, name: &str, elevated: b
         }
         None => {}
     }
+    // Stops with the live threads; a download in progress is left to end
+    // with the process.
+    drop(updates);
     live.stop();
     if let Ok(h) = watchdog {
         let _ = h.join();
