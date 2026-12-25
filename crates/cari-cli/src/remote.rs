@@ -20,10 +20,13 @@ use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cari_core::i18n::Msg;
 pub use cari_ipc::client::{CONNECT_TIMEOUT, HELLO_TIMEOUT, REPLY_TIMEOUT};
 use cari_ipc::client::{HandshakeError, Session};
 use cari_ipc::pipe::{PipeClient, PipeConn, indexer_pipe_name, pipe_exists};
 use cari_ipc::proto::{HitRow, Request, Response, SearchReq, VolumeStatus};
+
+use crate::output::both;
 
 /// Most rows asked for at once (the indexer may send fewer).
 pub const PAGE: usize = 10_000;
@@ -248,27 +251,29 @@ pub enum StopError {
 }
 
 impl std::fmt::Display for StopError {
+    /// In English and Malay ([`both`]): a role writes it where the user's
+    /// language is not known.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            StopError::NotCari(e) => write!(f, "{e}"),
-            StopError::Busy(wait) => write!(
-                f,
-                "the indexer stayed busy for {} s and did not take the request to stop",
-                wait.as_secs()
+        let detail = |e: &dyn std::fmt::Display| e.to_string();
+        let text = match self {
+            StopError::NotCari(e) => both(Msg::StopNotCari, &[("detail", &detail(e))]),
+            StopError::Busy(wait) => both(
+                Msg::IndexerStopBusy,
+                &[("secs", &wait.as_secs().to_string())],
             ),
             StopError::OtherVersion(Some(e)) => {
-                write!(f, "an indexer of another version would not stop: {e}")
+                format!("{}: {e}", both(Msg::StopOtherVersion, &[]))
             }
-            StopError::OtherVersion(None) => {
-                write!(f, "an indexer of another version would not stop")
-            }
-            StopError::Refused(m) => write!(f, "the indexer refused to stop: {m}"),
-            StopError::NoAnswer(e) => write!(f, "the indexer did not answer: {e}"),
-            StopError::StillRunning(wait) => {
-                write!(f, "the indexer still runs after {} s", wait.as_secs())
-            }
-            StopError::Pipe(e) => write!(f, "{e}"),
-        }
+            StopError::OtherVersion(None) => both(Msg::StopOtherVersion, &[]),
+            StopError::Refused(m) => both(Msg::StopRefused, &[("detail", m)]),
+            StopError::NoAnswer(e) => both(Msg::StopNoAnswer, &[("detail", &detail(e))]),
+            StopError::StillRunning(wait) => both(
+                Msg::ErrIndexerStillRunning,
+                &[("secs", &wait.as_secs().to_string())],
+            ),
+            StopError::Pipe(e) => both(Msg::StopPipe, &[("detail", &detail(e))]),
+        };
+        f.write_str(&text)
     }
 }
 

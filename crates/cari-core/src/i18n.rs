@@ -210,6 +210,38 @@ pub enum Msg {
     /// An elevated role (`--autostart-on`, ...) was started without
     /// administrator rights.
     AutostartNotElevated,
+    /// `cari buang` removed what it may, but the install folder goes only
+    /// at the next restart; `{dir}` is the data folder the user may delete.
+    UninstallDoneAtReboot,
+    /// Unelevated `cari buang` could not tell whether the logon task
+    /// remains; `{detail}` is the OS error.
+    UninstallTaskUnknown,
+    /// The exe could not be put at `{path}`; `{detail}` is the OS error.
+    AutostartInstallFailed,
+    /// The source exe `{path}` is a link or not a file.
+    AutostartSourceNotFile,
+    /// The source exe `{path}` is larger than `{max}` bytes.
+    AutostartSourceTooLarge,
+    /// The file at `{path}` is not the exe this process runs from (the one
+    /// approved in UAC).
+    AutostartSourceNotImage,
+    /// The install exe path `{path}` has no folder.
+    AutostartNoFolder,
+    /// The user of this process's token is unknown; `{detail}`.
+    AutostartNoUser,
+    /// The installed indexer's update record at `{path}` could not be
+    /// removed; `{detail}`.
+    AutostartStateNotReset,
+    /// The indexer pipe belongs to another program; `{detail}`.
+    StopNotCari,
+    /// An indexer of another version would not stop.
+    StopOtherVersion,
+    /// The indexer refused to stop; `{detail}` is its reason.
+    StopRefused,
+    /// The indexer did not answer; `{detail}`.
+    StopNoAnswer,
+    /// The indexer pipe could not be checked; `{detail}`.
+    StopPipe,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -560,6 +592,55 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::Ms, Msg::AutostartNotElevated) => "Hak pentadbir diperlukan untuk ini.",
         (Lang::En, Msg::AutostartNotElevated) => "Administrator rights are needed for this.",
+        (Lang::Ms, Msg::UninstallDoneAtReboot) => {
+            "Cari telah dibuang; salinan dalam Program Files hilang selepas komputer dimulakan \
+             semula. Tetapan dan fail indeks anda kekal dalam {dir}; padam folder itu jika \
+             tidak diperlukan lagi."
+        }
+        (Lang::En, Msg::UninstallDoneAtReboot) => {
+            "Cari was removed; the Program Files copy goes when the computer restarts. Your \
+             settings and index files stay in {dir}; delete that folder if you no longer need \
+             them."
+        }
+        (Lang::Ms, Msg::UninstallTaskUnknown) => {
+            "Tidak dapat dipastikan sama ada tugas log masuk Cari masih ada ({detail})."
+        }
+        (Lang::En, Msg::UninstallTaskUnknown) => {
+            "Cannot tell whether Cari's logon task remains ({detail})."
+        }
+        (Lang::Ms, Msg::AutostartInstallFailed) => "Tidak dapat memasang {path}: {detail}",
+        (Lang::En, Msg::AutostartInstallFailed) => "Cannot install {path}: {detail}",
+        (Lang::Ms, Msg::AutostartSourceNotFile) => "{path} bukan fail biasa; ia tidak digunakan.",
+        (Lang::En, Msg::AutostartSourceNotFile) => "{path} is not a plain file; refusing it.",
+        (Lang::Ms, Msg::AutostartSourceTooLarge) => "{path} lebih besar daripada {max} bait.",
+        (Lang::En, Msg::AutostartSourceTooLarge) => "{path} is larger than {max} bytes.",
+        (Lang::Ms, Msg::AutostartSourceNotImage) => {
+            "{path} bukan program yang sedang berjalan (yang diluluskan dalam UAC); ia tidak \
+             disalin."
+        }
+        (Lang::En, Msg::AutostartSourceNotImage) => {
+            "{path} is not the program that runs (the one approved in UAC); refusing to copy it."
+        }
+        (Lang::Ms, Msg::AutostartNoFolder) => "{path} tiada folder.",
+        (Lang::En, Msg::AutostartNoFolder) => "{path} has no folder.",
+        (Lang::Ms, Msg::AutostartNoUser) => "Pengguna semasa tidak diketahui: {detail}",
+        (Lang::En, Msg::AutostartNoUser) => "The current user is unknown: {detail}",
+        (Lang::Ms, Msg::AutostartStateNotReset) => {
+            "Rekod kemas kini {path} tidak dapat dibuang: {detail}"
+        }
+        (Lang::En, Msg::AutostartStateNotReset) => {
+            "The update record {path} could not be removed: {detail}"
+        }
+        (Lang::Ms, Msg::StopNotCari) => "Paip pengindeks dipegang oleh program lain: {detail}",
+        (Lang::En, Msg::StopNotCari) => "The indexer pipe is held by another program: {detail}",
+        (Lang::Ms, Msg::StopOtherVersion) => "Pengindeks versi lain tidak mahu berhenti",
+        (Lang::En, Msg::StopOtherVersion) => "An indexer of another version would not stop",
+        (Lang::Ms, Msg::StopRefused) => "Pengindeks enggan berhenti: {detail}",
+        (Lang::En, Msg::StopRefused) => "The indexer refused to stop: {detail}",
+        (Lang::Ms, Msg::StopNoAnswer) => "Pengindeks tidak menjawab: {detail}",
+        (Lang::En, Msg::StopNoAnswer) => "The indexer did not answer: {detail}",
+        (Lang::Ms, Msg::StopPipe) => "Paip pengindeks tidak dapat disemak: {detail}",
+        (Lang::En, Msg::StopPipe) => "The indexer pipe could not be checked: {detail}",
     }
 }
 
@@ -633,6 +714,20 @@ mod tests {
             (Msg::UninstallDone, &["{dir}"][..]),
             (Msg::AutostartUnsafeDir, &["{dir}"][..]),
             (Msg::AutostartNotElevated, &[][..]),
+            (Msg::UninstallDoneAtReboot, &["{dir}"][..]),
+            (Msg::UninstallTaskUnknown, &["{detail}"][..]),
+            (Msg::AutostartInstallFailed, &["{path}", "{detail}"][..]),
+            (Msg::AutostartSourceNotFile, &["{path}"][..]),
+            (Msg::AutostartSourceTooLarge, &["{path}", "{max}"][..]),
+            (Msg::AutostartSourceNotImage, &["{path}"][..]),
+            (Msg::AutostartNoFolder, &["{path}"][..]),
+            (Msg::AutostartNoUser, &["{detail}"][..]),
+            (Msg::AutostartStateNotReset, &["{path}", "{detail}"][..]),
+            (Msg::StopNotCari, &["{detail}"][..]),
+            (Msg::StopOtherVersion, &[][..]),
+            (Msg::StopRefused, &["{detail}"][..]),
+            (Msg::StopNoAnswer, &["{detail}"][..]),
+            (Msg::StopPipe, &["{detail}"][..]),
         ] {
             let (ms, en) = (t(Lang::Ms, m), t(Lang::En, m));
             assert!(!ms.is_empty() && !en.is_empty(), "{m:?}");

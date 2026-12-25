@@ -129,11 +129,11 @@ fn role(arg: &str) -> Option<fn() -> i32> {
 }
 
 /// The command line's language: the settings' when they name one (as the
-/// window does), else Windows'.
+/// window does), else Windows'. Only read: the data folder is not made.
 #[cfg(windows)]
 fn cli_lang() -> cari_core::i18n::Lang {
     let os = cari_win::ui_lang();
-    match cari_engine::paths::data_dir() {
+    match cari_engine::paths::data_dir_path() {
         Ok(dir) => cari_ui::lang_of(&cari_engine::settings::Settings::load(&dir).0, os),
         Err(_) => os,
     }
@@ -200,6 +200,7 @@ fn main() {
 mod app {
     use std::time::{Duration, Instant, SystemTime};
 
+    use cari_cli::autostart::DirRemoval;
     use cari_cli::output::{self, Offer, Out, Printed, err_line, msg, warning_line};
     use cari_cli::remote::{BUSY_WAIT, Failure, Remote, STOP_WAIT, StopError, stop_indexer_on};
     use cari_core::VolumeIndex;
@@ -514,9 +515,16 @@ mod app {
             }
         };
         let elevated = cari_win::is_elevated();
-        if elevated && let Err(e) = cari_cli::autostart::uninstall(&sid) {
-            err_line(&format!("cari: {e}"));
-            return ERROR;
+        let mut done = Msg::UninstallDone;
+        if elevated {
+            match cari_cli::autostart::uninstall(&sid) {
+                Ok(DirRemoval::AtReboot) => done = Msg::UninstallDoneAtReboot,
+                Ok(_) => {}
+                Err(e) => {
+                    err_line(&format!("cari: {e}"));
+                    return ERROR;
+                }
+            }
         }
         if let Err(e) = cari_shell::autostart::remove_run_entry() {
             err_line(&format!("cari: {e}"));
@@ -526,17 +534,30 @@ mod app {
             let index_left = cari_cli::autostart::data_dirs()
                 .iter()
                 .any(|d| std::fs::symlink_metadata(paths::indexer_dir(d)).is_ok());
-            if index_left || cari_shell::autostart::task_registered(&sid) {
+            // A task that cannot be checked may remain.
+            let task_left = match cari_shell::autostart::task_state(&sid) {
+                Ok(left) => left,
+                Err(e) => {
+                    err_line(&msg(
+                        lang,
+                        Msg::UninstallTaskUnknown,
+                        &[("detail", &e.to_string())],
+                    ));
+                    true
+                }
+            };
+            if index_left || task_left {
                 err_line(t(lang, Msg::UninstallNeedsAdmin));
                 return ERROR;
             }
         }
-        let dir = paths::data_dir()
+        // Named, not made: nothing is left behind for the user to delete.
+        let dir = paths::data_dir_path()
             .map(|d| d.display().to_string())
             .unwrap_or_default();
         let mut out = Out::new(std::io::stdout().lock());
         match out
-            .line(&msg(lang, Msg::UninstallDone, &[("dir", &dir)]))
+            .line(&msg(lang, done, &[("dir", &dir)]))
             .and_then(|()| out.flush())
         {
             Ok(()) => HITS,

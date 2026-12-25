@@ -153,3 +153,17 @@ fn buang_unelevated_removes_run_entry_only() {
     // The folder is not touched without rights.
     assert!(data.0.join("indexer").exists());
 }
+
+#[test]
+fn buang_unelevated_leaves_no_data_folder_behind() {
+    if elevated_skip("buang_unelevated_leaves_no_data_folder_behind") {
+        return;
+    }
+    let base = Temp::new("buang-clean");
+    let never = Temp(base.0.join("never-made"));
+    let out = cari(&never, "buang-clean", &["buang"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(!never.0.exists(), "buang made {}", never.0.display());
+    // It still names the folder the user may delete.
+    assert!(text(&out).contains("never-made"), "{}", text(&out));
+}

@@ -159,9 +159,17 @@ pub fn delete_task(sid: &str) -> io::Result<bool> {
 }
 
 /// Whether the task of user `sid` is registered (and this user may see
-/// it). Any failure counts as not registered.
+/// it). Any failure counts as not registered; [`task_state`] tells a
+/// failure apart.
 pub fn task_registered(sid: &str) -> bool {
-    task_registered_in(&task_folder(), sid)
+    task_state(sid).unwrap_or(false)
+}
+
+/// Whether the task of user `sid` is registered: `Ok(false)` only when the
+/// scheduler says the task (or its folder) does not exist, an error when
+/// it cannot tell (no access, no scheduler, a malformed SID).
+pub fn task_state(sid: &str) -> io::Result<bool> {
+    task_state_in(&task_folder(), sid)
 }
 
 /// Starts the task of user `sid` now. `Ok(false)` when it is not
@@ -253,20 +261,22 @@ fn delete_task_in(folder: &str, sid: &str) -> io::Result<bool> {
     })
 }
 
-fn task_registered_in(folder: &str, sid: &str) -> bool {
-    if check_sid(sid).is_err() {
-        return false;
-    }
+fn task_state_in(folder: &str, sid: &str) -> io::Result<bool> {
+    check_sid(sid)?;
     let (folder, sid) = (folder.to_string(), sid.to_string());
     with_scheduler(move |svc| {
         // SAFETY: as in register_task_in.
         unsafe {
-            svc.GetFolder(&BSTR::from(folder.as_str()))?
-                .GetTask(&BSTR::from(sid.as_str()))?;
+            match svc
+                .GetFolder(&BSTR::from(folder.as_str()))
+                .and_then(|dir| dir.GetTask(&BSTR::from(sid.as_str())))
+            {
+                Ok(_) => Ok(true),
+                Err(e) if is_not_found(&e) => Ok(false),
+                Err(e) => Err(e),
+            }
         }
-        Ok(())
     })
-    .is_ok()
 }
 
 fn run_task_in(folder: &str, sid: &str) -> io::Result<bool> {
@@ -599,7 +609,16 @@ mod tests {
         // A folder that does not exist either.
         let folder = format!(r"\CariTest\{}", std::process::id());
         assert!(!run_task_in(&folder, sid).unwrap());
-        assert!(!task_registered_in(&folder, sid));
+        assert!(!task_state_in(&folder, sid).unwrap());
+    }
+
+    #[test]
+    fn task_state_tells_a_failure_from_no_task() {
+        let folder = format!(r"\CariTest\{}", std::process::id());
+        assert!(!task_state_in(&folder, "S-1-5-21-1-2-3-999").unwrap());
+        assert!(task_state_in(&folder, "not-a-sid").is_err());
+        assert!(task_state("not-a-sid").is_err());
+        assert!(!task_registered("not-a-sid"));
     }
 
     #[test]
@@ -641,7 +660,7 @@ mod tests {
         let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
         register_task_in(&folder, &sid, cmd, "/c exit 0").unwrap();
         let outcome = (|| -> io::Result<()> {
-            assert!(task_registered_in(&folder, &sid));
+            assert!(task_state_in(&folder, &sid)?);
             assert!(run_task_in(&folder, &sid)?);
             Ok(())
         })();
@@ -653,7 +672,7 @@ mod tests {
         });
         outcome.unwrap();
         assert!(emptied.unwrap());
-        assert!(!task_registered_in(&folder, &sid));
+        assert!(!task_state_in(&folder, &sid).unwrap());
         let gone = with_scheduler(move |svc| {
             unsafe { svc.GetFolder(&BSTR::from(folder.as_str())) }.map(|_| ())
         })

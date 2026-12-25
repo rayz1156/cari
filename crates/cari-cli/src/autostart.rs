@@ -17,7 +17,7 @@
 //! with [`fatal_line`] in the data folder's [`USER_LOG_FILE`], where the
 //! window that started it finds the line by the role's pid.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +28,7 @@ use cari_update::MAX_EXE;
 use cari_win::install::is_same_file_path;
 
 use crate::hooks;
+use crate::output::both;
 use crate::remote::{STOP_WAIT, stop_running_indexer};
 
 /// The role did its work.
@@ -94,6 +95,12 @@ pub struct OnDeps<'a> {
     /// Whether only administrators can change the folder
     /// ([`cari_win::install::install_dir_is_protected`] in the roles).
     pub protected: &'a dyn Fn(&Path) -> io::Result<bool>,
+    /// Whether the opened source is the image this process runs from, the
+    /// one approved in UAC ([`is_running_image`] in the roles).
+    pub is_running_image: &'a dyn Fn(&File) -> io::Result<bool>,
+    /// Called once the exe was copied, before the task is registered and
+    /// started (the roles drop the installed indexer's update record, F9).
+    pub after_copy: &'a dyn Fn(),
 }
 
 /// The install folder exists with permissions that let others change it.
@@ -118,8 +125,9 @@ impl std::error::Error for UnsafeDir {}
 /// The install folder is made when missing; made or found, it must be one
 /// only administrators can change ([`UnsafeDir`] otherwise, before
 /// anything is written or registered). Only the exe is copied, never a
-/// `cari.portable` beside it. When `src_exe` is the installed exe itself,
-/// nothing is copied. An indexer that cannot be stopped does not stop the
+/// `cari.portable` beside it, and only when the file opened at `src_exe` is
+/// the image this process runs from (a file put at that path since is
+/// refused). When `src_exe` is the installed exe itself, nothing is copied. An indexer that cannot be stopped does not stop the
 /// rest: the task's indexer then finds the pipe taken and exits, and the
 /// installed one starts at the next logon.
 pub fn turn_on(
@@ -142,10 +150,18 @@ pub fn turn_on(
     }
     let target = install_dir.join(EXE_NAME);
     if !is_same_file_path(src_exe, &target) {
-        let bytes = read_exe(src_exe)?;
-        cari_update::swap::install(&target, &bytes)
-            .map_err(|e| io::Error::other(format!("cannot install {}: {e}", target.display())))?;
+        let bytes = read_exe(src_exe, deps.is_running_image)?;
+        cari_update::swap::install(&target, &bytes).map_err(|e| {
+            io::Error::other(both(
+                Msg::AutostartInstallFailed,
+                &[
+                    ("path", &target.display().to_string()),
+                    ("detail", &e.to_string()),
+                ],
+            ))
+        })?;
         cari_update::swap::cleanup(&target);
+        (deps.after_copy)();
     }
     tasks.register(sid, &target)?;
     let _ = (deps.stop)();
@@ -169,6 +185,9 @@ pub fn turn_off(
     install_dir: &Path,
     deps: &OffDeps,
 ) -> io::Result<DirRemoval> {
+    // Review M3, left as is: an indexer that does not stop (hung, or a
+    // pipe squatted by another program) blocks turning off and uninstall,
+    // so that nothing changes; the role's FATAL line names the cause.
     (deps.stop)()?;
     if !tasks.delete(sid)? {
         return Ok(DirRemoval::Kept);
@@ -201,7 +220,10 @@ fn remove_install_dir(dir: &Path, deps: &OffDeps) -> io::Result<DirRemoval> {
         if removed.is_ok() {
             continue;
         }
-        // A running exe can be renamed but not deleted.
+        // A running exe can be renamed but not deleted. Review M4, left as
+        // is: when the rename or the scheduling fails, the task is already
+        // gone and the folder half emptied; the role fails, and running it
+        // again (or the window's reconcile) finishes the job.
         let doomed = if is_same_file_path(&path, &target) {
             let old = free_old_name(&target);
             fs::rename(&path, &old)?;
@@ -237,9 +259,10 @@ fn free_old_name(target: &Path) -> PathBuf {
 }
 
 /// Reads the exe at `src`, at most [`MAX_EXE`] bytes, through a handle that
-/// lets nobody write or delete it meanwhile and that refuses a reparse
-/// point.
-fn read_exe(src: &Path) -> io::Result<Vec<u8>> {
+/// lets nobody write, rename or delete it meanwhile and that refuses a
+/// reparse point, once `is_image` says the opened file is the running
+/// image.
+fn read_exe(src: &Path, is_image: &dyn Fn(&File) -> io::Result<bool>) -> io::Result<Vec<u8>> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
@@ -251,20 +274,101 @@ fn read_exe(src: &Path) -> io::Result<Vec<u8>> {
         .open(src)?;
     let meta = file.metadata()?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
-        return Err(io::Error::other(format!(
-            "{} is not a plain file; refusing it",
-            src.display()
+        return Err(io::Error::other(both(
+            Msg::AutostartSourceNotFile,
+            &[("path", &src.display().to_string())],
         )));
+    }
+    // The handle blocks renames from here on, so the file cannot be
+    // swapped after this check.
+    if !is_image(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            both(
+                Msg::AutostartSourceNotImage,
+                &[("path", &src.display().to_string())],
+            ),
+        ));
     }
     let mut bytes = Vec::new();
     file.take(MAX_EXE as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_EXE {
-        return Err(io::Error::other(format!(
-            "{} is larger than {MAX_EXE} bytes",
-            src.display()
+        return Err(io::Error::other(both(
+            Msg::AutostartSourceTooLarge,
+            &[
+                ("path", &src.display().to_string()),
+                ("max", &MAX_EXE.to_string()),
+            ],
         )));
     }
     Ok(bytes)
+}
+
+/// A file's identity: its volume's serial number and its file index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    volume: u32,
+    index: u64,
+}
+
+/// The identity of the file open as `file`.
+pub fn file_id(file: &File) -> io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: plain data; zeroes are a valid value.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the call; `info` is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume: info.dwVolumeSerialNumber,
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+/// The identity of the image this process runs from, found through the
+/// current name of the mapped image (which follows a rename), not the path
+/// it was started by.
+pub fn running_image_id() -> io::Result<FileId> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: a null name gives this process's exe module, mapped for the
+    // process's life; `buf` is writable for its length.
+    let len = unsafe {
+        K32GetMappedFileNameW(
+            GetCurrentProcess(),
+            GetModuleHandleW(std::ptr::null()) as *const _,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    // `\Device\HarddiskVolumeN\...`, opened through the NT namespace.
+    let mut path = std::ffi::OsString::from(r"\\?\GLOBALROOT");
+    path.push(std::ffi::OsString::from_wide(&buf[..len]));
+    let image = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(PathBuf::from(path))?;
+    file_id(&image)
+}
+
+/// Whether `file` is the image this process runs from.
+pub fn is_running_image(file: &File) -> io::Result<bool> {
+    Ok(file_id(file)? == running_image_id()?)
 }
 
 /// Deletes `path` (a file, or a folder empty by then) at the next reboot.
@@ -288,9 +392,12 @@ fn stop_indexer() -> io::Result<bool> {
 /// The install folder, `<Program Files>\Cari`.
 fn install_dir() -> io::Result<PathBuf> {
     let exe = cari_win::install::installed_exe()?;
-    exe.parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| io::Error::other(format!("{} has no folder", exe.display())))
+    exe.parent().map(Path::to_path_buf).ok_or_else(|| {
+        io::Error::other(both(
+            Msg::AutostartNoFolder,
+            &[("path", &exe.display().to_string())],
+        ))
+    })
 }
 
 /// `--autostart-on`. Exit [`EXIT_OK`], [`EXIT_FAILED`] or
@@ -328,7 +435,7 @@ fn role(work: impl FnOnce(&str) -> io::Result<()>) -> i32 {
         return fail(&reason, EXIT_NOT_ELEVATED);
     }
     let result = cari_win::current_user_sid()
-        .map_err(|e| io::Error::other(format!("current user unknown: {e}")))
+        .map_err(|e| io::Error::other(both(Msg::AutostartNoUser, &[("detail", &e.to_string())])))
         .and_then(|sid| work(&sid));
     match result {
         Ok(()) => EXIT_OK,
@@ -354,12 +461,26 @@ fn fail(reason: &str, code: i32) -> i32 {
     code
 }
 
+/// Reports something that went wrong without failing the role, on stderr
+/// and in the data folder's [`USER_LOG_FILE`].
+fn note(reason: &str) {
+    eprintln!("cari: {reason}");
+    if let Ok(dir) = paths::data_dir() {
+        let line = format!("{} cari: {reason}", cari_engine::log::timestamp());
+        let _ = cari_win::userfile::append_line_no_follow(&dir.join(USER_LOG_FILE), &line);
+    }
+}
+
 /// Start with Windows on, from this exe, for user `sid`.
 fn autostart_on(sid: &str) -> io::Result<()> {
     let src = std::env::current_exe()?;
     let dir = install_dir()?;
-    forget_pending_update(sid);
     let protected = |d: &Path| cari_win::install::install_dir_is_protected(d);
+    let after_copy = || {
+        if let Err(e) = forget_pending_update(sid) {
+            note(&e.to_string());
+        }
+    };
     turn_on(
         sid,
         &src,
@@ -368,22 +489,41 @@ fn autostart_on(sid: &str) -> io::Result<()> {
         &OnDeps {
             stop: &stop_indexer,
             protected: &protected,
+            is_running_image: &is_running_image,
+            after_copy: &after_copy,
         },
     )
 }
 
 /// The installed indexer's record of an update it put on disk no longer
-/// holds once another exe is copied over it: the record goes, so the next
-/// check compares with the exe that runs.
-fn forget_pending_update(sid: &str) {
-    let Ok(data) = paths::installed_data_dir() else {
-        return;
-    };
+/// holds once another exe is copied over it (F9): the record goes, so the
+/// next check compares with the exe that runs.
+fn forget_pending_update(sid: &str) -> io::Result<()> {
+    let data = paths::installed_data_dir()?;
     if !paths::indexer_dir(&data).is_dir() {
-        return;
+        return Ok(());
     }
-    if let Ok(own) = hooks::protected_dir(&data, sid) {
-        let _ = fs::remove_file(own.path().join(cari_update::STATE_FILE));
+    let own = hooks::protected_dir(&data, sid)
+        .map_err(|e| io::Error::other(hooks::protected_dir_problem(&data, &e)))?;
+    forget_state_in(own.path())
+}
+
+/// Removes the update record from the indexer folder `own`; one that is
+/// not there is fine.
+fn forget_state_in(own: &Path) -> io::Result<()> {
+    let state = own.join(cari_update::STATE_FILE);
+    match fs::remove_file(&state) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
+            e.kind(),
+            both(
+                Msg::AutostartStateNotReset,
+                &[
+                    ("path", &state.display().to_string()),
+                    ("detail", &e.to_string()),
+                ],
+            ),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -402,9 +542,10 @@ fn autostart_off(sid: &str) -> io::Result<DirRemoval> {
 
 /// The data folders whose protected `indexer` folder Cari may have made
 /// for this user: this exe's (portable or not) and the installed copy's.
+/// Neither is created.
 pub fn data_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for dir in [paths::data_dir(), paths::installed_data_dir()]
+    for dir in [paths::data_dir_path(), paths::installed_data_dir()]
         .into_iter()
         .flatten()
     {
@@ -531,12 +672,15 @@ mod tests {
             checked.borrow_mut().push(dir.to_path_buf());
             Ok(true)
         };
+        let after_copy = || log.borrow_mut().push("after_copy".into());
         let deps = OnDeps {
             stop: &stop,
             protected: &protected,
+            is_running_image: &|_| Ok(true),
+            after_copy: &after_copy,
         };
         turn_on(SID, &src, &tasks, &install, &deps).unwrap();
-        assert_eq!(*log.borrow(), ["register", "stop", "run"]);
+        assert_eq!(*log.borrow(), ["after_copy", "register", "stop", "run"]);
         assert_eq!(
             fs::read(install.join("cari.exe")).unwrap(),
             b"MZ cari 1.2.0"
@@ -574,6 +718,8 @@ mod tests {
         let deps = OnDeps {
             stop: &stop,
             protected: &|_| Ok(false),
+            is_running_image: &|_| Ok(true),
+            after_copy: &|| {},
         };
         let err = turn_on(SID, &src, &tasks, &install, &deps).unwrap_err();
         let unsafe_dir = err
@@ -591,6 +737,8 @@ mod tests {
         let deps = OnDeps {
             stop: &stop,
             protected: &|_| Err(io::Error::other("no ACL")),
+            is_running_image: &|_| Ok(true),
+            after_copy: &|| {},
         };
         assert!(turn_on(SID, &src, &tasks, &install, &deps).is_err());
         assert!(log.borrow().is_empty());
@@ -606,6 +754,8 @@ mod tests {
         let deps = OnDeps {
             stop: &|| Ok(false),
             protected: &|_| Ok(false),
+            is_running_image: &|_| Ok(true),
+            after_copy: &|| {},
         };
         assert!(turn_on(SID, &src, &tasks, &install, &deps).is_err());
         assert!(log.borrow().is_empty());
@@ -625,9 +775,12 @@ mod tests {
             log.borrow_mut().push("stop".into());
             Ok(false)
         };
+        let after_copy = || log.borrow_mut().push("after_copy".into());
         let deps = OnDeps {
             stop: &stop,
             protected: &|_| Ok(true),
+            is_running_image: &|_| Ok(true),
+            after_copy: &after_copy,
         };
         // Named another way (case), it is still the same file.
         let src = PathBuf::from(exe.to_string_lossy().to_uppercase());
@@ -653,6 +806,8 @@ mod tests {
         let deps = OnDeps {
             stop: &|| Ok(false),
             protected: &|_| Ok(true),
+            is_running_image: &|_| Ok(true),
+            after_copy: &|| {},
         };
         assert!(turn_on(SID, &src, &tasks, &install, &deps).is_err());
         assert!(log.borrow().is_empty());
@@ -669,9 +824,81 @@ mod tests {
         let deps = OnDeps {
             stop: &|| Err(io::Error::other("busy")),
             protected: &|_| Ok(true),
+            is_running_image: &|_| Ok(true),
+            after_copy: &|| {},
         };
         turn_on(SID, &src, &tasks, &install, &deps).unwrap();
         assert_eq!(*log.borrow(), ["register", "run"]);
+    }
+
+    #[test]
+    fn turn_on_refuses_a_file_that_is_not_the_running_image() {
+        // I1: the file at the exe's path was swapped after UAC.
+        let tmp = Temp::new("not-image");
+        let src = source(&tmp, b"MZ planted");
+        let install = tmp.0.join("Cari");
+        let log = RefCell::new(Vec::new());
+        let tasks = FakeTasks::new(&log, true);
+        let after_copy = || log.borrow_mut().push("after_copy".into());
+        let deps = OnDeps {
+            stop: &|| Ok(true),
+            protected: &|_| Ok(true),
+            is_running_image: &|_| Ok(false),
+            after_copy: &after_copy,
+        };
+        let err = turn_on(SID, &src, &tasks, &install, &deps).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let text = err.to_string();
+        assert!(text.contains("approved in UAC"), "{text}");
+        assert!(text.contains("diluluskan dalam UAC"), "{text}");
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+        assert!(!install.join("cari.exe").exists());
+
+        // A check that fails is a refusal too.
+        let deps = OnDeps {
+            is_running_image: &|_| Err(io::Error::other("no name")),
+            ..deps
+        };
+        assert!(turn_on(SID, &src, &tasks, &install, &deps).is_err());
+        assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn file_ids_tell_the_running_image_from_other_files() {
+        let tmp = Temp::new("file-id");
+        let a = tmp.0.join("a.exe");
+        let b = tmp.0.join("b.exe");
+        fs::write(&a, b"MZ a").unwrap();
+        fs::write(&b, b"MZ a").unwrap();
+        let id_a = file_id(&File::open(&a).unwrap()).unwrap();
+        assert_eq!(id_a, file_id(&File::open(&a).unwrap()).unwrap());
+        assert_ne!(id_a, file_id(&File::open(&b).unwrap()).unwrap());
+
+        let me = std::env::current_exe().unwrap();
+        let mine = File::open(&me).unwrap();
+        assert_eq!(running_image_id().unwrap(), file_id(&mine).unwrap());
+        assert!(is_running_image(&mine).unwrap());
+        // Same bytes are not the same file.
+        let copy = tmp.0.join("copy.exe");
+        fs::copy(&me, &copy).unwrap();
+        assert!(!is_running_image(&File::open(&copy).unwrap()).unwrap());
+        assert!(!is_running_image(&File::open(&a).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn the_update_record_is_forgotten() {
+        let tmp = Temp::new("forget");
+        let state = tmp.0.join(cari_update::STATE_FILE);
+        fs::write(&state, b"pending = true").unwrap();
+        forget_state_in(&tmp.0).unwrap();
+        assert!(!state.exists());
+        // None there is fine.
+        forget_state_in(&tmp.0).unwrap();
+        // One that cannot go is reported, naming the file.
+        fs::create_dir(&state).unwrap();
+        let text = forget_state_in(&tmp.0).unwrap_err().to_string();
+        assert!(text.contains("update record"), "{text}");
+        assert!(text.contains(cari_update::STATE_FILE), "{text}");
     }
 
     #[test]
@@ -680,7 +907,7 @@ mod tests {
         let tmp = Temp::new("read-running");
         let exe = tmp.0.join("cari.exe");
         let running = Running::start(&exe);
-        let bytes = read_exe(&exe).unwrap();
+        let bytes = read_exe(&exe, &|_| Ok(true)).unwrap();
         assert_eq!(bytes, fs::read(&exe).unwrap());
         assert_eq!(&bytes[..2], b"MZ");
         drop(running);

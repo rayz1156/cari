@@ -17,13 +17,19 @@ pub const PORTABLE_MARKER: &str = "cari.portable";
 /// 2. the exe's own folder, when `cari.portable` exists beside it;
 /// 3. `%LOCALAPPDATA%\Cari\`.
 pub fn data_dir() -> io::Result<PathBuf> {
-    let dir = resolve_data_dir(
+    let dir = data_dir_path()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The folder [`data_dir`] gives, without creating it: for code that only
+/// looks (`cari buang` must not leave a folder behind).
+pub fn data_dir_path() -> io::Result<PathBuf> {
+    resolve_data_dir(
         std::env::var_os(DATA_DIR_ENV),
         std::env::current_exe().ok(),
         std::env::var_os("LOCALAPPDATA"),
-    )?;
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    )
 }
 
 /// The data folder of the installed copy, which is never portable:
