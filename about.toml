@@ -21,7 +21,10 @@ accepted = [
     "MPL-2.0",
 ]
 
-# Only what goes into cari.exe: the one release target, no dev-dependencies.
+# The crates of the one release target. Dev-dependencies (tests only) are
+# left out. Build-only crates (build scripts, proc macros) are listed too,
+# although they are not linked into cari.exe: listing a few extra is safer
+# than missing one.
 targets = ["x86_64-pc-windows-gnu"]
 ignore-dev-dependencies = true
 ignore-build-dependencies = false

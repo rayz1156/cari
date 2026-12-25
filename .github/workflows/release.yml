@@ -4,8 +4,10 @@
 # (owner step M3 in docs/manual-checklist-pelan-3.md).
 #
 # Every third-party action is pinned to a full commit SHA, with its tag in a
-# comment. `PIN_ME_<tag>` marks one still to be pinned: owner step M2
-# replaces it (the workflow cannot run before that).
+# comment. To move one to a newer tag, look up that tag's commit with
+# `git ls-remote https://github.com/<owner>/<action> refs/tags/<tag>
+# refs/tags/<tag>^{}` (use the peeled `^{}` line for an annotated tag) and
+# replace the SHA together with its `# vN` comment.
 name: release
 
 on:
@@ -79,21 +81,23 @@ jobs:
       - name: Size and imports of cari.exe
         run: ./scripts/check-exe.ps1 target\release\cari.exe
 
-      - name: Third-party licences
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo install cargo-about --version 0.9.3 --features cli --locked
-          cargo about generate --locked --workspace --fail about.hbs -o THIRD_PARTY_LICENSES.html
-
-      - name: Collect the assets
+      # Copied and hashed before cargo-about is compiled below, so the build
+      # scripts of cargo-about's dependencies run only after the exe's hash
+      # is recorded.
+      - name: Collect and hash cari.exe
         run: |
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item -LiteralPath target\release\cari.exe -Destination dist\cari.exe
-          Move-Item -LiteralPath THIRD_PARTY_LICENSES.html -Destination dist\THIRD_PARTY_LICENSES.html
           $hash = (Get-FileHash -LiteralPath dist\cari.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           # sha256sum format, LF line ending.
           [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), "$hash  cari.exe`n")
           Get-Content -LiteralPath dist\SHA256SUMS.txt
+
+      - name: Third-party licences
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo install cargo-about --version 0.9.3 --features cli --locked
+          cargo about generate --locked --workspace --fail about.hbs -o dist\THIRD_PARTY_LICENSES.html
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

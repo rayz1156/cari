@@ -2,9 +2,10 @@
 # the release build and its size/import check (scripts/check-exe.ps1).
 #
 # Every third-party action is pinned to a full commit SHA, with its tag in a
-# comment. `PIN_ME_<tag>` marks one still to be pinned: owner step M2 in
-# docs/manual-checklist-pelan-3.md replaces it (the workflow cannot run
-# before that).
+# comment. To move one to a newer tag, look up that tag's commit with
+# `git ls-remote https://github.com/<owner>/<action> refs/tags/<tag>
+# refs/tags/<tag>^{}` (use the peeled `^{}` line for an annotated tag) and
+# replace the SHA together with its `# vN` comment.
 name: ci
 
 on:

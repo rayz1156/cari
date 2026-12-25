@@ -70,40 +70,16 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
      git remote add origin https://github.com/<akaun>/cari.git
      ```
 
-  2. **Pin setiap action kepada SHA commit penuh** (sebelum push pertama:
-     aliran kerja tidak boleh berjalan dengan penanda `PIN_ME_`). Pasang dan
-     log masuk GitHub CLI sekali:
-
-     ```powershell
-     winget install GitHub.cli
-     gh auth login
-     ```
-
-     Kemudian, dalam terminal baharu:
+  2. **Semak bahawa setiap action dipin** (sebelum push):
 
      ```powershell
      cd C:\Users\Hariz\Projects\cari
-     foreach ($f in '.github\workflows\ci.yml', '.github\workflows\release.yml') {
-         $path = (Resolve-Path $f).ProviderPath
-         $text = [IO.File]::ReadAllText($path)
-         $text = [regex]::Replace($text, '([\w.-]+/[\w.-]+)@PIN_ME_(v[\w.]+) # TODO\(M2\)[^\r\n]*', {
-             param($m)
-             $repo = $m.Groups[1].Value
-             $tag = $m.Groups[2].Value
-             $sha = "$(gh api "repos/$repo/commits/$tag" --jq .sha)".Trim()
-             if ($sha -notmatch '^[0-9a-f]{40}$') { throw "tiada SHA untuk $repo $tag" }
-             "$repo@$sha # $tag"
-         })
-         [IO.File]::WriteAllText($path, $text)
-     }
      Select-String -Path .github\workflows\*.yml -Pattern 'uses:' | Where-Object { $_.Line -notmatch '@[0-9a-f]{40} # v' }
-     git diff --stat
-     git commit -am "ci: pin actions to commit SHAs"
      ```
 
-     Jangkaan: `Select-String ... Where-Object` tidak mencetak apa-apa (setiap
-     `uses:` dipin kepada 40 aksara hex, dengan tag dalam komen), dan
-     `git diff --stat` menunjukkan dua fail aliran kerja sahaja.
+     Jangkaan: tiada output. Setiap `uses:` sudah dipin kepada SHA commit
+     penuh (40 aksara hex) dengan tag dalam komen. Jika ada baris dicetak,
+     jangan push; hantar baris itu kepada pembangun.
 
   3. Push:
 
@@ -119,7 +95,9 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
        corak `v*`.
      - **Environment secrets** → **Add secret**: nama
        `MINISIGN_SECRET_KEY`, nilai = seluruh kandungan
-       `%USERPROFILE%\cari-minisign.key` (dua baris). Atau dari terminal:
+       `%USERPROFILE%\cari-minisign.key` (dua baris). Atau dari terminal,
+       dengan GitHub CLI (`winget install GitHub.cli`, kemudian
+       `gh auth login` sekali):
 
        ```powershell
        Get-Content -Raw (Join-Path $env:USERPROFILE 'cari-minisign.key') | gh secret set MINISIGN_SECRET_KEY --env release
