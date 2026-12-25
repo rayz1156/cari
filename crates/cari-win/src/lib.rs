@@ -700,9 +700,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn missing_process_is_an_error() {
-        // Process ids are multiples of 4, so this one never exists.
-        assert!(process_user_sid(3).is_err());
-        assert!(process_image_path(3).is_err());
+        // The kernel ignores the low 2 bits of a process id (3 would mean the
+        // idle process, 0), so use a large multiple of 4 that is never
+        // handed out in practice.
+        let pid = u32::MAX - 3;
+        assert!(process_user_sid(pid).is_err());
+        assert!(process_image_path(pid).is_err());
     }
 
     const ME: &str = "S-1-5-21-1-2-3-1001";

@@ -359,3 +359,44 @@ fn server_drop_delivers_pending_data_then_eof() {
     assert_eq!(all.len(), 200_000);
     t.join().unwrap();
 }
+
+#[test]
+fn shutdown_unblocks_a_stuck_reader() {
+    let name = unique_name();
+    let server = PipeServer::bind(&name, &me()).unwrap();
+    // The server accepts and then never writes.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = thread::spawn(move || {
+        let (conn, _) = server.accept().unwrap();
+        rx.recv().ok();
+        drop(conn);
+    });
+    let conn = PipeClient::connect_unchecked(&name, TIMEOUT).unwrap();
+    let mut reader = conn.try_clone().unwrap();
+    let r = thread::spawn(move || {
+        let mut b = [0u8; 1];
+        reader.read(&mut b)
+    });
+    thread::sleep(Duration::from_millis(100));
+    conn.shutdown();
+    let err = r.join().unwrap().err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+    // Later I/O fails at once instead of blocking.
+    let mut again = conn.try_clone().unwrap();
+    assert!(again.read(&mut [0u8; 1]).is_err());
+    tx.send(()).unwrap();
+    t.join().unwrap();
+}
+
+#[test]
+fn shutdown_before_the_read_starts_still_fails_it() {
+    let name = unique_name();
+    let server = PipeServer::bind(&name, &me()).unwrap();
+    let t = accept_until_woken(server);
+    let mut conn = PipeClient::connect_unchecked(&name, TIMEOUT).unwrap();
+    conn.shutdown();
+    let err = conn.read(&mut [0u8; 1]).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+    drop(conn);
+    t.stop();
+}

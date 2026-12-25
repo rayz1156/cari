@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -53,6 +53,14 @@ use windows_sys::Win32::System::Threading::{
 const BUFFER: u32 = 64 * 1024;
 /// Pause between attempts while the pipe does not exist yet.
 const RETRY: Duration = Duration::from_millis(20);
+/// What a client may do with the pipe: FILE_READ_DATA | FILE_WRITE_DATA |
+/// FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE. Not
+/// FILE_CREATE_PIPE_INSTANCE (0x4, which `GENERIC_WRITE` would include as
+/// FILE_APPEND_DATA) nor WRITE_DAC.
+const CLIENT_ACCESS: u32 = 0x0010_0183;
+/// [`CLIENT_ACCESS`] plus READ_CONTROL: what the elevated server's DACL
+/// grants the user.
+const USER_GRANT: u32 = CLIENT_ACCESS | 0x0002_0000;
 /// Where the installer puts Cari.
 const INSTALLED_EXE: &str = r"C:\Program Files\Cari\cari.exe";
 
@@ -71,10 +79,16 @@ pub fn pipe_name(sid: &str) -> String {
 pub struct PipeServer {
     name: Vec<u16>,
     security: SecurityDescriptor,
-    /// The listening instance. Held locked for the whole of an `accept`, so
-    /// concurrent calls take turns.
-    listening: Mutex<Option<OwnedHandle>>,
+    /// Held locked for the whole of an `accept`, so concurrent calls take
+    /// turns.
+    listening: Mutex<Listening>,
     stop: Arc<Stop>,
+}
+
+/// The listening instance, or why the last attempt to create one failed.
+struct Listening {
+    instance: Option<OwnedHandle>,
+    error: Option<io::Error>,
 }
 
 /// Stops a [`PipeServer`]'s `accept` calls from another thread.
@@ -102,8 +116,13 @@ impl PipeServer {
                 format!("not a SID: {allowed_sid:?}"),
             ));
         }
-        let security =
-            SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;{allowed_sid})(A;;GA;;;SY)"))?;
+        let sddl = pipe_sddl(allowed_sid, cari_win::is_elevated());
+        PipeServer::bind_sddl(name, &sddl)
+    }
+
+    /// `bind` with an explicit security descriptor.
+    fn bind_sddl(name: &str, sddl: &str) -> io::Result<PipeServer> {
+        let security = SecurityDescriptor::from_sddl(sddl)?;
         let name = wide(name);
         let first = create_instance(&name, &security, true).map_err(|e| {
             match e.raw_os_error().map(|c| c as u32) {
@@ -117,7 +136,10 @@ impl PipeServer {
         Ok(PipeServer {
             name,
             security,
-            listening: Mutex::new(Some(first)),
+            listening: Mutex::new(Listening {
+                instance: Some(first),
+                error: None,
+            }),
             stop: Arc::new(Stop {
                 flag: AtomicBool::new(false),
                 event: manual_reset_event()?,
@@ -138,26 +160,35 @@ impl PipeServer {
             if self.stop.is_set() {
                 return Err(interrupted());
             }
-            let instance = match listening.take() {
+            let instance = match listening.instance.take() {
                 Some(h) => h,
-                None => create_instance(&self.name, &self.security, false)?,
+                None => match listening.error.take() {
+                    // Report why the replacement could not be made.
+                    Some(e) => return Err(e),
+                    None => create_instance(&self.name, &self.security, false)?,
+                },
             };
-            let connected = match wait_for_client(&instance, &self.stop) {
-                Ok(c) => c,
-                Err(e) => {
+            let waited = wait_for_client(&instance, &self.stop);
+            match waited {
+                Ok(Waited::Stopped) => {
                     // A cancelled wait leaves the instance listening; keep it
-                    // to hold the name. After any other error it is dropped.
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        *listening = Some(instance);
-                    }
-                    return Err(e);
+                    // to hold the name.
+                    listening.instance = Some(instance);
+                    return Err(interrupted());
                 }
-            };
+                // Connected just as the server stopped: drop the client.
+                Ok(Waited::StoppedConnected) => return Err(interrupted()),
+                Err(e) => return Err(e),
+                Ok(Waited::Client | Waited::Left) => {}
+            }
             // Replace it before it is handed out or dropped, so the name
-            // stays ours. On failure the next round retries; the instance in
-            // hand holds the name meanwhile.
-            *listening = create_instance(&self.name, &self.security, false).ok();
-            if !connected {
+            // stays ours. A failure is reported by the next call; the
+            // instance in hand holds the name meanwhile.
+            match create_instance(&self.name, &self.security, false) {
+                Ok(h) => listening.instance = Some(h),
+                Err(e) => listening.error = Some(e),
+            }
+            if matches!(waited, Ok(Waited::Left)) {
                 continue;
             }
             if self.stop.is_set() {
@@ -197,44 +228,59 @@ impl Stop {
     }
 }
 
-/// Waits for a client on `instance`. `Ok(false)`: the client left before it
-/// was accepted. `Err(Interrupted)`: the server was stopped.
-fn wait_for_client(instance: &OwnedHandle, stop: &Stop) -> io::Result<bool> {
+/// How a wait for a client ended.
+enum Waited {
+    Client,
+    /// The client hung up before it was accepted.
+    Left,
+    /// The server was stopped; the instance is still listening.
+    Stopped,
+    /// The server was stopped, but a client connected first.
+    StoppedConnected,
+}
+
+/// Waits for a client on `instance`, or until the server is stopped.
+fn wait_for_client(instance: &OwnedHandle, stop: &Stop) -> io::Result<Waited> {
     let event = manual_reset_event()?;
     let mut ov = overlapped(&event);
     let h = raw(instance);
     // SAFETY: `h` is a pipe instance opened for overlapped I/O; `ov` and its
     // event stay alive until the operation is complete or cancelled below.
     if unsafe { ConnectNamedPipe(h, &mut ov) } != 0 {
-        return Ok(true);
+        return Ok(Waited::Client);
     }
     match last_error() {
-        ERROR_PIPE_CONNECTED => return Ok(true),
-        ERROR_NO_DATA => return Ok(false),
+        ERROR_PIPE_CONNECTED => return Ok(Waited::Client),
+        ERROR_NO_DATA => return Ok(Waited::Left),
         ERROR_IO_PENDING => {}
         _ => return Err(io::Error::last_os_error()),
     }
     let events = [raw(&event), raw(&stop.event)];
     // SAFETY: both handles are open events.
     let woke = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) };
+    let wait_error = (woke == WAIT_FAILED).then(io::Error::last_os_error);
     let mut n = 0u32;
     if woke != WAIT_OBJECT_0 {
         // Stopped (or the wait failed): cancel, then wait for the
         // cancellation so `ov` is no longer in use when it goes away.
         // SAFETY: `ov` is the pending operation on `h`.
-        unsafe {
+        let connected = unsafe {
             CancelIoEx(h, &ov);
-            GetOverlappedResult(h, &ov, &mut n, 1);
-        }
-        return Err(interrupted());
+            GetOverlappedResult(h, &ov, &mut n, 1) != 0
+        };
+        return match wait_error {
+            Some(e) => Err(e),
+            None if connected => Ok(Waited::StoppedConnected),
+            None => Ok(Waited::Stopped),
+        };
     }
     // SAFETY: the operation is complete, so this does not block.
     if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } != 0 {
-        return Ok(true);
+        return Ok(Waited::Client);
     }
     match last_error() {
         ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_OPERATION_ABORTED => {
-            Ok(false)
+            Ok(Waited::Left)
         }
         _ => Err(io::Error::last_os_error()),
     }
@@ -297,19 +343,19 @@ impl PipeClient {
     ///
     /// While the pipe does not exist the attempt is repeated every 20 ms;
     /// while every instance is busy it waits for one. When time runs out
-    /// the error is `NotFound` if the pipe never appeared, else `TimedOut`.
-    /// A DACL refusal is `PermissionDenied` at once.
+    /// the error is `NotFound` if the pipe did not exist at the last try,
+    /// else `TimedOut`. Any other failure, such as a DACL refusal
+    /// (`PermissionDenied`), is returned at once.
     pub fn connect_unchecked(name: &str, timeout: Duration) -> io::Result<PipeConn> {
         let name = wide(name);
         let deadline = Instant::now() + timeout;
-        let mut seen = false;
         loop {
             // SAFETY: `name` is NUL-terminated; the security attributes and
             // template may be null.
             let h = unsafe {
                 CreateFileW(
                     name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    CLIENT_ACCESS,
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
@@ -323,26 +369,29 @@ impl PipeClient {
                 let handle = unsafe { OwnedHandle::from_raw_handle(h) };
                 return PipeConn::new(handle, false);
             }
-            let err = last_error();
+            // Whether the pipe exists now: it can come and go between tries.
+            let exists = match last_error() {
+                ERROR_FILE_NOT_FOUND => false,
+                ERROR_PIPE_BUSY => true,
+                // ERROR_ACCESS_DENIED (the DACL) gives PermissionDenied.
+                code => return Err(io::Error::from_raw_os_error(code as i32)),
+            };
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(if seen {
+                return Err(if exists {
                     io::Error::new(io::ErrorKind::TimedOut, "the indexer is busy")
                 } else {
                     io::Error::new(io::ErrorKind::NotFound, "the indexer is not running")
                 });
             }
-            match err {
-                ERROR_FILE_NOT_FOUND => std::thread::sleep(RETRY.min(left)),
-                ERROR_PIPE_BUSY => {
-                    seen = true;
-                    let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
-                    // A false return (timeout, or the pipe went away) just
-                    // goes round the loop again.
-                    // SAFETY: `name` is NUL-terminated.
-                    unsafe { WaitNamedPipeW(name.as_ptr(), ms) };
-                }
-                code => return Err(io::Error::from_raw_os_error(code as i32)),
+            if exists {
+                let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
+                // A false return (timeout, or the pipe went away) just goes
+                // round the loop again.
+                // SAFETY: `name` is NUL-terminated.
+                unsafe { WaitNamedPipeW(name.as_ptr(), ms) };
+            } else {
+                std::thread::sleep(RETRY.min(left));
             }
         }
     }
@@ -388,6 +437,8 @@ pub struct PipeConn {
 struct End {
     handle: OwnedHandle,
     server: bool,
+    /// Set by [`PipeConn::shutdown`]; no further I/O is started.
+    shut: AtomicBool,
 }
 
 impl Drop for End {
@@ -410,7 +461,11 @@ impl PipeConn {
         Ok(PipeConn {
             handle: own,
             event: manual_reset_event()?,
-            _end: Arc::new(End { handle, server }),
+            _end: Arc::new(End {
+                handle,
+                server,
+                shut: AtomicBool::new(false),
+            }),
         })
     }
 
@@ -424,18 +479,43 @@ impl PipeConn {
         })
     }
 
+    /// Cancels every read and write in progress on this connection, from
+    /// any clone and any thread, and makes all later ones fail with
+    /// `ConnectionAborted`. Lets another thread unblock a stuck reader or
+    /// writer; the connection is closed when the clones are dropped.
+    pub fn shutdown(&self) {
+        self._end.shut.store(true, Ordering::SeqCst);
+        // SAFETY: the handle is open; a null OVERLAPPED cancels all of this
+        // process's I/O on the connection.
+        unsafe { CancelIoEx(raw(&self.handle), std::ptr::null()) };
+    }
+
     /// Runs one overlapped read or write and waits for it.
     fn io(&mut self, op: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32) -> io::Result<u32> {
+        if self._end.shut.load(Ordering::SeqCst) {
+            return Err(shut_down());
+        }
         let h = raw(&self.handle);
         let mut ov = overlapped(&self.event);
         let mut n = 0u32;
         if op(h, &mut ov) == 0 && last_error() != ERROR_IO_PENDING {
             return Err(io::Error::last_os_error());
         }
+        // `shutdown` sets the flag before cancelling, so either its cancel
+        // caught this operation or the flag is visible now.
+        if self._end.shut.load(Ordering::SeqCst) {
+            // SAFETY: `ov` is the operation just started on `h`.
+            unsafe { CancelIoEx(h, &ov) };
+        }
         // SAFETY: `ov` belongs to the operation just started on `h`; waiting
         // here keeps it alive until that operation is complete.
         if unsafe { GetOverlappedResult(h, &ov, &mut n, 1) } == 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            return Err(if last_error_of(&e) == ERROR_OPERATION_ABORTED {
+                shut_down()
+            } else {
+                e
+            });
         }
         Ok(n)
     }
@@ -587,6 +667,36 @@ fn last_error() -> u32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32
 }
 
+fn last_error_of(e: &io::Error) -> u32 {
+    e.raw_os_error().unwrap_or(0) as u32
+}
+
+fn shut_down() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "the connection was shut down",
+    )
+}
+
+/// The DACL of the pipe for user `allowed_sid`.
+///
+/// Elevated (the real indexer): SYSTEM and Administrators get full access,
+/// which the elevated server uses to create later instances; the user gets
+/// only [`USER_GRANT`], so a same-user process can connect but can neither
+/// add instances to the name (denying service to the UI) nor rewrite the
+/// DACL.
+///
+/// Not elevated (tests, development): the server runs as the user, so
+/// there is no privilege boundary to defend, and the user needs full access
+/// for the server to create later instances.
+fn pipe_sddl(allowed_sid: &str, elevated: bool) -> String {
+    if elevated {
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{USER_GRANT:x};;;{allowed_sid})")
+    } else {
+        format!("D:P(A;;GA;;;{allowed_sid})(A;;GA;;;SY)")
+    }
+}
+
 fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "the pipe server is stopping")
 }
@@ -611,6 +721,111 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    use windows_sys::Win32::System::Pipes::SetNamedPipeHandleState;
+
+    fn unique_name() -> String {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        pipe_name(&format!("unit-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn sddl_for_elevated_and_plain_servers() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(
+            pipe_sddl(sid, true),
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120183;;;S-1-5-21-1-2-3-1001)"
+        );
+        assert_eq!(
+            pipe_sddl(sid, false),
+            "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)(A;;GA;;;SY)"
+        );
+        // No FILE_CREATE_PIPE_INSTANCE, no WRITE_DAC for the user.
+        assert_eq!(USER_GRANT & 0x4, 0);
+        assert_eq!(USER_GRANT & 0x0004_0000, 0);
+    }
+
+    /// The elevated DACL, tried from this process: the user's client rights
+    /// are enough to talk over the pipe and set its handle state.
+    #[test]
+    fn elevated_dacl_lets_the_user_connect() {
+        let sid = cari_win::current_user_sid().unwrap();
+        let name = unique_name();
+        let server = PipeServer::bind_sddl(&name, &pipe_sddl(&sid, true)).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            let mut b = [0u8; 2];
+            conn.read_exact(&mut b).unwrap();
+            conn.write_all(&b).unwrap();
+        });
+        let mut client = PipeClient::connect_unchecked(&name, Duration::from_secs(5)).unwrap();
+        let mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+        // SAFETY: open client handle; the other arguments may be null.
+        let ok = unsafe {
+            SetNamedPipeHandleState(
+                raw(&client.handle),
+                &mode,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        client.write_all(b"hi").unwrap();
+        let mut b = [0u8; 2];
+        client.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"hi");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn same_user_cannot_add_an_instance_under_the_elevated_dacl() {
+        if cari_win::is_elevated() {
+            return;
+        }
+        let sid = cari_win::current_user_sid().unwrap();
+        let name = unique_name();
+        let _server = PipeServer::bind_sddl(&name, &pipe_sddl(&sid, true)).unwrap();
+        let security = SecurityDescriptor::from_sddl(&pipe_sddl(&sid, false)).unwrap();
+        let err = create_instance(&wide(&name), &security, false)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    }
+
+    #[test]
+    fn failed_replacement_is_reported_by_the_next_accept() {
+        if cari_win::is_elevated() {
+            return;
+        }
+        // Under the elevated DACL this unelevated server cannot create a
+        // second instance, so replacing the first one fails.
+        let sid = cari_win::current_user_sid().unwrap();
+        let name = unique_name();
+        let server = PipeServer::bind_sddl(&name, &pipe_sddl(&sid, true)).unwrap();
+        let client = PipeClient::connect_unchecked(&name, Duration::from_secs(5)).unwrap();
+        let (conn, _) = server.accept().unwrap();
+        let err = server.accept().err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        drop((conn, client));
+    }
+
+    #[test]
+    fn path_key_matches_short_names() {
+        let exe = std::env::current_exe().unwrap();
+        let long = wide(&exe.to_string_lossy());
+        let mut buf = vec![0u16; 32 * 1024];
+        // SAFETY: `long` is NUL-terminated and `buf.len()` is its capacity.
+        let len = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+            as usize;
+        assert!(len > 0 && len < buf.len(), "{}", io::Error::last_os_error());
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+        if short == exe {
+            return; // 8.3 names are off on this volume.
+        }
+        assert_eq!(path_key(&short), path_key(&exe));
+    }
 
     #[test]
     fn sid_shape() {
