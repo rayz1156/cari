@@ -26,14 +26,14 @@ jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       # Only binutils (dlltool, as, objdump): rustc links with its bundled
       # self-contained linker (link-self-contained=yes in .cargo/config.toml),
       # so cari.exe stays on msvcrt.dll.
-      - uses: msys2/setup-msys2@PIN_ME_v2 # TODO(M2): pin to the commit SHA of v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         id: msys2
         with:
           msystem: MINGW64
@@ -62,7 +62,7 @@ jobs:
           rustup component add clippy rustfmt
           rustup show
 
-      - uses: Swatinem/rust-cache@PIN_ME_v2 # TODO(M2): pin to the commit SHA of v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Format
         run: cargo fmt --all --check

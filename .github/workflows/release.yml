@@ -28,13 +28,13 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       # Only binutils (dlltool, as, objdump): rustc links with its bundled
       # self-contained linker, so cari.exe stays on msvcrt.dll.
-      - uses: msys2/setup-msys2@PIN_ME_v2 # TODO(M2): pin to the commit SHA of v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         id: msys2
         with:
           msystem: MINGW64
@@ -95,7 +95,7 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), "$hash  cari.exe`n")
           Get-Content -LiteralPath dist\SHA256SUMS.txt
 
-      - uses: actions/upload-artifact@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets
           path: dist/
@@ -120,11 +120,11 @@ jobs:
     steps:
       # keys/minisign.pub for the check after signing, and a git checkout so
       # `gh release create --verify-tag` knows the repository.
-      - uses: actions/checkout@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@PIN_ME_v4 # TODO(M2): pin to the commit SHA of v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-assets
           path: dist
