@@ -6,9 +6,9 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, PSID,
-    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN,
-    TOKEN_QUERY, TokenElevationType, TokenElevationTypeLimited, TokenGroups, TokenLinkedToken,
-    WinBuiltinAdministratorsSid,
+    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ELEVATION_TYPE, TOKEN_GROUPS,
+    TOKEN_LINKED_TOKEN, TOKEN_QUERY, TokenElevationType, TokenElevationTypeLimited, TokenGroups,
+    TokenLinkedToken, WinBuiltinAdministratorsSid,
 };
 use windows::Win32::System::SystemServices::SE_GROUP_ENABLED;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
@@ -127,20 +127,18 @@ impl Token {
                 &mut len,
             )
         }?;
-        let base = buf.as_ptr() as *const u8;
-        // SAFETY: TOKEN_GROUPS: a u32 count, then that many
-        // SID_AND_ATTRIBUTES (pointer-aligned), all inside `buf`.
-        unsafe {
-            let count = *(base as *const u32) as usize;
-            let groups = base.add(size_of::<usize>()) as *const SID_AND_ATTRIBUTES;
-            for i in 0..count {
-                let g = &*groups.add(i);
-                if g.Attributes & SE_GROUP_ENABLED as u32 != 0 && EqualSid(g.Sid, sid).is_ok() {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        // SAFETY: the system wrote a TOKEN_GROUPS into `buf` (8-aligned):
+        // GroupCount entries of SID_AND_ATTRIBUTES from `Groups`, all inside
+        // the `len` bytes it reported; the SIDs point into `buf` too.
+        let groups: &[SID_AND_ATTRIBUTES] = unsafe {
+            let tg = &*(buf.as_ptr() as *const TOKEN_GROUPS);
+            std::slice::from_raw_parts(tg.Groups.as_ptr(), tg.GroupCount as usize)
+        };
+        Ok(groups.iter().any(|g| {
+            g.Attributes & SE_GROUP_ENABLED as u32 != 0
+                // SAFETY: both are valid SIDs.
+                && unsafe { EqualSid(g.Sid, sid) }.is_ok()
+        }))
     }
 }
 
@@ -156,6 +154,8 @@ impl Drop for Token {
 /// indexer also lets go of a console it has alone). Returns once UAC was
 /// answered and the process started; it does not wait for the indexer.
 pub fn launch_indexer_elevated() -> io::Result<LaunchOutcome> {
+    // ShellExecuteEx may use COM (it runs on the launch helper thread).
+    let _ole = crate::Ole::init()?;
     let exe = std::env::current_exe()?;
     let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let dir: Option<Vec<u16>> = exe

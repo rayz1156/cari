@@ -21,8 +21,11 @@ pub enum DropResult {
     Copied,
     Moved,
     Linked,
-    /// Esc, or dropped where nothing took the files (or the target moved
-    /// them itself and reported nothing).
+    /// Dropped, but the target reported no effect: a same-drive
+    /// "optimized move" done by the target itself, or a target that took
+    /// nothing. The files may have changed.
+    Dropped,
+    /// Esc, or let go where nothing accepts files.
     Cancelled,
 }
 
@@ -60,7 +63,7 @@ pub fn drag_out(paths: &[String]) -> io::Result<DropResult> {
         } else if effect.0 & DROPEFFECT_LINK.0 != 0 {
             DropResult::Linked
         } else {
-            DropResult::Cancelled
+            DropResult::Dropped
         }),
         DRAGDROP_S_CANCEL => Ok(DropResult::Cancelled),
         other => Err(windows::core::Error::from_hresult(other).into()),

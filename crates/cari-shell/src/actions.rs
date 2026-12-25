@@ -11,9 +11,9 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING, SEE_MASK_NOASYNC,
-    SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHOpenFolderAndSelectItems,
-    ShellExecuteExW,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING,
+    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHOpenFolderAndSelectItems, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -98,20 +98,14 @@ pub fn drop_files_bytes(paths: &[String]) -> Vec<u8> {
 /// Windows' "delete permanently?" question, and Windows' own delete
 /// confirmation applies as the user set it. Nothing to do for no paths.
 ///
-/// Every path must be absolute and free of `*` and `?`, which the shell
-/// would take as wildcards.
+/// Every path is checked first ([`recyclable`]); one that fails stops the
+/// whole call before anything is touched.
 pub fn recycle(paths: &[String]) -> io::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    if let Some(bad) = paths
-        .iter()
-        .find(|p| !Path::new(p).is_absolute() || p.contains(['*', '?']))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("not a full path: {bad}"),
-        ));
+    for p in paths {
+        recyclable(p)?;
     }
     let _ole = Ole::init()?;
     let from = double_nul_list(paths);
@@ -119,7 +113,7 @@ pub fn recycle(paths: &[String]) -> io::Result<()> {
         hwnd: owner(),
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0 | FOF_WANTNUKEWARNING.0) as u16,
+        fFlags: recycle_flags(),
         ..Default::default()
     };
     // SAFETY: `op` and the double-NUL list it points to live across the
@@ -135,6 +129,57 @@ pub fn recycle(paths: &[String]) -> io::Result<()> {
         // The shell's own DE_* codes.
         _ => Err(io::Error::other(format!("SHFileOperation error {code:#x}"))),
     }
+}
+
+/// The longest path `SHFileOperationW` takes, in UTF-16 units (MAX_PATH
+/// less its NUL).
+const MAX_RECYCLE_PATH: usize = 259;
+
+/// Whether `path` may be handed to the shell for recycling: absolute,
+/// shorter than MAX_PATH, not a drive or share root, with no `.` or `..`
+/// part, no NUL (it would end the list early) and no `*` or `?` (the
+/// shell would take them as wildcards and recycle other files).
+fn recyclable(path: &str) -> io::Result<()> {
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Cari will not recycle {path:?}: {why}"),
+        ))
+    };
+    if path.contains('\0') {
+        return refuse("it holds a NUL character");
+    }
+    if path.contains(['*', '?']) {
+        return refuse("it holds * or ?, which the shell reads as wildcards");
+    }
+    if !Path::new(path).is_absolute() {
+        return refuse("it is not a full path");
+    }
+    if path
+        .split(['\\', '/'])
+        .any(|part| part == "." || part == "..")
+    {
+        return refuse("it holds a . or .. part");
+    }
+    if Path::new(path).file_name().is_none() {
+        return refuse("it is a drive or share root");
+    }
+    if path.encode_utf16().count() > MAX_RECYCLE_PATH {
+        return refuse("it is longer than 259 characters");
+    }
+    Ok(())
+}
+
+/// Recycle Bin, ask before deleting for good, no folder questions. Under
+/// test the "move to Recycle Bin?" question (which the user may have
+/// turned on) is skipped so the test cannot hang on it; WANTNUKEWARNING
+/// still asks before anything would be deleted for good.
+fn recycle_flags() -> u16 {
+    let mut flags = FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0 | FOF_WANTNUKEWARNING.0;
+    if cfg!(test) {
+        flags |= FOF_NOCONFIRMATION.0;
+    }
+    flags as u16
 }
 
 /// Each string in UTF-16 with a NUL after it, then one more NUL.
@@ -353,9 +398,48 @@ mod tests {
             std::fs::remove_file(&info).unwrap();
         }
         assert!(recycle(&[]).is_ok(), "nothing to do");
-        let relative = recycle(&["laporan.txt".to_string()]).unwrap_err();
-        assert_eq!(relative.kind(), std::io::ErrorKind::InvalidInput);
-        let wildcard = recycle(&[r"C:\Users\*.txt".to_string()]).unwrap_err();
-        assert_eq!(wildcard.kind(), std::io::ErrorKind::InvalidInput);
+        // One bad path stops the whole call before anything is touched
+        // (both paths are inside the temp folder).
+        let keep = std::env::temp_dir().join(format!("cari-keep-{stamp}.txt"));
+        std::fs::write(&keep, b"x").unwrap();
+        let bad = std::env::temp_dir()
+            .join("cari-no-such")
+            .join("..")
+            .join("x.txt");
+        let mixed = [
+            keep.to_string_lossy().into_owned(),
+            bad.to_string_lossy().into_owned(),
+        ];
+        let e = recycle(&mixed).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(keep.exists(), "nothing was recycled");
+        std::fs::remove_file(&keep).unwrap();
+    }
+
+    /// The checks alone: the shell never sees these paths.
+    #[test]
+    fn recycle_refuses_unsafe_paths() {
+        let near = format!(r"C:\{}.txt", "b".repeat(252)); // 259 units
+        assert!(recyclable(&near).is_ok());
+        assert!(recyclable(r"C:\Users\x\laporan.txt").is_ok());
+        assert!(recyclable(r"\\server\share\a.txt").is_ok());
+        let long = format!(r"C:\{}.txt", "a".repeat(253)); // 260 units
+        for bad in [
+            "laporan.txt",
+            r"C:\Users\*.txt",
+            r"C:\Users\a?.txt",
+            "C:\\Users\\a\0b.txt",
+            r"C:\",
+            "C:",
+            r"\\server\share\",
+            r"C:\Users\..\Windows",
+            r"C:\Users\.\x.txt",
+            r"C:\Users\..",
+            &long,
+        ] {
+            let e = recyclable(bad).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(e.to_string().starts_with("Cari will not recycle"), "{e}");
+        }
     }
 }

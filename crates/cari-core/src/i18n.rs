@@ -119,6 +119,8 @@ pub enum Msg {
     UiLocalLoadFailed,
     /// A shell action failed: `{detail}`.
     UiActionFailed,
+    /// Enter opened only the first `{n}` of `{total}` selected files.
+    UiOpenedSome,
     UiSettings,
     UiSetLang,
     /// The language choice that follows Windows.
@@ -305,6 +307,8 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::UiLocalLoadFailed) => "The index could not be loaded: {detail}",
         (Lang::Ms, Msg::UiActionFailed) => "Tindakan gagal: {detail}",
         (Lang::En, Msg::UiActionFailed) => "Action failed: {detail}",
+        (Lang::Ms, Msg::UiOpenedSome) => "{n} daripada {total} fail dibuka",
+        (Lang::En, Msg::UiOpenedSome) => "Opened {n} of {total} files",
         (Lang::Ms, Msg::UiSettings) => "Tetapan",
         (Lang::En, Msg::UiSettings) => "Settings",
         (Lang::Ms, Msg::UiSetLang) => "Bahasa",

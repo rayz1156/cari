@@ -47,7 +47,8 @@ const SMOKE_DEADLINE: Duration = Duration::from_secs(20);
 /// it could not be done; the window then says so under the banner.
 #[derive(Clone, Copy)]
 pub struct ShellHooks {
-    pub open: fn(&[String]) -> io::Result<()>,
+    /// Opens the files (at most [`OPEN_MAX`]); returns how many it opened.
+    pub open: fn(&[String]) -> io::Result<usize>,
     /// Shows the folder holding the path, with the path selected.
     pub open_folder: fn(&str) -> io::Result<()>,
     /// Puts the files on the clipboard, as Explorer's Copy does.
@@ -68,6 +69,9 @@ pub const OPEN_MAX: usize = 16;
 impl ShellHooks {
     /// Hooks that do nothing but fail (for tests without a shell).
     pub fn unsupported() -> ShellHooks {
+        fn open(_: &[String]) -> io::Result<usize> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
         fn many(_: &[String]) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
@@ -81,7 +85,7 @@ impl ShellHooks {
             None
         }
         ShellHooks {
-            open: many,
+            open,
             open_folder: one,
             copy_files: many,
             recycle: many,
@@ -113,19 +117,39 @@ fn drag_files(paths: &[String]) -> io::Result<bool> {
     Ok(cari_shell::drag_out(paths)? != cari_shell::DropResult::Cancelled)
 }
 
-/// Opens the first [`OPEN_MAX`] files; says so when there were more.
+/// Opens the first [`OPEN_MAX`] files with the shell.
 #[cfg(windows)]
-fn open_some(paths: &[String]) -> io::Result<()> {
+fn open_some(paths: &[String]) -> io::Result<usize> {
+    open_capped(paths, cari_shell::open)
+}
+
+/// Opens the first [`OPEN_MAX`] of `paths` with `open_one`, stopping at the
+/// first failure; returns how many it opened.
+pub fn open_capped(
+    paths: &[String],
+    mut open_one: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut opened = 0;
     for p in paths.iter().take(OPEN_MAX) {
-        cari_shell::open(p)?;
+        open_one(p)?;
+        opened += 1;
     }
-    if paths.len() > OPEN_MAX {
-        return Err(io::Error::other(format!(
-            "{OPEN_MAX} / {} dibuka / opened",
-            paths.len()
-        )));
-    }
-    Ok(())
+    Ok(opened)
+}
+
+/// Puts a release of the primary button at the front of this frame's
+/// input. DoDragDrop swallows the button-up that ends a drag, so egui
+/// would otherwise think the button is still held.
+fn release_primary(raw: &mut egui::RawInput, (pos, modifiers): (egui::Pos2, egui::Modifiers)) {
+    raw.events.insert(
+        0,
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        },
+    );
 }
 
 /// Explorer's context menu at the mouse pointer, owned by this thread's
@@ -209,6 +233,7 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 hotkey_check: settings_view::hotkey_not_empty,
                 editing: None,
                 smoke,
+                release_pending: None,
             };
             app.view.set_icons(app.shell.icon);
             app.view.state.show_all = app.settings.show_all_files;
@@ -255,9 +280,18 @@ struct CariApp {
     /// The settings view, while open.
     editing: Option<SettingsDraft>,
     smoke: Option<Smoke>,
+    /// Where the pointer was when a drag out ended: the next frame gets a
+    /// synthetic button release there.
+    release_pending: Option<(egui::Pos2, egui::Modifiers)>,
 }
 
 impl eframe::App for CariApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(at) = self.release_pending.take() {
+            release_primary(raw_input, at);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
@@ -299,19 +333,31 @@ impl CariApp {
                 }
             }
             // Blocks until the drop: DoDragDrop runs its own loop.
-            Action::DragOut(paths) => match (self.shell.drag_out)(&paths) {
-                Ok(dropped) => self.view.drag_ended(dropped, Instant::now()),
-                Err(e) => {
-                    log(Level::Warn, &format!("drag failed: {e}"));
-                    self.view.action_failed(&e.to_string());
+            Action::DragOut(paths) => {
+                let result = (self.shell.drag_out)(&paths);
+                let at = ctx.input(|i| (i.pointer.latest_pos().unwrap_or_default(), i.modifiers));
+                self.release_pending = Some(at);
+                ctx.request_repaint();
+                match result {
+                    Ok(dropped) => self.view.drag_ended(dropped, Instant::now()),
+                    Err(e) => {
+                        log(Level::Warn, &format!("drag failed: {e}"));
+                        self.view.action_failed(&e.to_string());
+                    }
                 }
-            },
+            }
         }
     }
 
     fn shell_action(&mut self, c: Command, ctx: &egui::Context, now: Instant) -> io::Result<()> {
         match c {
-            Command::Open(p) => (self.shell.open)(&p),
+            Command::Open(p) => {
+                let opened = (self.shell.open)(&p)?;
+                if opened < p.len() {
+                    self.view.opened_some(opened, p.len());
+                }
+                Ok(())
+            }
             Command::OpenFolder(p) => (self.shell.open_folder)(&p),
             Command::CopyFiles(p) => (self.shell.copy_files)(&p),
             Command::CopyPaths(p) => {
@@ -442,6 +488,62 @@ mod tests {
         assert!((h.context_menu)(&paths).is_err());
         assert!((h.drag_out)(&paths).is_err());
         assert!((h.icon)("txt", false).is_none());
+    }
+
+    #[test]
+    fn open_stops_at_the_cap_and_at_the_first_failure() {
+        let paths: Vec<String> = (0..20).map(|i| format!(r"C:\f{i}.txt")).collect();
+        let mut seen = Vec::new();
+        let n = open_capped(&paths, |p| {
+            seen.push(p.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, OPEN_MAX);
+        assert_eq!(seen, paths[..OPEN_MAX]);
+
+        let mut calls = 0;
+        let few = &paths[..3];
+        assert_eq!(
+            open_capped(few, |_| {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap(),
+            3
+        );
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let e = open_capped(&paths, |_| {
+            calls += 1;
+            if calls == 2 {
+                Err(io::Error::other("no"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(e.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_finished_drag_releases_the_button_first() {
+        let mut raw = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(egui::pos2(1.0, 1.0))],
+            ..Default::default()
+        };
+        release_primary(&mut raw, (egui::pos2(5.0, 6.0), egui::Modifiers::SHIFT));
+        assert_eq!(raw.events.len(), 2);
+        assert_eq!(
+            raw.events[0],
+            egui::Event::PointerButton {
+                pos: egui::pos2(5.0, 6.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }
+        );
     }
 }
 

@@ -252,6 +252,16 @@ impl View {
         out
     }
 
+    /// Enter opened only `opened` of the `total` selected files: says so
+    /// under the banner (a notice, not a failure).
+    pub fn opened_some(&mut self, opened: usize, total: usize) {
+        self.notice = Some(
+            t(self.state.lang, Msg::UiOpenedSome)
+                .replace("{n}", &opened.to_string())
+                .replace("{total}", &total.to_string()),
+        );
+    }
+
     /// A shell action failed: says so under the banner.
     pub fn action_failed(&mut self, detail: &str) {
         self.notice = Some(t(self.state.lang, Msg::UiActionFailed).replace("{detail}", detail));
@@ -1243,6 +1253,16 @@ mod window_tests {
             restart: true,
         });
         assert!(!view.launching());
+    }
+
+    #[test]
+    fn a_capped_open_is_a_notice_not_a_failure() {
+        let mut view = View::new(Lang::En);
+        view.opened_some(16, 40);
+        assert_eq!(view.notice(), Some("Opened 16 of 40 files"));
+        let mut view = View::new(Lang::Ms);
+        view.opened_some(16, 40);
+        assert_eq!(view.notice(), Some("16 daripada 40 fail dibuka"));
     }
 
     #[test]
