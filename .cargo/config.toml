@@ -1,5 +1,7 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
+# link-self-contained: with WinLibs on PATH rustc would otherwise link through
+# its UCRT gcc; the bundled linker keeps the exe on msvcrt.dll.
 [target.x86_64-pc-windows-gnu]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=yes"]

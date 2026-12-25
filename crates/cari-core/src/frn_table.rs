@@ -16,7 +16,7 @@ const MIN_CELLS: usize = 8;
 
 #[derive(Clone)]
 pub(crate) struct FrnTable {
-    cells: Vec<u32>,
+    pub(crate) cells: Vec<u32>,
     /// Non-`EMPTY` cells (live plus tombstones); bounds probe lengths.
     used: usize,
 }
@@ -29,7 +29,10 @@ impl FrnTable {
     /// A table sized for `n` entries at a load of about one half.
     pub(crate) fn with_capacity(n: usize) -> Self {
         let cells = (n.saturating_mul(2)).max(MIN_CELLS).next_power_of_two();
-        FrnTable { cells: vec![EMPTY; cells], used: 0 }
+        FrnTable {
+            cells: vec![EMPTY; cells],
+            used: 0,
+        }
     }
 
     /// Rebuild from every slot of `entries` that is not deleted.
@@ -66,6 +69,13 @@ impl FrnTable {
                 return;
             }
             i = (i + 1) & mask;
+        }
+    }
+
+    /// Makes room for `more` further inserts without growing.
+    pub(crate) fn reserve(&mut self, more: usize, entries: &[Entry]) {
+        while (self.used + more) * 4 > self.cells.len() * 3 {
+            self.grow(entries);
         }
     }
 

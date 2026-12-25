@@ -12,8 +12,9 @@
     2 when it cannot run (not elevated, cari.exe missing, VHD setup failed).
     The VHDX and the temporary data folder are always removed at the end.
 
-    Cari indexes every mounted volume, not only the VHD, and has no switch to
-    limit it, so the first run rescans all of them. Assertions only look at
+    Cari indexes every mounted volume, not only the VHD, and this script does
+    not limit it (scripts\e2e-indexer.ps1 does, through excluded_volumes in
+    settings.toml), so the first run rescans all of them. Assertions only look at
     paths on the VHD's drive letter.
 
     This file is plain ASCII on purpose: non-ASCII test names are built from
@@ -21,14 +22,18 @@
     without a BOM.
 
 .PARAMETER Exe
-    Path to cari.exe. Default: target\release\cari.exe in the repository.
+    Path to cari.exe. Default: target\debug\cari.exe in the repository.
+    A debug or e2e build (`cargo build --profile e2e`) is needed: an
+    elevated release build ignores CARI_DATA_DIR (and the other test
+    hooks). The script checks this first (`--version` with the hooks set)
+    and exits 2 when the build ignores them.
 
 .EXAMPLE
-    cargo build --release
-    .\scripts\e2e-vhd.ps1 -Exe target\release\cari.exe
+    cargo build
+    .\scripts\e2e-vhd.ps1 -Exe target\debug\cari.exe
 #>
 param(
-    [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\cari.exe')
+    [string]$Exe = (Join-Path $PSScriptRoot '..\target\debug\cari.exe')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,100 +54,13 @@ if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 
 # ---------------------------------------------------------------- helpers
-$script:Results = New-Object System.Collections.Generic.List[object]
+. (Join-Path $PSScriptRoot 'lib-e2e.ps1')
 
-function Add-Result([string]$Name, [bool]$Ok, [string]$Detail) {
-    $script:Results.Add([pscustomobject]@{ Name = $Name; Ok = $Ok; Detail = $Detail })
-    if ($Ok) { $tag = 'PASS' } else { $tag = 'FAIL' }
-    $line = "[$tag] $Name"
-    if ($Detail) { $line += " - $Detail" }
-    if ($Ok) { Write-Host $line -ForegroundColor Green } else { Write-Host $line -ForegroundColor Red }
-}
-
-# One argument quoted for CommandLineToArgvW.
-function ConvertTo-Arg([string]$a) {
-    if ($a.Length -gt 0 -and $a -notmatch '[\s"]') { return $a }
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append('"')
-    $slashes = 0
-    foreach ($c in $a.ToCharArray()) {
-        if ($c -eq '\') { $slashes++; continue }
-        if ($c -eq '"') { [void]$sb.Append('\' * (2 * $slashes + 1)) }
-        elseif ($slashes) { [void]$sb.Append('\' * $slashes) }
-        $slashes = 0
-        [void]$sb.Append($c)
-    }
-    [void]$sb.Append('\' * (2 * $slashes))
-    [void]$sb.Append('"')
-    return $sb.ToString()
-}
-
-# Runs a program without a shell; stdout and stderr captured separately (so
-# native stderr never turns into PowerShell errors). Returns Code, Out, Err, Ms.
-function Invoke-Tool([string]$File, [string[]]$ArgList, [switch]$Utf8) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $File
-    $psi.Arguments = (($ArgList | ForEach-Object { ConvertTo-Arg $_ }) -join ' ')
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    if ($Utf8) {
-        $enc = New-Object System.Text.UTF8Encoding($false)
-        $psi.StandardOutputEncoding = $enc
-        $psi.StandardErrorEncoding = $enc
-    }
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = [Diagnostics.Process]::Start($psi)
-    $outTask = $p.StandardOutput.ReadToEndAsync()
-    $errTask = $p.StandardError.ReadToEndAsync()
-    $p.WaitForExit()
-    $sw.Stop()
-    return [pscustomobject]@{
-        Code = $p.ExitCode
-        Out  = $outTask.Result
-        Err  = $errTask.Result
-        Ms   = [int]$sw.ElapsedMilliseconds
-    }
-}
+# A build that drops the test hooks would index into Boss's real data folder.
+Assert-HooksHonoured $Exe
 
 function Invoke-Cari([string[]]$ArgList) {
     return Invoke-Tool $Exe $ArgList -Utf8
-}
-
-# The NDJSON hits of a cari run whose path is on the VHD.
-function Get-VhdHits($Run) {
-    $lines = @($Run.Out -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
-    if ($lines.Count -eq 0) { return @() }
-    $all = ('[' + ($lines -join ',') + ']') | ConvertFrom-Json
-    return @($all | Where-Object { $_.path.StartsWith($script:Root, [StringComparison]::OrdinalIgnoreCase) })
-}
-
-# Stderr lines about the VHD that are warnings or load/save errors.
-function Get-VhdProblems($Run) {
-    return @($Run.Err -split "`r?`n" | Where-Object {
-        $_.StartsWith($script:Root, [StringComparison]::OrdinalIgnoreCase) -and
-        ($_ -match 'warning|could not|journal')
-    })
-}
-
-function Invoke-Diskpart([string[]]$Lines) {
-    $file = Join-Path $env:TEMP ('cari-e2e-diskpart-' + [guid]::NewGuid().ToString('N') + '.txt')
-    [IO.File]::WriteAllLines($file, $Lines, [Text.Encoding]::ASCII)
-    try {
-        return Invoke-Tool "$env:SystemRoot\System32\diskpart.exe" @('/s', $file)
-    } finally {
-        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Dismount-TestVhd([string]$Vhdx) {
-    if (-not (Test-Path -LiteralPath $Vhdx)) { return }
-    $null = Invoke-Diskpart @("select vdisk file=`"$Vhdx`"", 'detach vdisk')
-    for ($i = 0; $i -lt 10; $i++) {
-        try { Remove-Item -LiteralPath $Vhdx -Force; return } catch { Start-Sleep -Milliseconds 500 }
-    }
-    Write-Warning "VHDX tidak dapat dipadam / could not be deleted: $Vhdx"
 }
 
 # Journal state from `fsutil usn queryjournal`: Id, First, Next (UInt64), or
@@ -174,27 +92,6 @@ function Get-IndexTime {
     return (Get-Item -LiteralPath $script:IndexFile).LastWriteTimeUtc.Ticks
 }
 
-function New-TextFile([string]$Path, [string]$Text = 'cari') {
-    [IO.File]::WriteAllText($Path, $Text)
-}
-
-function Get-FreeLetter {
-    $used = @{}
-    foreach ($d in [IO.DriveInfo]::GetDrives()) { $used[$d.Name.Substring(0, 1).ToUpper()] = $true }
-    foreach ($d in (Get-PSDrive -PSProvider FileSystem)) { if ($d.Name.Length -eq 1) { $used[$d.Name.ToUpper()] = $true } }
-    # Mapped network drives, even disconnected ones: `net use` and HKCU:\Network.
-    $net = Invoke-Tool "$env:SystemRoot\System32\net.exe" @('use')
-    foreach ($m in [regex]::Matches($net.Out, '(?m)\b([A-Za-z]):\s')) { $used[$m.Groups[1].Value.ToUpper()] = $true }
-    if (Test-Path 'HKCU:\Network') {
-        foreach ($k in (Get-ChildItem 'HKCU:\Network')) { $used[$k.PSChildName.ToUpper()] = $true }
-    }
-    # From Z down, away from letters that USB drives take.
-    foreach ($c in [char[]]'ZYXWVUTSRQPONMLKJIHGFED') {
-        if (-not $used.ContainsKey([string]$c)) { return [string]$c }
-    }
-    return $null
-}
-
 # ---------------------------------------------------------------- run
 $vhdx = Join-Path $env:TEMP 'cari-e2e.vhdx'
 $dataDir = Join-Path $env:TEMP ('cari-e2e-data-' + [guid]::NewGuid().ToString('N'))
@@ -202,6 +99,7 @@ $savedEnv = @{
     CARI_DATA_DIR = $env:CARI_DATA_DIR
     CARI_ROOTS    = $env:CARI_ROOTS
     CARI_LANG     = $env:CARI_LANG
+    CARI_PIPE     = $env:CARI_PIPE
 }
 $setupFailed = $false
 
@@ -214,15 +112,7 @@ try {
     $script:Root = "$($script:Letter):\"
     Write-Host "VHDX: $vhdx  ->  $($script:Root)"
 
-    $dp = Invoke-Diskpart @(
-        "create vdisk file=`"$vhdx`" maximum=512 type=expandable",
-        "select vdisk file=`"$vhdx`"",
-        'attach vdisk',
-        'create partition primary',
-        'format fs=ntfs quick label=CARIE2E',
-        "assign letter=$($script:Letter)"
-    )
-    for ($i = 0; $i -lt 20 -and -not (Test-Path -LiteralPath $script:Root); $i++) { Start-Sleep -Milliseconds 500 }
+    $dp = New-TestVhd $vhdx $script:Letter 'CARIE2E'
     if ($dp.Code -ne 0 -or -not (Test-Path -LiteralPath $script:Root)) {
         $setupFailed = $true
         throw "diskpart failed (exit $($dp.Code)):`n$($dp.Out)`n$($dp.Err)"
@@ -231,12 +121,16 @@ try {
     $serial = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($script:Letter):'").VolumeSerialNumber
     if (-not $serial) { $setupFailed = $true; throw 'volume serial unknown' }
     New-Item -ItemType Directory -Path $dataDir | Out-Null
-    $script:IndexFile = Join-Path $dataDir ('index-' + $serial.ToUpper().PadLeft(8, '0') + '.bin')
+    # Elevated, cari keeps its index files in the protected indexer folder.
+    $script:IndexFile = Join-Path (Join-Path $dataDir 'indexer') ('index-' + $serial.ToUpper().PadLeft(8, '0') + '.bin')
 
     # Environment for cari: fresh data folder, English messages, real volumes.
     $env:CARI_DATA_DIR = $dataDir
     $env:CARI_LANG = 'en'
     Remove-Item Env:\CARI_ROOTS -ErrorAction SilentlyContinue
+    # A pipe no indexer listens on: the commands load the volumes here and
+    # never ask a real indexer that may be running.
+    $env:CARI_PIPE = 'cari-e2e-none-' + [guid]::NewGuid().ToString('N')
 
     # ------------------------------------------------------------ populate
     Write-Host 'Mengisi volum / populating the volume...'
@@ -482,10 +376,7 @@ finally {
 }
 
 # ---------------------------------------------------------------- summary
-$failed = @($script:Results | Where-Object { -not $_.Ok })
-$passed = $script:Results.Count - $failed.Count
-Write-Host ''
-Write-Host "Ringkasan / Summary: $passed lulus / passed, $($failed.Count) gagal / failed"
+$failedCount = Write-Summary
 if ($setupFailed) { exit 2 }
-if ($failed.Count -gt 0 -or $script:Results.Count -eq 0) { exit 1 }
+if ($failedCount -gt 0 -or $script:Results.Count -eq 0) { exit 1 }
 exit 0

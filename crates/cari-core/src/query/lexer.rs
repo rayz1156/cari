@@ -7,7 +7,11 @@ pub(super) enum Tok {
     /// A bare or quoted word. Quotes are stripped; `glob` is true when an unquoted
     /// `*` or `?` was seen; `prefix_ok` is false when the word starts with a quote
     /// (so `"ext:pdf"` is a literal phrase, not a field).
-    Word { text: String, glob: bool, prefix_ok: bool },
+    Word {
+        text: String,
+        glob: bool,
+        prefix_ok: bool,
+    },
     /// `/body/`
     Regex(String),
     Bang,
@@ -33,18 +37,27 @@ pub(super) fn lex(input: &str) -> Result<Vec<Token>, ParseError> {
         let start = i;
         match c {
             '|' => {
-                out.push(Token { pos: start, tok: Tok::Pipe });
+                out.push(Token {
+                    pos: start,
+                    tok: Tok::Pipe,
+                });
                 i += 1;
             }
             '!' => {
-                out.push(Token { pos: start, tok: Tok::Bang });
+                out.push(Token {
+                    pos: start,
+                    tok: Tok::Bang,
+                });
                 i += 1;
             }
             _ => {
                 if c == '/'
                     && let Some((body, next)) = try_regex(&chars, i)
                 {
-                    out.push(Token { pos: start, tok: Tok::Regex(body) });
+                    out.push(Token {
+                        pos: start,
+                        tok: Tok::Regex(body),
+                    });
                     i = next;
                     continue;
                 }
@@ -69,7 +82,10 @@ pub(super) fn lex(input: &str) -> Result<Vec<Token>, ParseError> {
                             i += 1;
                         }
                         if !closed {
-                            return Err(ParseError { pos: open, kind: ParseErrorKind::UnclosedQuote });
+                            return Err(ParseError {
+                                pos: open,
+                                kind: ParseErrorKind::UnclosedQuote,
+                            });
                         }
                         continue;
                     }
@@ -81,7 +97,11 @@ pub(super) fn lex(input: &str) -> Result<Vec<Token>, ParseError> {
                 }
                 out.push(Token {
                     pos: start,
-                    tok: Tok::Word { text, glob, prefix_ok: c != '"' },
+                    tok: Tok::Word {
+                        text,
+                        glob,
+                        prefix_ok: c != '"',
+                    },
                 });
             }
         }

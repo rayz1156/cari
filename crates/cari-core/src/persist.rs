@@ -5,9 +5,11 @@
 //! `Snapshot`.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use lz4_flex::frame::{FrameDecoder, FrameEncoder, FrameInfo};
 use serde::{Deserialize, Serialize};
@@ -47,8 +49,19 @@ struct Snapshot<'a> {
     orphans: Vec<(u32, u64)>,
 }
 
+/// One lock per index file: two saves of the same file (a live save and a
+/// load's save, say) would otherwise write the same `.tmp` at once.
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(path.to_path_buf()).or_default())
+}
+
 fn write_payload(payload: &[u8], path: &Path) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let lock = path_lock(path);
+    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let tmp = tmp_path(path);
     let done = write_synced(payload, &tmp).and_then(|()| fs::rename(&tmp, path));
     if done.is_err() {
         let _ = fs::remove_file(&tmp); // best effort; report the first error
@@ -56,8 +69,41 @@ fn write_payload(payload: &[u8], path: &Path) -> io::Result<()> {
     done
 }
 
+/// The temporary file a save of `path` writes before renaming it into
+/// place: named after this process and a counter, so two processes (the
+/// indexer and the command line) or two saves never share one.
+fn tmp_path(path: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("{}-{n}.tmp", std::process::id()))
+}
+
+/// Creates `path` as a new file. A file, link or junction left at `path` is
+/// removed first (a link itself, never its target), and the file is then
+/// created only if nothing is there, without following a reparse point: a
+/// freshly created file has exactly one name, so a planted hard link or
+/// symbolic link cannot redirect the write.
+fn create_fresh(path: &Path) -> io::Result<File> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            let _ = fs::remove_dir(path); // a directory link
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
 fn write_synced(payload: &[u8], path: &Path) -> io::Result<()> {
-    let mut file = File::create(path)?;
+    let mut file = create_fresh(path)?;
     file.write_all(MAGIC)?;
     file.write_all(&VERSION.to_le_bytes())?;
     let frame = FrameInfo::new()
@@ -78,19 +124,32 @@ fn write_file(snap: &Snapshot, path: &Path) -> io::Result<()> {
     write_payload(&payload, path)
 }
 
+/// Whether more than 10% of `ix`'s slots are tombstones.
+fn worth_compacting(ix: &VolumeIndex) -> bool {
+    let slots = ix.slots() as usize;
+    (slots - ix.live_len()) * 10 > slots
+}
+
 /// Write `ix` to `path`, atomically replacing any earlier file. If more than
 /// 10% of the slots are tombstones, a compacted copy is written instead.
 pub fn save(ix: &VolumeIndex, path: &Path) -> io::Result<()> {
-    let slots = ix.slots() as usize;
-    let compacted;
-    let ix = if (slots - ix.live_len()) * 10 > slots {
-        let mut copy = ix.clone();
-        copy.compact();
-        compacted = copy;
-        &compacted
+    if worth_compacting(ix) {
+        save_owned(ix.clone(), path)
     } else {
-        ix
-    };
+        write_index(ix, path)
+    }
+}
+
+/// Like [`save`], for an index the caller no longer needs (such as a copy
+/// taken under a lock): it is compacted in place, so no second copy is made.
+pub fn save_owned(mut ix: VolumeIndex, path: &Path) -> io::Result<()> {
+    if worth_compacting(&ix) {
+        ix.compact();
+    }
+    write_index(&ix, path)
+}
+
+fn write_index(ix: &VolumeIndex, path: &Path) -> io::Result<()> {
     let snap = Snapshot {
         info: Cow::Borrowed(ix.info()),
         usn: ix.usn.clone(),
@@ -164,8 +223,8 @@ fn decompress(compressed: &[u8]) -> Result<Vec<u8>, PersistError> {
 }
 
 fn decode(payload: &[u8]) -> Result<VolumeIndex, PersistError> {
-    let (snap, rest): (Snapshot, _) = postcard::take_from_bytes(payload)
-        .map_err(|e| corrupt(format!("bad payload: {e}")))?;
+    let (snap, rest): (Snapshot, _) =
+        postcard::take_from_bytes(payload).map_err(|e| corrupt(format!("bad payload: {e}")))?;
     if !rest.is_empty() {
         return Err(corrupt("data after payload"));
     }
@@ -240,22 +299,53 @@ fn validate(snap: &Snapshot) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use crate::model::{FsKind, NO_PARENT, RawEntry, flags};
+
+    #[test]
+    fn each_save_has_a_temporary_file_of_its_own() {
+        let path = Path::new(r"C:\data\index-0000ABCD.bin");
+        let (a, b) = (tmp_path(path), tmp_path(path));
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(&format!("index-0000ABCD.{}-", std::process::id())),
+            "{name}"
+        );
+        assert!(name.ends_with(".tmp"), "{name}");
+        assert_eq!(a.parent(), path.parent());
+    }
     use crate::query::parse;
     use crate::search::{SearchOptions, search};
 
     fn raw(frn: u64, parent: u64, name: &str, is_dir: bool) -> RawEntry {
-        RawEntry { frn, parent_frn: parent, name: name.into(), is_dir, size: 1, mtime: 2, ctime: 3, attrs: 0 }
+        RawEntry {
+            frn,
+            parent_frn: parent,
+            name: name.into(),
+            is_dir,
+            size: 1,
+            mtime: 2,
+            ctime: 3,
+            attrs: 0,
+        }
     }
 
     fn sample() -> VolumeIndex {
-        let info = VolumeInfo { serial: 7, root: "C:\\".into(), fs: FsKind::Ntfs, root_frn: 5 };
-        VolumeIndex::build(info, vec![
-            raw(5, 5, ".", true),
-            raw(30, 5, "Éa", true),
-            raw(31, 30, "b.txt", false),
-            raw(90, 77, "lost", true),
-            raw(91, 90, "kid.txt", false),
-        ])
+        let info = VolumeInfo {
+            serial: 7,
+            root: "C:\\".into(),
+            fs: FsKind::Ntfs,
+            root_frn: 5,
+        };
+        VolumeIndex::build(
+            info,
+            vec![
+                raw(5, 5, ".", true),
+                raw(30, 5, "Éa", true),
+                raw(31, 30, "b.txt", false),
+                raw(90, 77, "lost", true),
+                raw(91, 90, "kid.txt", false),
+            ],
+        )
     }
 
     fn snapshot(ix: &VolumeIndex) -> Snapshot<'static> {
@@ -285,6 +375,18 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_link_at_the_tmp_path_is_not_written_through() {
+        let dir = Temp::new("tmplink");
+        let path = dir.0.join("ix.bin");
+        let victim = dir.0.join("victim.txt");
+        std::fs::write(&victim, b"keep me").unwrap();
+        std::fs::hard_link(&victim, path.with_extension("tmp")).unwrap();
+        save(&sample(), &path).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(load(&path).is_ok());
+    }
+
+    #[test]
     fn invalid_references_are_corrupt() {
         let dir = Temp::new("refs");
         let path = dir.0.join("ix.bin");
@@ -292,18 +394,28 @@ mod tests {
         type Damage = fn(&mut Snapshot<'static>);
         let cases: [(&str, Damage); 14] = [
             ("name past arena", |s| s.entries.to_mut()[1].name_len = 1000),
-            ("name offset overflow", |s| s.entries.to_mut()[1].name_off = u32::MAX),
+            ("name offset overflow", |s| {
+                s.entries.to_mut()[1].name_off = u32::MAX
+            }),
             ("name splits a char", |s| s.entries.to_mut()[1].name_len = 1),
-            ("lower past arena", |s| s.entries.to_mut()[4].lower_len = 1000),
-            ("lower splits a char", |s| s.entries.to_mut()[1].lower_len = 1),
-            ("lower out of slot order", |s| s.entries.to_mut()[2].lower_off = 0),
+            ("lower past arena", |s| {
+                s.entries.to_mut()[4].lower_len = 1000
+            }),
+            ("lower splits a char", |s| {
+                s.entries.to_mut()[1].lower_len = 1
+            }),
+            ("lower out of slot order", |s| {
+                s.entries.to_mut()[2].lower_off = 0
+            }),
             ("parent out of range", |s| s.entries.to_mut()[2].parent = 99),
             ("root out of range", |s| s.root = Some(99)),
             ("root has another frn", |s| s.root = Some(1)),
             ("root has a parent", |s| s.entries.to_mut()[0].parent = 1),
             ("orphan slot out of range", |s| s.orphans[0].0 = 99),
             ("orphan slot not an orphan", |s| s.orphans[0].0 = 1),
-            ("orphan slot deleted", |s| s.entries.to_mut()[3].flags |= flags::DELETED),
+            ("orphan slot deleted", |s| {
+                s.entries.to_mut()[3].flags |= flags::DELETED
+            }),
             ("orphan key disagrees", |s| {
                 let i = s.orphans.iter().position(|o| o.0 == 4).unwrap();
                 s.orphans[i].1 = 12345;
@@ -316,7 +428,10 @@ mod tests {
             let mut s = snapshot(&ix);
             damage(&mut s);
             write_file(&s, &path).unwrap();
-            assert!(matches!(load(&path), Err(PersistError::Corrupt(_))), "{what}");
+            assert!(
+                matches!(load(&path), Err(PersistError::Corrupt(_))),
+                "{what}"
+            );
         }
     }
 
@@ -338,7 +453,11 @@ mod tests {
             for _ in 0..1 + next(3) {
                 let at = next(bytes.len());
                 // Small values keep many references in range.
-                bytes[at] = if next(2) == 0 { next(8) as u8 } else { next(256) as u8 };
+                bytes[at] = if next(2) == 0 {
+                    next(8) as u8
+                } else {
+                    next(256) as u8
+                };
             }
             let Ok(mut ix) = decode(&bytes) else { continue };
             loaded += 1;

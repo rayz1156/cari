@@ -1,0 +1,22 @@
+[package]
+name = "cari-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cari-core = { path = "../cari-core" }
+chrono = { version = "=0.4.39", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "display", "serde", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+cari-fallback = { path = "../cari-fallback" }
+cari-ipc = { path = "../cari-ipc" }
+cari-ntfs = { path = "../cari-ntfs" }
+cari-win = { path = "../cari-win" }
+fixedbitset = "0.5"
+rayon = "1"
+thiserror = "2"
+
+[dev-dependencies]
+cari-core = { path = "../cari-core", features = ["testing"] }

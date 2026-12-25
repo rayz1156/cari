@@ -1,7 +1,23 @@
-# Semakan admin Cari Plan 1 / Cari Plan 1 elevated checks.
-# Jalankan dalam PowerShell admin / run from an elevated PowerShell:
+# Semakan admin Cari (Pelan 1 dan Pelan 2) / Cari elevated checks (Plans 1 and 2).
+#
+# Buka PowerShell sebagai pentadbir (klik kanan PowerShell, "Run as administrator"),
+# tampal baris ini dan tekan Enter:
+# Open PowerShell as administrator, paste this line and press Enter:
+#
 #   powershell -ExecutionPolicy Bypass -File C:\Users\Hariz\Projects\cari\scripts\semak-admin.ps1
-# Log: C:\Users\Hariz\Projects\cari\target\semak-admin.log
+#
+# Ia membina Cari, menjalankan setiap ujian yang perlukan admin dan dua ujian
+# VHD, kemudian menunjukkan ringkasan LULUS/GAGAL. Ambil masa lebih kurang
+# 20 hingga 40 minit. Log penuh: C:\Users\Hariz\Projects\cari\target\semak-admin.log
+# It builds Cari, runs every test that needs admin and both VHD tests, then
+# shows a PASS/FAIL summary. Takes about 20 to 40 minutes. Full log above.
+#
+# Keluar dari Cari (menu dulang) sebelum menjalankan semak-admin. Skrip ini
+# tidak pernah menghentikan pengindeks sebenar sendiri.
+# Exit Cari (tray menu) before running semak-admin. This script never stops
+# the real indexer itself.
+#
+# Plain ASCII on purpose (Windows PowerShell 5.1 reads it with or without a BOM).
 
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -13,42 +29,129 @@ Start-Transcript -Path $log -Force | Out-Null
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 Write-Host "Admin: $admin   Folder: $repo"
 if (-not $admin) {
-    Write-Host 'Perlu PowerShell admin (Run as administrator). / Needs an elevated PowerShell.'
+    Write-Host 'Perlu PowerShell admin: klik kanan PowerShell, pilih "Run as administrator", kemudian jalankan semula.'
+    Write-Host 'Needs an elevated PowerShell (Run as administrator).'
     Stop-Transcript | Out-Null
     exit 2
 }
 
+# Boss's own Cari must not be running: the release steps below would talk
+# to it. Never stopped from here (no henti on the real pipe): Boss exits it.
+Write-Host ''
+Write-Host 'Keluar dari Cari (menu dulang) sebelum menjalankan semak-admin.' -ForegroundColor Yellow
+Write-Host 'Exit Cari (tray menu) before running semak-admin.' -ForegroundColor Yellow
+Write-Host 'Tekan Enter untuk teruskan (atau tunggu 10 saat) / press Enter to continue (or wait 10 s)...'
+$waitUntil = (Get-Date).AddSeconds(10)
+try {
+    while ((Get-Date) -lt $waitUntil) {
+        if ([Console]::KeyAvailable) {
+            if ([Console]::ReadKey($true).Key -eq 'Enter') { break }
+        }
+        Start-Sleep -Milliseconds 100
+    }
+} catch {
+    # No console to read from (output redirected): just wait out the 10 s.
+    $left = ($waitUntil - (Get-Date)).TotalMilliseconds
+    if ($left -gt 0) { Start-Sleep -Milliseconds ([int]$left) }
+}
+
+# The build needs cargo and WinLibs (dlltool, as) on PATH; a new admin
+# window may not have them yet.
+$extra = @(
+    (Join-Path $env:USERPROFILE '.cargo\bin'),
+    (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin')
+)
+foreach ($p in $extra) {
+    if ((Test-Path -LiteralPath $p) -and (($env:PATH -split ';') -notcontains $p)) { $env:PATH = "$p;$env:PATH" }
+}
+# No test hook may leak in from this window.
+foreach ($k in 'CARI_DATA_DIR', 'CARI_ROOTS', 'CARI_PIPE', 'CARI_LANG') { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
+
 $results = @()
+# Runs one step; it passes when its exit code is 0.
 function Step($name, [scriptblock]$body) {
     Write-Host ''
     Write-Host "===== $name ====="
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    & $body
+    $global:LASTEXITCODE = 0
+    try { & $body } catch { Write-Host "Ralat / error: $_"; $global:LASTEXITCODE = 99 }
     $code = $LASTEXITCODE
     $sw.Stop()
-    Write-Host "----- $name : exit $code ($([math]::Round($sw.Elapsed.TotalSeconds,1)) s)"
-    $script:results += [pscustomobject]@{ Langkah = $name; Exit = $code; Saat = [math]::Round($sw.Elapsed.TotalSeconds,1) }
+    if ($code -eq 0) { $verdict = 'LULUS' } else { $verdict = 'GAGAL' }
+    Write-Host "----- $name : $verdict (exit $code, $([math]::Round($sw.Elapsed.TotalSeconds,1)) s)"
+    $script:results += [pscustomobject]@{
+        Langkah   = $name
+        Keputusan = $verdict
+        Exit      = $code
+        Saat      = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+    }
 }
 
+# Native output as plain text in the log (stderr lines included).
+function Out-Text { process { Write-Host "$_" } }
+
+# The MFT scan's speed-up line, echoed again under the summary.
+$script:speedUp = @()
+function Find-SpeedUp { process { if ("$_" -match 'speed-up over the 39 s') { $script:speedUp += "$_".Trim() }; $_ } }
+
 $exe = Join-Path $repo 'target\release\cari.exe'
+# The VHD tests set CARI_DATA_DIR and CARI_PIPE, which an elevated release
+# build ignores: both use the e2e build (release speed, debug assertions on,
+# so the hooks are honoured).
+$e2eExe = Join-Path $repo 'target\e2e\cari.exe'
 
-Step 'build release'       { cargo build --release 2>&1 | Out-Host }
-Step 'live cari-ntfs'      { cargo test -p cari-ntfs --release --test live -- --ignored --nocapture --test-threads=1 2>&1 | Out-Host }
-Step 'live cari-cli (1)'   { cargo test -p cari-cli --release -- --ignored --nocapture 2>&1 | Out-Host }
-Step 'live cari-cli (2)'   { cargo test -p cari-cli --release -- --ignored --nocapture 2>&1 | Out-Host }
-Step 'e2e VHD'             { & (Join-Path $repo 'scripts\e2e-vhd.ps1') -Exe $exe 2>&1 | Out-Host }
-Step 'indeks-semula'       { & $exe indeks-semula 2>&1 | Out-Host }
-Step 'status'              { & $exe status 2>&1 | Out-Host }
-Step 'cari ext:docx lnpt'  { & $exe cari 'ext:docx lnpt' --limit 20 2>&1 | Out-Host }
+Step 'bina release / build release' { cargo build --release 2>&1 | Out-Text }
+Step 'bina e2e / build e2e'         { cargo build --profile e2e 2>&1 | Out-Text }
 
+# Plan 1 and Task 13: MFT scan of C: (prints the pipelined speed-up against
+# the 39 s sequential baseline; target >= 1.5x), journal, stat.
+Step 'cari-ntfs live (C:)' { cargo test -p cari-ntfs --release --test live -- --ignored --nocapture --test-threads=1 2>&1 | Find-SpeedUp | Out-Text }
+# Task 1: every volume loaded twice (the second time from the saved index).
+Step 'cari-engine live (load_all_twice)' { cargo test -p cari-engine --release --test live -- --ignored --nocapture 2>&1 | Out-Text }
+# Task 6: a new file is seen within 1 s in fast mode; stop < 2 s.
+Step 'cari-engine live_updates' { cargo test -p cari-engine --release --test live_updates -- --ignored --nocapture 2>&1 | Out-Text }
+# Task 7: the protected <data>\indexer folder and its DACL.
+Step 'cari-win secure_dir' { cargo test -p cari-win --lib -- --ignored --nocapture protected_dir_is_made_and_remade_with_the_expected_dacl 2>&1 | Out-Text }
+# Not here, because they need a person: cari-shell launch_indexer_elevated_asks_uac
+# (answers UAC) and tray_by_hand (clicks the tray). See docs\manual-checklist-pelan-2.md.
+
+Step 'e2e VHD (CLI)'          { & (Join-Path $repo 'scripts\e2e-vhd.ps1') -Exe $e2eExe 2>&1 | Out-Text }
+Step 'e2e pengindeks / indexer' { & (Join-Path $repo 'scripts\e2e-indexer.ps1') -Exe $e2eExe -ReleaseExe $exe 2>&1 | Out-Text }
+
+# The real thing, release build: the volumes are loaded here (Cari was
+# exited above). No reindex here: it would rewrite Boss's real index files.
+Step 'status (release)'        { & $exe status 2>&1 | Out-Text }
 $desk = [Environment]::GetFolderPath('Desktop')
-$test = Join-Path $desk 'ujian-cari.txt'
+$testName = 'ujian-cari-' + [guid]::NewGuid().ToString('N')
+$test = Join-Path $desk "$testName.txt"
 Set-Content -Path $test -Value 'ujian cari'
-Step 'cari ujian-cari (selepas cipta fail)' { & $exe cari 'ujian-cari' 2>&1 | Out-Host }
+Start-Sleep -Seconds 2
+Step 'cari ujian-cari (fail baharu di Desktop / new file on the Desktop)' {
+    $o = @(& $exe cari $testName 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    $o | Out-Text
+    if ($code -eq 0 -and -not ($o -contains $test)) { Write-Host "tidak dijumpai / not found: $test"; $code = 1 }
+    $global:LASTEXITCODE = $code
+}
 Remove-Item $test -ErrorAction SilentlyContinue
 
 Write-Host ''
 Write-Host '===== RINGKASAN / SUMMARY ====='
 $results | Format-Table -AutoSize | Out-Host
+if ($script:speedUp.Count -gt 0) {
+    $script:speedUp | ForEach-Object { Write-Host "Imbasan MFT C: / MFT scan of C: $_" }
+} else {
+    Write-Host 'Imbasan MFT C: tiada baris speed-up / MFT scan of C: no speed-up line (see the cari-ntfs step).'
+}
+$failed = @($results | Where-Object { $_.Keputusan -ne 'LULUS' })
+if ($failed.Count -eq 0) {
+    Write-Host "SEMUA LULUS: $($results.Count) daripada $($results.Count) langkah berjaya. / ALL PASSED." -ForegroundColor Green
+} else {
+    Write-Host "$($failed.Count) daripada $($results.Count) langkah GAGAL: $(($failed | ForEach-Object { $_.Langkah }) -join ', ')" -ForegroundColor Red
+    Write-Host "Sila hantar fail log ini kepada pembangun / please send this log file: $log" -ForegroundColor Red
+}
+Write-Host 'Semakan manual (perlu orang): docs\manual-checklist-pelan-2.md / manual checks for a person.'
 Stop-Transcript | Out-Null
 Write-Host "Log: $log"
+if ($failed.Count -gt 0) { exit 1 }
+exit 0

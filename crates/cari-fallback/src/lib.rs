@@ -13,15 +13,20 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use cari_core::model::RawEntry;
 use rayon::Scope;
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
+pub mod watch;
+
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetLongPathNameW,
+    WIN32_FIND_DATAW,
 };
 
 /// Frn of the root entry, which is also its own parent.
@@ -40,6 +45,12 @@ const NAME_SURROGATE: u32 = 0x2000_0000;
 /// walked. Paths in `excluded`, and everything under them, are left out
 /// (whole components, ignoring case).
 pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
+    walk_cancellable(root, excluded, &AtomicBool::new(false))
+}
+
+/// [`walk`], giving up early once `cancel` is set: no folder is listed
+/// after that, so the result is then incomplete and must be thrown away.
+pub fn walk_cancellable(root: &Path, excluded: &[PathBuf], cancel: &AtomicBool) -> Vec<RawEntry> {
     let mut root_entry = RawEntry {
         frn: ROOT_FRN,
         parent_frn: ROOT_FRN,
@@ -68,6 +79,7 @@ pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
             .collect(),
         next_frn: AtomicU64::new(ROOT_FRN + 1),
         found: Mutex::new(vec![root_entry]),
+        cancel,
     };
     let key = fold(&path);
     let root_excluded = walker.excluded.iter().any(|e| {
@@ -88,6 +100,93 @@ pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The entries directly inside `dir`, not recursive: names, attributes,
+/// sizes and times as [`walk`] gives them, with `frn` and `parent_frn` left
+/// 0 for the caller to fill.
+pub fn list_dir(dir: &Path) -> io::Result<Vec<RawEntry>> {
+    let path = verbatim(dir)?;
+    let (mut find, mut data) = match Find::first(&path) {
+        Ok(found) => found,
+        // An empty drive root has no `.` entries, so nothing matches.
+        Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    loop {
+        let wide = file_name(&data);
+        if !is_dot(wide) {
+            out.push(raw_entry(&data, String::from_utf16_lossy(wide), 0, 0));
+        }
+        match find.next(&mut data) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) => return Ok(out),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `path` with every short (8.3) component expanded to its long name, as
+/// `GetLongPathNameW` gives it; `None` when the path does not exist.
+pub fn long_path(path: &Path) -> Option<PathBuf> {
+    let wide = verbatim(path).ok()?;
+    let mut input = wide.clone();
+    input.push(0);
+    let mut buf = vec![0u16; wide.len() + 64];
+    loop {
+        // SAFETY: `input` is NUL-terminated; `buf` is writable for its length.
+        let n = unsafe { GetLongPathNameW(input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+            as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            break;
+        }
+        buf.resize(n + 1, 0);
+    }
+    let long = String::from_utf16_lossy(&buf);
+    let plain = match long.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => long.strip_prefix(r"\\?\").unwrap_or(&long).to_string(),
+    };
+    Some(PathBuf::from(plain))
+}
+
+/// The name in `data`, without its terminating NUL.
+fn file_name(data: &WIN32_FIND_DATAW) -> &[u16] {
+    let len = data.cFileName.iter().position(|&c| c == 0);
+    &data.cFileName[..len.unwrap_or(data.cFileName.len())]
+}
+
+/// `.` or `..`.
+fn is_dot(wide: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    wide == [DOT] || wide == [DOT, DOT]
+}
+
+/// The entry `data` describes, named `name`.
+fn raw_entry(data: &WIN32_FIND_DATAW, name: String, frn: u64, parent_frn: u64) -> RawEntry {
+    let attrs = data.dwFileAttributes;
+    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+    RawEntry {
+        frn,
+        parent_frn,
+        name,
+        is_dir,
+        size: if is_dir {
+            0
+        } else {
+            u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow)
+        },
+        mtime: ticks(data.ftLastWriteTime),
+        ctime: ticks(data.ftCreationTime),
+        attrs,
+    }
+}
+
 /// A directory waiting to be listed.
 struct Dir {
     frn: u64,
@@ -98,15 +197,19 @@ struct Dir {
     key: String,
 }
 
-struct Walker {
+struct Walker<'c> {
+    cancel: &'c AtomicBool,
     excluded: HashSet<String>,
     next_frn: AtomicU64,
     found: Mutex<Vec<RawEntry>>,
 }
 
-impl Walker {
+impl Walker<'_> {
     /// Record the children of `dir` and spawn a task for each subdirectory.
     fn list<'s>(&'s self, scope: &Scope<'s>, dir: Dir) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         // An error (access denied, vanished, ...) leaves the directory listed
         // by its parent, with no children.
         let Ok((mut find, mut data)) = Find::first(&dir.path) else {
@@ -133,10 +236,8 @@ impl Walker {
         data: &WIN32_FIND_DATAW,
         batch: &mut Vec<RawEntry>,
     ) {
-        let len = data.cFileName.iter().position(|&c| c == 0);
-        let wide = &data.cFileName[..len.unwrap_or(data.cFileName.len())];
-        const DOT: u16 = b'.' as u16;
-        if wide == [DOT] || wide == [DOT, DOT] {
+        let wide = file_name(data);
+        if is_dot(wide) {
             return;
         }
         let name = String::from_utf16_lossy(wide);
@@ -151,22 +252,8 @@ impl Walker {
         };
 
         let attrs = data.dwFileAttributes;
-        let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
         let frn = self.next_frn.fetch_add(1, Ordering::Relaxed);
-        batch.push(RawEntry {
-            frn,
-            parent_frn: dir.frn,
-            name,
-            is_dir,
-            size: if is_dir {
-                0
-            } else {
-                u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow)
-            },
-            mtime: ticks(data.ftLastWriteTime),
-            ctime: ticks(data.ftCreationTime),
-            attrs,
-        });
+        batch.push(raw_entry(data, name, frn, dir.frn));
 
         // For a reparse point, dwReserved0 is its tag.
         if should_descend(attrs, data.dwReserved0) {

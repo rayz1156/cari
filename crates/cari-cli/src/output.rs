@@ -1,6 +1,7 @@
 //! What the commands print: result lines (plain or NDJSON), the search
 //! summary, status lines and load problems. Text comes from
-//! [`cari_core::i18n`].
+//! [`cari_core::i18n`]. The same functions serve both ways of answering (the
+//! running indexer, or volumes loaded here), so the output is the same.
 //!
 //! Results go to stdout through [`Out`], which treats a closed pipe (the
 //! reader exited, as `head` does) as the end of output, not an error.
@@ -13,9 +14,9 @@ use std::time::Duration;
 use cari_core::VolumeIndex;
 use cari_core::i18n::{Lang, Msg, t};
 use cari_core::model::{FsKind, flags};
+use cari_engine::load::{LoadError, LoadWarning, LoadedVolume, Mode};
+use cari_ipc::proto::{HitRow, VolumeStatus};
 use chrono::{DateTime, Datelike, SecondsFormat};
-
-use crate::load::{LoadError, LoadedVolume, Mode};
 
 /// FILETIME ticks (100 ns) per second.
 const TICKS_PER_SEC: i64 = 10_000_000;
@@ -49,6 +50,11 @@ impl<W: Write> Out<W> {
         self.absorb_broken_pipe(r)
     }
 
+    /// Whether the reader has gone: nothing more will be written.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub fn flush(&mut self) -> io::Result<()> {
         if self.closed {
             return Ok(());
@@ -71,6 +77,15 @@ impl<W: Write> Out<W> {
 /// One line on stderr. A failure to write it is ignored.
 pub fn err_line(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+/// A warning that belongs to no volume, on stderr.
+pub fn warning_line(lang: Lang, w: &LoadWarning) {
+    err_line(&msg(
+        lang,
+        Msg::WarningLine,
+        &[("detail", &w.message(lang))],
+    ));
 }
 
 /// `t(lang, m)` with each `(placeholder, value)` substituted; placeholders
@@ -120,22 +135,63 @@ pub fn rfc3339(filetime: i64) -> Option<String> {
 /// One NDJSON result line: `path`, `name`, `size`, `modified`, `created`
 /// (RFC 3339 UTC, or null), `is_dir` and `stale` (the volume's flag).
 pub fn json_hit(ix: &VolumeIndex, idx: u32, stale: bool) -> String {
+    json_hit_at(ix, idx, &ix.full_path(idx), stale)
+}
+
+/// [`json_hit`] when the entry's full path is already known.
+pub fn json_hit_at(ix: &VolumeIndex, idx: u32, path: &str, stale: bool) -> String {
     let e = ix.entry(idx);
+    json_line(
+        path,
+        ix.name(idx),
+        e.size,
+        e.mtime,
+        e.ctime,
+        e.flags & flags::DIR != 0,
+        stale,
+    )
+}
+
+/// [`json_hit`] for a row sent by the indexer.
+pub fn json_row(row: &HitRow) -> String {
+    let name = row.path.get(row.name_start as usize..).unwrap_or_default();
+    json_line(
+        &row.path, name, row.size, row.mtime, row.ctime, row.is_dir, row.stale,
+    )
+}
+
+fn json_line(
+    path: &str,
+    name: &str,
+    size: u64,
+    mtime: i64,
+    ctime: i64,
+    is_dir: bool,
+    stale: bool,
+) -> String {
     serde_json::json!({
-        "path": ix.full_path(idx),
-        "name": ix.name(idx),
-        "size": e.size,
-        "modified": rfc3339(e.mtime),
-        "created": rfc3339(e.ctime),
-        "is_dir": e.flags & flags::DIR != 0,
+        "path": path,
+        "name": name,
+        "size": size,
+        "modified": rfc3339(mtime),
+        "created": rfc3339(ctime),
+        "is_dir": is_dir,
         "stale": stale,
     })
     .to_string()
 }
 
-/// The search summary: shown and total counts, search time, and a note when
-/// some volume's index may be out of date.
-pub fn summary(lang: Lang, shown: usize, total: usize, took: Duration, stale: bool) -> String {
+/// The search summary: shown and total counts, search time, and, when
+/// `stale`, a note naming the volumes whose index may be out of date
+/// (`stale_roots`), or a generic note when which ones is not known.
+pub fn summary(
+    lang: Lang,
+    shown: usize,
+    total: usize,
+    took: Duration,
+    stale: bool,
+    stale_roots: &[String],
+) -> String {
     let mut s = msg(
         lang,
         Msg::Summary,
@@ -145,10 +201,96 @@ pub fn summary(lang: Lang, shown: usize, total: usize, took: Duration, stale: bo
             ("ms", &took.as_millis().to_string()),
         ],
     );
-    if stale {
-        s.push_str(t(lang, Msg::SummaryStale));
+    if !stale_roots.is_empty() {
+        s.push_str(&msg(
+            lang,
+            Msg::SummaryStale,
+            &[("roots", &stale_roots.join(", "))],
+        ));
+    } else if stale {
+        s.push_str(t(lang, Msg::SummaryStaleGeneric));
     }
     s
+}
+
+/// What [`Printed::offer`] says to do with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Print it.
+    Print,
+    /// Already printed: skip it.
+    Skip,
+    /// The limit is reached: print nothing more.
+    Full,
+}
+
+/// The rows a search has printed so far, by full path, so that a second
+/// snapshot of the results (the search started again after the indexer
+/// swapped its volumes, or the volumes loaded here after the indexer went
+/// away) prints only the rows not printed yet. Rows can move between
+/// snapshots, so they are matched by path, never by position.
+///
+/// A path is remembered as a 128-bit keyed hash, not as text, so that
+/// printing millions of rows costs tens of megabytes, not hundreds; two
+/// paths sharing a hash is too unlikely to matter.
+pub struct Printed {
+    keys: (std::hash::RandomState, std::hash::RandomState),
+    paths: std::collections::HashSet<u128>,
+    track: bool,
+    count: usize,
+    limit: usize,
+}
+
+impl Printed {
+    /// `limit` 0 means no limit. With `track` false nothing is remembered
+    /// (the last snapshot, which no other follows).
+    pub fn new(limit: usize, track: bool) -> Printed {
+        Printed {
+            keys: Default::default(),
+            paths: std::collections::HashSet::new(),
+            track,
+            count: 0,
+            limit,
+        }
+    }
+
+    /// Stops remembering new rows; rows already remembered are still
+    /// skipped.
+    pub fn stop_tracking(&mut self) {
+        self.track = false;
+    }
+
+    /// Decides about the row at `path`, and counts it when it is to be
+    /// printed.
+    pub fn offer(&mut self, path: &str) -> Offer {
+        if self.is_full() {
+            return Offer::Full;
+        }
+        let key = self.key(path);
+        if self.paths.contains(&key) {
+            return Offer::Skip;
+        }
+        if self.track {
+            self.paths.insert(key);
+        }
+        self.count += 1;
+        Offer::Print
+    }
+
+    fn key(&self, path: &str) -> u128 {
+        use std::hash::BuildHasher;
+        (u128::from(self.keys.0.hash_one(path)) << 64) | u128::from(self.keys.1.hash_one(path))
+    }
+
+    /// Rows printed.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Whether the limit is reached.
+    pub fn is_full(&self) -> bool {
+        self.limit != 0 && self.count >= self.limit
+    }
 }
 
 /// The "did you mean" lines: a heading, then one indented name per line.
@@ -175,33 +317,57 @@ pub fn age(lang: Lang, d: Duration) -> String {
     msg(lang, m, &[("n", &n.to_string())])
 }
 
-/// A status line: `root  fs  entries  mode  stale  index-age`, separated by
-/// two spaces. `index_age` is `None` when there is no index file.
-pub fn status_line(lang: Lang, v: &LoadedVolume, index_age: Option<Duration>) -> String {
+/// The first line of `status`: whether an indexer answered, and in which
+/// mode (`Some(elevated)`), or `None` when none did.
+pub fn indexer_line(lang: Lang, running: Option<bool>) -> String {
+    match running {
+        Some(elevated) => msg(
+            lang,
+            Msg::IndexerRunning,
+            &[("mode", t(lang, mode_msg(elevated)))],
+        ),
+        None => t(lang, Msg::IndexerNotRunning).to_string(),
+    }
+}
+
+fn mode_msg(fast: bool) -> Msg {
+    if fast { Msg::ModeFast } else { Msg::ModeSlow }
+}
+
+/// A volume loaded here, as the indexer describes its volumes.
+/// `index_age` is `None` when there is no index file.
+pub fn volume_status(v: &LoadedVolume, index_age: Option<Duration>) -> VolumeStatus {
     let info = v.index.info();
-    let fs = match &info.fs {
-        FsKind::Ntfs => "NTFS",
-        FsKind::Other(name) => name.as_str(),
-    };
-    let entries = msg(
-        lang,
-        Msg::Entries,
-        &[("n", &v.index.live_len().to_string())],
-    );
-    let mode = t(
-        lang,
-        if v.mode == Mode::Fast {
-            Msg::ModeFast
-        } else {
-            Msg::ModeSlow
+    VolumeStatus {
+        root: info.root.clone(),
+        fs: match &info.fs {
+            FsKind::Ntfs => "NTFS".to_string(),
+            FsKind::Other(name) => name.clone(),
         },
-    );
+        entries: v.index.live_len() as u64,
+        fast: v.mode == Mode::Fast,
+        stale: v.stale,
+        index_age_s: index_age.map(|d| d.as_secs()),
+        live: false,
+        warnings: v.warnings.clone(),
+    }
+}
+
+/// A status line: `root  fs  entries  mode  stale  index-age`, separated by
+/// two spaces.
+pub fn status_line(lang: Lang, v: &VolumeStatus) -> String {
+    let entries = msg(lang, Msg::Entries, &[("n", &v.entries.to_string())]);
+    let mode = t(lang, mode_msg(v.fast));
     let stale = t(lang, if v.stale { Msg::Stale } else { Msg::Current });
-    let age = match index_age {
-        Some(d) => msg(lang, Msg::IndexAge, &[("age", &age(lang, d))]),
+    let age = match v.index_age_s {
+        Some(s) => msg(
+            lang,
+            Msg::IndexAge,
+            &[("age", &age(lang, Duration::from_secs(s)))],
+        ),
         None => t(lang, Msg::NoIndexFile).to_string(),
     };
-    [info.root.as_str(), fs, &entries, mode, stale, &age].join("  ")
+    [v.root.as_str(), &v.fs, &entries, mode, stale, &age].join("  ")
 }
 
 /// Stderr lines for what went wrong while loading: each volume's warnings
@@ -215,7 +381,12 @@ pub fn load_problems(
     for v in volumes {
         let root = v.index.info().root.as_str();
         for w in &v.warnings {
-            lines.push(msg(lang, Msg::Warning, &[("root", root), ("detail", w)]));
+            let detail = w.message(lang);
+            lines.push(msg(
+                lang,
+                Msg::Warning,
+                &[("root", root), ("detail", &detail)],
+            ));
         }
         if let Some(e) = &v.save_error {
             lines.push(msg(
@@ -295,13 +466,185 @@ mod tests {
     }
 
     #[test]
-    fn summary_in_both_languages() {
+    fn summary_names_the_stale_volumes() {
         let d = Duration::from_millis(12);
-        assert_eq!(summary(Lang::En, 3, 7, d, false), "3 of 7 results (12 ms)");
         assert_eq!(
-            summary(Lang::Ms, 3, 7, d, true),
-            "3 daripada 7 hasil (12 ms) · mod perlahan, hasil mungkin lapuk"
+            summary(Lang::En, 3, 7, d, false, &[]),
+            "3 of 7 results (12 ms)"
         );
+        assert_eq!(
+            summary(Lang::Ms, 3, 7, d, true, &[r"G:\".to_string()]),
+            r"3 daripada 7 hasil (12 ms) · G:\ mungkin lapuk"
+        );
+        assert_eq!(
+            summary(
+                Lang::En,
+                1,
+                1,
+                d,
+                true,
+                &[r"E:\".to_string(), r"G:\".to_string()]
+            ),
+            r"1 of 1 results (12 ms) · E:\, G:\ may be stale"
+        );
+        // Stale, but which volumes is unknown: the note stays, unnamed.
+        assert_eq!(
+            summary(Lang::En, 1, 1, d, true, &[]),
+            "1 of 1 results (12 ms) · results may be stale"
+        );
+        assert_eq!(
+            summary(Lang::Ms, 1, 1, d, true, &[]),
+            "1 daripada 1 hasil (12 ms) · hasil mungkin lapuk"
+        );
+    }
+
+    /// Feeds `rows` to `p`; returns the rows printed.
+    fn feed(p: &mut Printed, rows: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in rows {
+            match p.offer(r) {
+                Offer::Print => out.push(r.clone()),
+                Offer::Skip => {}
+                Offer::Full => break,
+            }
+        }
+        out
+    }
+
+    /// Snapshot A printed `k` rows; snapshot B (the search started again,
+    /// or the volumes loaded here) has a row inserted and one deleted
+    /// before position `k`. Merged, nothing repeats and nothing of B is
+    /// left out.
+    #[test]
+    fn merging_a_second_snapshot_neither_repeats_nor_drops_rows() {
+        let a: Vec<String> = (0..10).map(|i| format!(r"C:\a{i}")).collect();
+        let mut b = a.clone();
+        b.remove(2); // a2 deleted
+        b.insert(1, r"C:\x".to_string()); // x inserted
+        for (k, limit) in [(5, 0), (5, 8), (0, 0), (10, 0), (3, 4), (5, 5)] {
+            let mut p = Printed::new(limit, true);
+            let mut out = feed(&mut p, &a[..k]);
+            out.extend(feed(&mut p, &b));
+            // A's first k rows, then every row of B not among them, in B's
+            // order: nothing twice, and nothing of B left out.
+            let mut want: Vec<String> = a[..k].to_vec();
+            want.extend(b.iter().filter(|r| !a[..k].contains(r)).cloned());
+            if limit > 0 {
+                want.truncate(limit);
+            }
+            assert_eq!(out, want, "k {k} limit {limit}");
+            assert_eq!(p.count(), out.len());
+            assert!(out.contains(&r"C:\x".to_string()) || limit > 0 && out.len() == limit);
+        }
+    }
+
+    #[test]
+    fn printed_without_tracking_only_counts() {
+        let mut p = Printed::new(2, false);
+        assert!(matches!(p.offer("a"), Offer::Print));
+        assert!(matches!(p.offer("a"), Offer::Print));
+        assert!(p.is_full());
+        assert!(matches!(p.offer("b"), Offer::Full));
+        // Rows remembered while tracking are still skipped afterwards.
+        let mut p = Printed::new(0, true);
+        assert!(matches!(p.offer("a"), Offer::Print));
+        p.stop_tracking();
+        assert!(matches!(p.offer("a"), Offer::Skip));
+        assert!(matches!(p.offer("b"), Offer::Print));
+        assert!(matches!(p.offer("b"), Offer::Print));
+    }
+
+    /// The same entry printed from the index (local) and from a row sent by
+    /// the indexer gives the same NDJSON line.
+    #[test]
+    fn json_row_matches_json_hit() {
+        use cari_core::{FsKind, RawEntry, VolumeInfo};
+        let raw = |frn, parent, name: &str, is_dir| RawEntry {
+            frn,
+            parent_frn: parent,
+            name: name.into(),
+            is_dir,
+            size: if is_dir { 0 } else { 4_096 },
+            mtime: 133_000_000_000_000_000,
+            ctime: 0,
+            attrs: 0,
+        };
+        let info = VolumeInfo {
+            serial: 1,
+            root: r"C:\".into(),
+            fs: FsKind::Ntfs,
+            root_frn: 5,
+        };
+        let ix = VolumeIndex::build(
+            info,
+            vec![
+                raw(5, 5, ".", true),
+                raw(30, 5, "Dokumen", true),
+                raw(40, 30, "laporan 日本 🙂.pdf", false),
+            ],
+        );
+        for frn in [30, 40] {
+            let idx = ix.find(frn)[0];
+            let path = ix.full_path(idx);
+            let e = ix.entry(idx);
+            let row = HitRow {
+                name_start: path.rfind('\\').map_or(0, |i| i + 1) as u32,
+                path,
+                size: e.size,
+                mtime: e.mtime,
+                ctime: e.ctime,
+                is_dir: e.flags & flags::DIR != 0,
+                stale: true,
+            };
+            assert_eq!(json_row(&row), json_hit(&ix, idx, true));
+        }
+    }
+
+    fn volume(age: Option<u64>) -> VolumeStatus {
+        VolumeStatus {
+            root: r"E:\".into(),
+            fs: "exFAT".into(),
+            entries: 10,
+            fast: false,
+            stale: true,
+            index_age_s: age,
+            live: false,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn status_lines() {
+        assert_eq!(
+            status_line(Lang::En, &volume(Some(30))),
+            r"E:\  exFAT  10 entries  slow  stale  index 30 s"
+        );
+        let mut v = volume(None);
+        v.fast = true;
+        v.stale = false;
+        v.fs = "NTFS".into();
+        assert_eq!(
+            status_line(Lang::Ms, &v),
+            r"E:\  NTFS  10 entri  laju  terkini  tiada fail indeks"
+        );
+    }
+
+    #[test]
+    fn indexer_lines() {
+        assert_eq!(
+            indexer_line(Lang::Ms, Some(true)),
+            "pengindeks: berjalan (laju)"
+        );
+        assert_eq!(
+            indexer_line(Lang::En, Some(true)),
+            "indexer: running (fast)"
+        );
+        assert_eq!(
+            indexer_line(Lang::En, Some(false)),
+            "indexer: running (slow)"
+        );
+        assert_eq!(indexer_line(Lang::Ms, None), "pengindeks: tidak berjalan");
+        assert_eq!(indexer_line(Lang::En, None), "indexer: not running");
     }
 
     #[test]

@@ -245,3 +245,82 @@ fn missing_root_yields_only_the_root() {
     assert_eq!(raws.len(), 1);
     assert!(raws[0].is_dir);
 }
+
+#[test]
+fn list_dir_lists_one_level_with_metadata() {
+    let t = Temp::new();
+    t.dir(r"sub\dalam");
+    t.file(r"sub\dalam\jauh.txt", "x");
+    let f = t.file("atas.txt", "12345");
+    let listing = cari_fallback::list_dir(&t.0).expect("list");
+    let mut names: Vec<&str> = listing.iter().map(|r| r.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["atas.txt", "sub"]);
+    let file = listing.iter().find(|r| r.name == "atas.txt").unwrap();
+    let meta = fs::metadata(&f).unwrap();
+    use std::os::windows::fs::MetadataExt;
+    assert_eq!(file.size, 5);
+    assert!(!file.is_dir);
+    assert_eq!(file.mtime, meta.last_write_time() as i64);
+    assert_eq!(file.attrs, meta.file_attributes());
+    let sub = listing.iter().find(|r| r.name == "sub").unwrap();
+    assert!(sub.is_dir);
+    assert_eq!(sub.size, 0);
+    assert!(listing.iter().all(|r| r.frn == 0 && r.parent_frn == 0));
+}
+
+#[test]
+fn list_dir_of_empty_and_missing_dirs() {
+    let t = Temp::new();
+    let empty = t.dir("kosong");
+    assert!(cari_fallback::list_dir(&empty).expect("list").is_empty());
+    assert!(cari_fallback::list_dir(&t.0.join("tiada")).is_err());
+}
+
+#[test]
+fn cancelled_walk_lists_nothing_below_the_root() {
+    let t = Temp::new();
+    t.dir(r"a\b");
+    t.file(r"a\b\c.txt", "x");
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let entries = cari_fallback::walk_cancellable(&t.0, &[], &cancel);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(walk(&t.0, &[]).len(), 4);
+}
+
+/// The 8.3 name of `p`, if the volume makes them.
+fn short_path(p: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buf` writable for its length.
+    let n = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+            wide.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    (n > 0 && n < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
+}
+
+#[test]
+fn long_path_expands_short_names_and_misses_are_none() {
+    let t = Temp::new();
+    let long = t.dir("Folder Dengan Nama Panjang");
+    assert_eq!(
+        cari_fallback::long_path(&long).as_deref(),
+        Some(long.as_path())
+    );
+    assert_eq!(cari_fallback::long_path(&t.0.join("tiada")), None);
+    match short_path(&long) {
+        Some(short) if short != long => {
+            assert_eq!(
+                cari_fallback::long_path(&short).as_deref(),
+                Some(long.as_path())
+            );
+        }
+        // 8.3 names are off on this volume.
+        _ => {}
+    }
+}

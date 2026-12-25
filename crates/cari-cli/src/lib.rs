@@ -1,9 +1,12 @@
-//! The `cari` command line: where the index files live, how each volume is
-//! loaded, caught up or rescanned, and what the commands print. `main.rs`
-//! holds the commands.
+//! The `cari` command line: what the commands print, how they ask the
+//! running indexer, and the indexer role.
+//! Volumes are loaded by [`cari_engine`]; `main.rs` holds the commands.
 
 #[cfg(windows)]
-pub mod load;
+pub mod hooks;
+#[cfg(windows)]
+pub mod indexer;
 #[cfg(windows)]
 pub mod output;
-pub mod paths;
+#[cfg(windows)]
+pub mod remote;

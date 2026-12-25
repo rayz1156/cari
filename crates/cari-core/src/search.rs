@@ -17,7 +17,9 @@ use crate::query::{Cmp, EntryKind, Node, Query, Term, TimeRange};
 /// Slots per work item; `cancel` is checked once per chunk.
 const CHUNK: u32 = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Variant order is part of the IPC wire format (postcard encodes the
+/// index); bump `cari_ipc::proto::PROTO_VERSION` if it changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SortKey {
     Name,
     Path,
@@ -32,6 +34,8 @@ pub struct SearchOptions<'a> {
     /// Include SYSTEM entries and root-level names starting with `$`.
     pub show_system: bool,
     /// `hidden[i]` belongs to `indexes[i]`; a missing entry hides nothing.
+    /// Slots at or beyond a set's length count as hidden, so a set computed
+    /// before entries were added hides them until it is recomputed.
     pub hidden: Vec<Option<&'a FixedBitSet>>,
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -70,9 +74,18 @@ enum Compiled<'q> {
     Or(Vec<Compiled<'q>>),
     Not(Box<Compiled<'q>>),
     /// Boxed: a `Finder` is far larger than the other variants.
-    Text { finder: Box<Finder<'q>>, in_path: bool },
-    Wild { re: &'q Regex, in_path: bool },
-    Regex { re: &'q Regex, in_path: bool },
+    Text {
+        finder: Box<Finder<'q>>,
+        in_path: bool,
+    },
+    Wild {
+        re: &'q Regex,
+        in_path: bool,
+    },
+    Regex {
+        re: &'q Regex,
+        in_path: bool,
+    },
     Ext(&'q [String]),
     Size(Cmp<u64>),
     Modified(TimeRange),
@@ -91,8 +104,14 @@ impl<'q> Compiled<'q> {
                     finder: Box::new(Finder::new(needle.as_bytes())),
                     in_path: *in_path,
                 },
-                Term::Wild { re, in_path, .. } => Compiled::Wild { re, in_path: *in_path },
-                Term::Regex { re, in_path } => Compiled::Regex { re, in_path: *in_path },
+                Term::Wild { re, in_path, .. } => Compiled::Wild {
+                    re,
+                    in_path: *in_path,
+                },
+                Term::Regex { re, in_path } => Compiled::Regex {
+                    re,
+                    in_path: *in_path,
+                },
                 Term::Ext(e) => Compiled::Ext(e),
                 Term::Size(c) => Compiled::Size(*c),
                 Term::Modified(r) => Compiled::Modified(*r),
@@ -128,11 +147,19 @@ impl<'q> Compiled<'q> {
             Compiled::Or(v) => v.iter().any(|c| c.eval(cx)),
             Compiled::Not(n) => !n.eval(cx),
             Compiled::Text { finder, in_path } => {
-                let hay = if *in_path { cx.lower_path() } else { cx.ix.lower_name(cx.idx) };
+                let hay = if *in_path {
+                    cx.lower_path()
+                } else {
+                    cx.ix.lower_name(cx.idx)
+                };
                 finder.find(hay.as_bytes()).is_some()
             }
             Compiled::Wild { re, in_path } | Compiled::Regex { re, in_path } => {
-                let hay = if *in_path { cx.path() } else { cx.ix.name(cx.idx) };
+                let hay = if *in_path {
+                    cx.path()
+                } else {
+                    cx.ix.name(cx.idx)
+                };
                 re.is_match(hay)
             }
             Compiled::Ext(exts) => cx
@@ -145,7 +172,10 @@ impl<'q> Compiled<'q> {
             Compiled::Created(r) => in_range(r, cx.ix.entry(cx.idx).ctime),
             Compiled::Kind(k) => {
                 let is_dir = cx.ix.entry(cx.idx).flags & flags::DIR != 0;
-                matches!((k, is_dir), (EntryKind::Folder, true) | (EntryKind::File, false))
+                matches!(
+                    (k, is_dir),
+                    (EntryKind::Folder, true) | (EntryKind::File, false)
+                )
             }
         }
     }
@@ -176,7 +206,12 @@ struct Cx<'a> {
 
 impl<'a> Cx<'a> {
     fn new(ix: &'a VolumeIndex, idx: u32) -> Self {
-        Cx { ix, idx, path: OnceCell::new(), lower_path: OnceCell::new() }
+        Cx {
+            ix,
+            idx,
+            path: OnceCell::new(),
+            lower_path: OnceCell::new(),
+        }
     }
 
     fn path(&self) -> &str {
@@ -200,7 +235,8 @@ pub(crate) fn root_slot(ix: &VolumeIndex) -> Option<u32> {
     ix.find(ix.info().root_frn).first().copied()
 }
 
-/// Whether entry `idx` may be shown: it is searchable, not in `hidden` and,
+/// Whether entry `idx` may be shown: it is searchable, not in `hidden` (nor
+/// beyond its length) and,
 /// unless `show_system`, neither SYSTEM nor a root-level `$` name.
 #[inline]
 pub(crate) fn is_visible(
@@ -210,20 +246,24 @@ pub(crate) fn is_visible(
     hidden: Option<&FixedBitSet>,
     show_system: bool,
 ) -> bool {
-    if !ix.is_searchable(idx) || hidden.is_some_and(|b| b.contains(idx as usize)) {
+    let masked = |b: &FixedBitSet| idx as usize >= b.len() || b.contains(idx as usize);
+    if !ix.is_searchable(idx) || hidden.is_some_and(masked) {
         return false;
     }
     if show_system {
         return true;
     }
     let e = ix.entry(idx);
-    e.flags & flags::SYSTEM == 0
-        && !(root_slot == Some(e.parent) && ix.name(idx).starts_with('$'))
+    e.flags & flags::SYSTEM == 0 && !(root_slot == Some(e.parent) && ix.name(idx).starts_with('$'))
 }
 
 pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> SearchResult {
     let Some(root) = &q.root else {
-        return SearchResult { hits: Vec::new(), total: 0, cancelled: false };
+        return SearchResult {
+            hits: Vec::new(),
+            total: 0,
+            cancelled: false,
+        };
     };
     let compiled = Compiled::new(root);
     let prefilter = required_needles(root).map(Prefilter::new);
@@ -272,7 +312,11 @@ pub fn search(indexes: &[&VolumeIndex], q: &Query, opts: &SearchOptions) -> Sear
     let total: usize = chunks.iter().map(Vec::len).sum();
     let mut hits: Vec<Hit> = chunks.into_iter().flatten().collect();
     top_sorted(&mut hits, indexes, opts);
-    SearchResult { hits, total, cancelled: cancelled.load(AtomicOrdering::Relaxed) }
+    SearchResult {
+        hits,
+        total,
+        cancelled: cancelled.load(AtomicOrdering::Relaxed),
+    }
 }
 
 /// Substrings of which every matching lowercased name contains at least one,
@@ -327,12 +371,22 @@ fn required_needles(node: &Node) -> Option<Vec<Needle<'_>>> {
     match node {
         Node::Term(term) => {
             let found: Vec<Needle> = match term {
-                Term::Text { needle, in_path: false } => vec![(needle.as_str().into(), false)],
-                Term::Wild { literal, in_path: false, .. } => {
+                Term::Text {
+                    needle,
+                    in_path: false,
+                } => vec![(needle.as_str().into(), false)],
+                Term::Wild {
+                    literal,
+                    in_path: false,
+                    ..
+                } => {
                     vec![(literal.as_str().into(), literal.contains('s'))]
                 }
                 // The name ends in one of the `.ext`.
-                Term::Ext(exts) => exts.iter().map(|e| (format!(".{e}").into(), false)).collect(),
+                Term::Ext(exts) => exts
+                    .iter()
+                    .map(|e| (format!(".{e}").into(), false))
+                    .collect(),
                 _ => return None,
             };
             found.iter().all(|n| !n.0.is_empty()).then_some(found)
@@ -442,7 +496,11 @@ fn top_sorted(hits: &mut Vec<Hit>, indexes: &[&VolumeIndex], opts: &SearchOption
             SortKey::Modified => (ix.entry(hit.idx).mtime as u64) ^ (1 << 63),
             SortKey::Name | SortKey::Path => 0,
         };
-        Key { primary, name: ix.lower_name(hit.idx), hit }
+        Key {
+            primary,
+            name: ix.lower_name(hit.idx),
+            hit,
+        }
     };
     let order = |a: &Key, b: &Key| {
         let o = a.primary.cmp(&b.primary).then_with(|| a.name.cmp(b.name));
@@ -518,11 +576,25 @@ mod tests {
     use chrono::Local;
 
     fn vol() -> VolumeInfo {
-        VolumeInfo { serial: 1, root: "C:\\".to_string(), fs: FsKind::Ntfs, root_frn: 5 }
+        VolumeInfo {
+            serial: 1,
+            root: "C:\\".to_string(),
+            fs: FsKind::Ntfs,
+            root_frn: 5,
+        }
     }
 
     fn raw(frn: u64, parent: u64, name: &str, is_dir: bool, size: u64, attrs: u32) -> RawEntry {
-        RawEntry { frn, parent_frn: parent, name: name.to_string(), is_dir, size, mtime: 0, ctime: 0, attrs }
+        RawEntry {
+            frn,
+            parent_frn: parent,
+            name: name.to_string(),
+            is_dir,
+            size,
+            mtime: 0,
+            ctime: 0,
+            attrs,
+        }
     }
 
     fn fixture() -> VolumeIndex {
@@ -549,7 +621,11 @@ mod tests {
         parse(s, Local::now()).expect("query parses")
     }
 
-    fn run_with<'a>(ix: &VolumeIndex, s: &str, f: impl FnOnce(&mut SearchOptions<'a>)) -> SearchResult {
+    fn run_with<'a>(
+        ix: &VolumeIndex,
+        s: &str,
+        f: impl FnOnce(&mut SearchOptions<'a>),
+    ) -> SearchResult {
         let mut o = SearchOptions::default();
         f(&mut o);
         search(&[ix], &q(s), &o)
@@ -568,31 +644,60 @@ mod tests {
         names(&ix, &run_with(&ix, s, |_| {}))
     }
 
-    #[test] fn substring_case_insensitive() { assert_eq!(names_of("lnpt"), ["Laporan LNPT.docx"]); }
-    #[test] fn unicode_query() { assert_eq!(names_of("école"), ["ÉCOLE 日本 😀.TXT"]); }
-    #[test] fn ext_and_size() { assert_eq!(names_of("ext:pdf size:>4mb"), ["besar.pdf"]); }
-    #[test] fn ext_and_size_over_1mb() { assert_eq!(names_of("ext:pdf size:>1mb"), ["besar.pdf", "data.pdf"]); }
-    #[test] fn path_term() { assert_eq!(names_of(r"siti\ ext:docx"), ["Laporan LNPT.docx"]); }
-    #[test] fn folder_kind() {
+    #[test]
+    fn substring_case_insensitive() {
+        assert_eq!(names_of("lnpt"), ["Laporan LNPT.docx"]);
+    }
+    #[test]
+    fn unicode_query() {
+        assert_eq!(names_of("école"), ["ÉCOLE 日本 😀.TXT"]);
+    }
+    #[test]
+    fn ext_and_size() {
+        assert_eq!(names_of("ext:pdf size:>4mb"), ["besar.pdf"]);
+    }
+    #[test]
+    fn ext_and_size_over_1mb() {
+        assert_eq!(names_of("ext:pdf size:>1mb"), ["besar.pdf", "data.pdf"]);
+    }
+    #[test]
+    fn path_term() {
+        assert_eq!(names_of(r"siti\ ext:docx"), ["Laporan LNPT.docx"]);
+    }
+    #[test]
+    fn folder_kind() {
         let ix = fixture();
         let r = run_with(&ix, "folder:", |_| {});
         assert!(r.total > 0);
-        assert!(r.hits.iter().all(|h| ix.entry(h.idx).flags & flags::DIR != 0));
+        assert!(
+            r.hits
+                .iter()
+                .all(|h| ix.entry(h.idx).flags & flags::DIR != 0)
+        );
     }
-    #[test] fn limit_and_total() {
+    #[test]
+    fn limit_and_total() {
         let ix = fixture();
         let r = run_with(&ix, "a", |o| o.limit = 2);
         assert_eq!(r.hits.len(), 2);
         assert!(r.total > 2);
     }
-    #[test] fn empty_query_no_hits() { assert_eq!(run("").total, 0); }
-    #[test] fn orphans_and_deleted_excluded() { assert_eq!(run("yatim").total, 0); }
-    #[test] fn deleted_excluded() {
+    #[test]
+    fn empty_query_no_hits() {
+        assert_eq!(run("").total, 0);
+    }
+    #[test]
+    fn orphans_and_deleted_excluded() {
+        assert_eq!(run("yatim").total, 0);
+    }
+    #[test]
+    fn deleted_excluded() {
         let mut ix = fixture();
         ix.remove_frn(51);
         assert_eq!(run_with(&ix, "kecil", |_| {}).total, 0);
     }
-    #[test] fn hidden_bitset_respected() {
+    #[test]
+    fn hidden_bitset_respected() {
         let ix = fixture();
         let mut b = FixedBitSet::with_capacity(ix.slots() as usize);
         b.insert(ix.find(40)[0] as usize);
@@ -600,93 +705,142 @@ mod tests {
         assert_eq!(r.total, 0);
         assert_eq!(run_with(&ix, "lnpt", |_| {}).total, 1);
     }
-    #[test] fn system_hidden_by_default() {
+    #[test]
+    fn slots_beyond_hidden_bitset_are_hidden() {
+        // A mask computed before an insert is shorter than the index: the
+        // new slot is hidden until the mask is recomputed (fail closed).
+        let mut ix = fixture();
+        let b = FixedBitSet::with_capacity(ix.slots() as usize);
+        ix.insert(raw(60, 5, "baharu.txt", false, 1, 0));
+        assert_eq!(
+            run_with(&ix, "baharu", |o| o.hidden = vec![Some(&b)]).total,
+            0
+        );
+        assert_eq!(
+            run_with(&ix, "kecil", |o| o.hidden = vec![Some(&b)]).total,
+            1
+        );
+        // No mask for the volume still hides nothing.
+        assert_eq!(run_with(&ix, "baharu", |_| {}).total, 1);
+        let fresh = FixedBitSet::with_capacity(ix.slots() as usize);
+        assert_eq!(
+            run_with(&ix, "baharu", |o| o.hidden = vec![Some(&fresh)]).total,
+            1
+        );
+    }
+    #[test]
+    fn system_hidden_by_default() {
         let ix = fixture();
         assert_eq!(run_with(&ix, "$mft", |_| {}).total, 0);
         assert_eq!(run_with(&ix, "$mft", |o| o.show_system = true).total, 1);
     }
-    #[test] fn root_level_dollar_name_hidden_without_system_flag() {
-        let ix = VolumeIndex::build(vol(), vec![
-            raw(5, 5, ".", true, 0, 0),
-            raw(6, 5, "$Extend", true, 0, 0),
-            raw(7, 6, "$deep", false, 0, 0),
-        ]);
+    #[test]
+    fn root_level_dollar_name_hidden_without_system_flag() {
+        let ix = VolumeIndex::build(
+            vol(),
+            vec![
+                raw(5, 5, ".", true, 0, 0),
+                raw(6, 5, "$Extend", true, 0, 0),
+                raw(7, 6, "$deep", false, 0, 0),
+            ],
+        );
         assert_eq!(run_with(&ix, "$extend", |_| {}).total, 0);
         assert_eq!(run_with(&ix, "$deep", |_| {}).total, 1);
     }
-    #[test] fn sort_size_desc() {
+    #[test]
+    fn sort_size_desc() {
         let ix = fixture();
-        let r = run_with(&ix, "ext:pdf", |o| { o.sort = SortKey::Size; o.descending = true; });
+        let r = run_with(&ix, "ext:pdf", |o| {
+            o.sort = SortKey::Size;
+            o.descending = true;
+        });
         let sizes: Vec<u64> = r.hits.iter().map(|h| ix.entry(h.idx).size).collect();
         assert_eq!(sizes.len(), 3);
         assert!(sizes.windows(2).all(|w| w[0] >= w[1]));
     }
-    #[test] fn sort_path_and_default_name_order() {
+    #[test]
+    fn sort_path_and_default_name_order() {
         let ix = fixture();
         let r = run_with(&ix, "ext:pdf", |o| o.sort = SortKey::Path);
         assert_eq!(names(&ix, &r), ["besar.pdf", "kecil.pdf", "data.pdf"]);
         let r = run_with(&ix, "ext:pdf", |_| {});
         assert_eq!(names(&ix, &r), ["besar.pdf", "data.pdf", "kecil.pdf"]);
     }
-    #[test] fn limit_keeps_the_top_in_order() {
+    #[test]
+    fn limit_keeps_the_top_in_order() {
         let ix = fixture();
         let r = run_with(&ix, "ext:pdf", |o| o.limit = 2);
         assert_eq!(names(&ix, &r), ["besar.pdf", "data.pdf"]);
         assert_eq!(r.total, 3);
     }
-    #[test] fn equal_names_tie_broken_by_path() {
-        let ix = VolumeIndex::build(vol(), vec![
-            raw(5, 5, ".", true, 0, 0),
-            raw(1, 5, "b", true, 0, 0),
-            raw(2, 5, "a", true, 0, 0),
-            raw(3, 1, "x.txt", false, 0, 0),
-            raw(4, 2, "x.txt", false, 0, 0),
-        ]);
+    #[test]
+    fn equal_names_tie_broken_by_path() {
+        let ix = VolumeIndex::build(
+            vol(),
+            vec![
+                raw(5, 5, ".", true, 0, 0),
+                raw(1, 5, "b", true, 0, 0),
+                raw(2, 5, "a", true, 0, 0),
+                raw(3, 1, "x.txt", false, 0, 0),
+                raw(4, 2, "x.txt", false, 0, 0),
+            ],
+        );
         let r = run_with(&ix, "x.txt", |_| {});
         let paths: Vec<String> = r.hits.iter().map(|h| ix.full_path(h.idx)).collect();
         assert_eq!(paths, [r"C:\a\x.txt", r"C:\b\x.txt"]);
     }
-    #[test] fn cancel_flag_stops_search() {
+    #[test]
+    fn cancel_flag_stops_search() {
         let ix = fixture();
         let flag = AtomicBool::new(true);
         let r = run_with(&ix, "a", |o| o.cancel = Some(&flag));
         assert!(r.cancelled);
         assert_eq!(r.total, 0);
     }
-    #[test] fn matches_is_public_and_not_filtering_visibility() {
+    #[test]
+    fn matches_is_public_and_not_filtering_visibility() {
         let ix = fixture();
         let n = q("yatim").root.unwrap();
         assert!(matches(&ix, ix.find(99)[0], &n));
     }
-    #[test] fn path_term_combined_with_name_term() {
+    #[test]
+    fn path_term_combined_with_name_term() {
         let ix = fixture();
         let n = q(r"siti\ zzz").root.unwrap();
         assert!(!matches(&ix, ix.find(40)[0], &n));
         let n = q(r"siti\ lnpt").root.unwrap();
         assert!(matches(&ix, ix.find(40)[0], &n));
     }
-    #[test] fn needle_straddling_two_names_is_not_a_match() {
+    #[test]
+    fn needle_straddling_two_names_is_not_a_match() {
         // The arena is ba|aab|xa|ay. "aa" straddles "ba|aab" and "xa|ay", and
         // only "aab" contains it.
-        let ix = VolumeIndex::build(vol(), vec![
-            raw(5, 5, ".", true, 0, 0),
-            raw(1, 5, "ba", false, 0, 0),
-            raw(2, 5, "aab", false, 0, 0),
-            raw(3, 5, "xa", false, 0, 0),
-            raw(4, 5, "ay", false, 0, 0),
-        ]);
+        let ix = VolumeIndex::build(
+            vol(),
+            vec![
+                raw(5, 5, ".", true, 0, 0),
+                raw(1, 5, "ba", false, 0, 0),
+                raw(2, 5, "aab", false, 0, 0),
+                raw(3, 5, "xa", false, 0, 0),
+                raw(4, 5, "ay", false, 0, 0),
+            ],
+        );
         let r = run_with(&ix, "aa", |_| {});
         assert_eq!(names(&ix, &r), ["aab"]);
     }
-    #[test] fn arena_prefilter_agrees_with_brute_force_after_mutation() {
-        let mut ix = VolumeIndex::build(vol(), vec![
-            raw(5, 5, ".", true, 0, 0),
-            raw(30, 5, "Users", true, 0, 0),
-            raw(31, 30, "Siti", true, 0, 0),
-            raw(40, 31, "Laporan LNPT.docx", false, 5000, 0),
-            raw(41, 31, "ÉCOLE 日本.txt", false, 5, 0),
-            raw(42, 31, "laporan baru.pdf", false, 6, 0),
-        ]);
+    #[test]
+    fn arena_prefilter_agrees_with_brute_force_after_mutation() {
+        let mut ix = VolumeIndex::build(
+            vol(),
+            vec![
+                raw(5, 5, ".", true, 0, 0),
+                raw(30, 5, "Users", true, 0, 0),
+                raw(31, 30, "Siti", true, 0, 0),
+                raw(40, 31, "Laporan LNPT.docx", false, 5000, 0),
+                raw(41, 31, "ÉCOLE 日本.txt", false, 5, 0),
+                raw(42, 31, "laporan baru.pdf", false, 6, 0),
+            ],
+        );
         ix.insert(raw(43, 30, "lapor lap.txt", false, 7, 0));
         ix.remove_frn(42);
         for round in 0..2 {
@@ -713,33 +867,86 @@ mod tests {
                 .iter_live()
                 .filter(|&i| ix.is_searchable(i) && matches(ix, i, &node))
                 .collect();
-            let mut got: Vec<u32> = run_with(ix, query, |_| {}).hits.iter().map(|h| h.idx).collect();
+            let mut got: Vec<u32> = run_with(ix, query, |_| {})
+                .hits
+                .iter()
+                .map(|h| h.idx)
+                .collect();
             got.sort();
             assert_eq!(got, want, "query {query:?}");
         }
     }
-    #[test] fn wildcard_prefilter_agrees_with_brute_force() {
+    #[test]
+    fn wildcard_prefilter_agrees_with_brute_force() {
         let names = [
-            "Laporan.PDF", "a.pdf.bak", "lap", "xlapx", "STRASSE.txt", "cla\u{17f}s.txt",
-            "\u{212a}elvin.txt", "\u{130}stanbul.txt", "\u{39f}\u{394}\u{39f}\u{3a3}.doc", "caf\u{c9}-menu.js",
-            "ab", "ba", "index.js", "pdf",
+            "Laporan.PDF",
+            "a.pdf.bak",
+            "lap",
+            "xlapx",
+            "STRASSE.txt",
+            "cla\u{17f}s.txt",
+            "\u{212a}elvin.txt",
+            "\u{130}stanbul.txt",
+            "\u{39f}\u{394}\u{39f}\u{3a3}.doc",
+            "caf\u{c9}-menu.js",
+            "ab",
+            "ba",
+            "index.js",
+            "pdf",
         ];
         let mut raws = vec![raw(5, 5, ".", true, 0, 0)];
-        raws.extend(names.iter().zip(10..).map(|(n, frn)| raw(frn, 5, n, false, 0, 0)));
+        raws.extend(
+            names
+                .iter()
+                .zip(10..)
+                .map(|(n, frn)| raw(frn, 5, n, false, 0, 0)),
+        );
         let ix = VolumeIndex::build(vol(), raws);
-        assert_agrees_with_brute_force(&ix, &[
-            "*lap*", "*.pdf", "*.PDF*", "l?p", "*ss*", "*s.txt", "s*", "k*", "*istanbul*", "i*",
-            "*\u{3bf}\u{3b4}\u{3bf}*", "*.doc", "caf?-menu*", "caf\u{e9}*", "*a*b*", "*?*", "ext:pdf", "ext:js",
-            "ext:txt laporan", "*.js index",
-            "*.pdf|*.js", "*.pdf|*.zzz", "*lap*|*pdf*", "lap|index", "ab|ba|b", "*ss*|*lap*",
-            "s*|k*|i*", "ext:pdf;js;txt", "*.doc|ext:bak", "*.pdf|!lap", "*.pdf|size:0",
-            "*.pdf|caf\u{e9}*", "lap *.pdf|*.js", "!pdf *.pdf|*lap*",
-        ]);
+        assert_agrees_with_brute_force(
+            &ix,
+            &[
+                "*lap*",
+                "*.pdf",
+                "*.PDF*",
+                "l?p",
+                "*ss*",
+                "*s.txt",
+                "s*",
+                "k*",
+                "*istanbul*",
+                "i*",
+                "*\u{3bf}\u{3b4}\u{3bf}*",
+                "*.doc",
+                "caf?-menu*",
+                "caf\u{e9}*",
+                "*a*b*",
+                "*?*",
+                "ext:pdf",
+                "ext:js",
+                "ext:txt laporan",
+                "*.js index",
+                "*.pdf|*.js",
+                "*.pdf|*.zzz",
+                "*lap*|*pdf*",
+                "lap|index",
+                "ab|ba|b",
+                "*ss*|*lap*",
+                "s*|k*|i*",
+                "ext:pdf;js;txt",
+                "*.doc|ext:bak",
+                "*.pdf|!lap",
+                "*.pdf|size:0",
+                "*.pdf|caf\u{e9}*",
+                "lap *.pdf|*.js",
+                "!pdf *.pdf|*lap*",
+            ],
+        );
         // The long s is a case variant of `s` for the regex.
         assert_eq!(run_with(&ix, "cla*s*", |_| {}).total, 1);
         assert_eq!(run_with(&ix, "*ass.txt", |_| {}).total, 1);
     }
-    #[test] fn or_branches_all_supply_needles() {
+    #[test]
+    fn or_branches_all_supply_needles() {
         let needles = |s: &str| {
             let query = q(s);
             required_needles(query.root.as_ref().unwrap())
@@ -754,47 +961,80 @@ mod tests {
         assert_eq!(needles("*.pdf|!lap"), None);
         assert_eq!(needles("!lap"), None);
     }
-    #[test] fn limit_zero_counts_without_hits() {
+    #[test]
+    fn limit_zero_counts_without_hits() {
         let r = run_with(&fixture(), "ext:pdf", |o| o.limit = 0);
         assert!(r.hits.is_empty());
         assert_eq!(r.total, 3);
     }
-    #[test] fn descending_name() {
+    #[test]
+    fn descending_name() {
         let ix = fixture();
         let r = run_with(&ix, "ext:pdf", |o| o.descending = true);
         assert_eq!(names(&ix, &r), ["kecil.pdf", "data.pdf", "besar.pdf"]);
     }
-    #[test] fn sort_modified_handles_negative_times() {
-        let at = |frn, name, mtime| RawEntry { mtime, ..raw(frn, 5, name, false, 0, 0) };
-        let ix = VolumeIndex::build(vol(), vec![
-            raw(5, 5, ".", true, 0, 0),
-            at(1, "new", 20),
-            at(2, "before-1601", -5),
-            at(3, "old", 10),
-        ]);
+    #[test]
+    fn sort_modified_handles_negative_times() {
+        let at = |frn, name, mtime| RawEntry {
+            mtime,
+            ..raw(frn, 5, name, false, 0, 0)
+        };
+        let ix = VolumeIndex::build(
+            vol(),
+            vec![
+                raw(5, 5, ".", true, 0, 0),
+                at(1, "new", 20),
+                at(2, "before-1601", -5),
+                at(3, "old", 10),
+            ],
+        );
         let r = run_with(&ix, "file:", |o| o.sort = SortKey::Modified);
         assert_eq!(names(&ix, &r), ["before-1601", "old", "new"]);
-        let r = run_with(&ix, "file:", |o| { o.sort = SortKey::Modified; o.descending = true; });
+        let r = run_with(&ix, "file:", |o| {
+            o.sort = SortKey::Modified;
+            o.descending = true;
+        });
         assert_eq!(names(&ix, &r), ["new", "old", "before-1601"]);
     }
     /// Large tied groups, cut at every kind of boundary, against a plain sort.
-    #[test] fn tied_names_across_the_limit_match_a_full_sort() {
+    #[test]
+    fn tied_names_across_the_limit_match_a_full_sort() {
         let mut raws = vec![raw(5, 5, ".", true, 0, 0)];
         for d in 0..50u64 {
-            raws.push(raw(100 + d, 5, &format!("Dir{}", (d * 37) % 50), true, 0, 0));
+            raws.push(raw(
+                100 + d,
+                5,
+                &format!("Dir{}", (d * 37) % 50),
+                true,
+                0,
+                0,
+            ));
         }
         for i in 0..6000u64 {
-            let name = ["index.js", "Index.JS", "a.js", "z.js"][usize::from(i >= 5000) * 2 + (i % 2) as usize];
+            let name = ["index.js", "Index.JS", "a.js", "z.js"]
+                [usize::from(i >= 5000) * 2 + (i % 2) as usize];
             raws.push(raw(1000 + i, 100 + i % 50, name, false, i % 3, 0));
         }
         let ix = VolumeIndex::build(vol(), raws);
         for sort in [SortKey::Name, SortKey::Size, SortKey::Path] {
             for descending in [false, true] {
-                let mut want: Vec<u32> = run_with(&ix, "ext:js", |_| {}).hits.iter().map(|h| h.idx).collect();
+                let mut want: Vec<u32> = run_with(&ix, "ext:js", |_| {})
+                    .hits
+                    .iter()
+                    .map(|h| h.idx)
+                    .collect();
                 want.sort_by(|&a, &b| {
                     let key = |i: u32| {
-                        let size = if sort == SortKey::Size { ix.entry(i).size } else { 0 };
-                        let name = if sort == SortKey::Path { "" } else { ix.lower_name(i) };
+                        let size = if sort == SortKey::Size {
+                            ix.entry(i).size
+                        } else {
+                            0
+                        };
+                        let name = if sort == SortKey::Path {
+                            ""
+                        } else {
+                            ix.lower_name(i)
+                        };
                         (size, name, ix.full_path(i).to_lowercase())
                     };
                     let o = key(a).cmp(&key(b));
@@ -807,12 +1047,17 @@ mod tests {
                         o.limit = limit;
                     });
                     let got: Vec<u32> = r.hits.iter().map(|h| h.idx).collect();
-                    assert_eq!(got, want[..limit.min(want.len())], "{sort:?} {descending} {limit}");
+                    assert_eq!(
+                        got,
+                        want[..limit.min(want.len())],
+                        "{sort:?} {descending} {limit}"
+                    );
                 }
             }
         }
     }
-    #[test] fn not_and_or() {
+    #[test]
+    fn not_and_or() {
         assert_eq!(names_of("ext:pdf !kecil !besar"), ["data.pdf"]);
         assert_eq!(names_of("kecil|besar"), ["besar.pdf", "kecil.pdf"]);
     }

@@ -17,6 +17,13 @@ C++ Build Tools). `rust-toolchain.toml` memilihnya secara automatik; rustup
 memasangnya jika belum ada. CRT dipautkan secara statik melalui
 `.cargo/config.toml`.
 
+Binaan memerlukan WinLibs MinGW-w64 (menyediakan `dlltool` dan `as`). Pasang
+sekali, kemudian buka terminal baharu supaya PATH dikemas kini:
+
+```powershell
+winget install BrechtSanders.WinLibs.POSIX.UCRT --scope user
+```
+
 ```powershell
 cargo build --release          # target\release\cari.exe
 cargo test --workspace
@@ -36,9 +43,10 @@ cari cari laporan --json            # satu objek JSON setiap baris (NDJSON)
 cari cari laporan --limit 0 --sort size --desc
 cari status                         # keadaan indeks setiap volum
 cari indeks-semula                  # bina semula indeks setiap volum
+cari henti                          # hentikan pengindeks
 ```
 
-Alias English: `search`, `reindex`, `--all`, `--system`.
+Alias English: `search`, `reindex`, `stop`, `--all`, `--system`.
 
 - `--semua` menunjukkan juga folder peribadi pengguna lain,
   `System Volume Information`, `$Recycle.Bin` milik akaun lain dan
@@ -52,6 +60,86 @@ Alias English: `search`, `reindex`, `--all`, `--system`.
 pada larian pertama atau `indeks-semula`, kemudian memakai indeks tersimpan
 yang mungkin lapuk (ringkasan menyebut "mod perlahan").
 
+### Tetingkap carian
+
+Klik dua kali `cari.exe` (tanpa argumen) untuk membuka tetingkap carian.
+Tiada tetingkap konsol yang kekal terbuka. Tetingkap berjalan sebagai
+pengguna biasa; ia meminta pengindeks berjalan sebagai pentadbir (satu
+gesaan UAC pada pelancaran pertama) supaya setiap volum kekal dalam mod laju.
+
+- **Kekunci pantas:** `Ctrl+Alt+Space` menunjukkan atau menyembunyikan
+  tetingkap dari mana-mana aplikasi (boleh ditukar dalam Tetapan).
+- **Kekunci dalam senarai hasil:**
+
+  | Kekunci | Tindakan |
+  |---|---|
+  | `Enter` | buka fail dengan program lalainya (paling banyak 16 sekali gus) |
+  | `Ctrl+Enter` | buka Explorer dengan fail itu dipilih |
+  | `Ctrl+C` | salin fail (tampal dalam folder Explorer) |
+  | `Ctrl+Shift+C` | salin laluan sebagai teks |
+  | `Delete` | hantar ke Tong Kitar Semula |
+  | `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Shift`+anak panah | gerak dan pilih |
+  | `Ctrl+A` | pilih semua |
+  | `Esc` | sembunyikan tetingkap |
+
+  Klik kanan hasil untuk menu Explorer sebenar; seret hasil ke folder
+  Explorer atau aplikasi lain. Klik tajuk lajur untuk menyusun.
+- **Dulang sistem:** ikon kanta pembesar. Klik kiri menunjukkan tetingkap;
+  klik kanan memberi Tunjuk, Tetapan dan Keluar. Butang X hanya
+  menyembunyikan tetingkap; **Keluar** menutup tetingkap, dulang dan
+  pengindeks.
+- **Label mod perlahan:** jika UAC ditolak atau akaun bukan pentadbir,
+  tetingkap mencari sendiri dalam mod perlahan dan menunjukkan baris kuning
+  "Mod perlahan: jalankan sebagai pentadbir untuk kelajuan penuh" dengan
+  butang **Jalankan sebagai pentadbir**. "Pengindeks terputus;
+  menyambung semula…" bermaksud pengindeks berhenti; tetingkap menyambung
+  semula atau beralih ke mod perlahan sendiri.
+- Tetapan (⚙ atau menu dulang): bahasa, kekunci pantas, volum dan folder
+  yang dikecualikan, papar fail sistem, papar semua fail. Disimpan dalam
+  `settings.toml` dalam folder data.
+
+### Pengindeks
+
+`cari.exe --indexer` ialah pengindeks yang berjalan lama (tetingkap
+melancarkannya melalui UAC). Ia memegang paip `\\.\pipe\cari-<SID anda>`,
+memastikan setiap volum terkini (perubahan kelihatan dalam masa kurang
+1 saat dalam mod laju) dan menjawab tetingkap serta baris arahan. Arahan
+`cari cari`, `status` dan `indeks-semula` bertanya kepada pengindeks dahulu;
+jika ia tidak berjalan, indeks dimuatkan terus seperti biasa. Baris arahan
+tidak pernah melancarkan pengindeks (tiada UAC).
+
+**Hentikan pengindeks:**
+
+```powershell
+cari henti        # atau: cari stop
+```
+
+Pengindeks menyimpan indeks dahulu, kemudian keluar (biasanya dalam masa
+kurang 3 saat untuk indeks bersaiz biasa; indeks yang sangat besar, atau
+indeks-semula yang sedang berjalan dan perlu dibatalkan dahulu, boleh
+mengambil masa lebih lama, dan `cari henti` menunggu sehingga 60 saat). Kod keluar: `0` dihentikan, `1` tiada pengindeks berjalan,
+`2` ralat. Menu dulang **Keluar** melakukan perkara yang sama. Pengindeks
+daripada versi Cari yang lain juga dihentikan (tetingkap kemudian
+melancarkan pengindeks baharu).
+
+Jika pengindeks gagal semasa bermula, ia keluar dengan kod `3` dan menulis
+sebabnya (baris `FATAL pid <nombor>: …`) dalam `cari-indexer-user.log` di
+folder data. Tetingkap yang melancarkannya memaparkan sebab itu. Fail ini
+boleh ditulis oleh pengguna, jadi pengindeks pentadbir tidak pernah
+membacanya.
+
+**Letak `cari.exe` dalam folder yang anda tidak boleh tulis** (contohnya
+`C:\Program Files\Cari\`) untuk mod laju. Pengindeks berjalan sebagai
+pentadbir, dan Windows memuatkan sesetengah DLL dari folder exe dahulu:
+DLL yang diletakkan oleh program biasa di sebelah `cari.exe` (contohnya
+dalam folder Muat Turun) akan berjalan sebagai pentadbir. Mod perlahan
+(tanpa UAC) tidak terjejas.
+
+Tetingkap tidak sepatutnya berjalan sebagai pentadbir. Jika ia bermula
+begitu, ia memaparkan notis: menyeret fail keluar tidak berfungsi, dan
+fail yang dibuka juga berjalan sebagai pentadbir. Ia tidak melancarkan
+dirinya semula.
+
 ### Folder data
 
 Fail indeks bernama `index-<nombor siri volum, 8 digit hex>.bin`, dalam:
@@ -59,6 +147,13 @@ Fail indeks bernama `index-<nombor siri volum, 8 digit hex>.bin`, dalam:
 1. folder `cari.exe` sendiri, jika fail `cari.portable` wujud di sebelahnya
    (mod portable);
 2. jika tidak, `%LOCALAPPDATA%\Cari\`.
+
+Folder yang sama menyimpan `settings.toml` dan log tempatan (`cari-ui.log`,
+diputar pada 1 MB × 3). Pengindeks pentadbir menyimpan fail indeks dan
+`cari.log` dalam subfolder dilindungi `indexer\`. Jika volum folder data
+tidak menyimpan ACL (FAT atau exFAT, contohnya salinan portable pada pemacu
+USB), folder dilindungi itu tidak boleh wujud di sana, jadi ia diletakkan
+di `%LOCALAPPDATA%\Cari\indexer\`.
 
 ### Ujian hujung ke hujung
 
@@ -69,14 +164,54 @@ dipadam dan journal kecil yang berbalut. Jalankan daripada PowerShell
 pentadbir:
 
 ```powershell
-cargo build --release
-.\scripts\e2e-vhd.ps1 -Exe target\release\cari.exe
+cargo build
+.\scripts\e2e-vhd.ps1 -Exe target\debug\cari.exe
 ```
 
-Setiap semakan mencetak PASS atau FAIL; kod keluar 0 hanya jika semua lulus.
-VHDX dan folder data sementara sentiasa dipadam. Cari mengindeks **setiap**
-volum, bukan VHD sahaja, jadi larian pertama mengimbas semula semua volum
-dan keseluruhan skrip mengambil masa beberapa minit.
+`scripts\e2e-indexer.ps1` menguji pengindeks dan paip pada VHDX yang sama:
+pengindeks pentadbir dalam mod laju, pengindeks kedua keluar dengan 0,
+fail baharu, nama baharu dan padam kelihatan dalam masa 1 saat, klien
+pengguna biasa (integriti sederhana) mendapat hasil melalui paip, privasi
+setiap klien, `cari henti` dalam masa 3 saat dengan indeks disimpan,
+indeks yang disimpan oleh `cari indeks-semula` dibawa ke pengindeks tanpa
+diimbas semula, dan carian tempatan apabila pengindeks dibunuh. Ia memakai paip dan folder data
+sendiri, jadi pengindeks sebenar tidak disentuh:
+
+```powershell
+cargo build --profile e2e      # dioptimumkan, tetapi cangkuk ujian masih aktif
+.\scripts\e2e-indexer.ps1
+```
+
+Binaan release yang dijalankan sebagai pentadbir mengabaikan `CARI_PIPE`,
+`CARI_DATA_DIR` dan `CARI_ROOTS`, sebab itu skrip ini memakai binaan debug
+atau `e2e`. Setiap semakan mencetak PASS atau FAIL; kod keluar 0 hanya jika
+semua lulus, 2 jika bukan pentadbir. VHDX dan folder sementara sentiasa
+dipadam. e2e-indexer menulis `settings.toml` dalam folder data sementaranya
+dengan `excluded_volumes` berisi setiap volum lain, jadi hanya VHD diindeks
+(skrip menyemak bahawa `status` hanya menyenaraikan VHD). Sebelum mula,
+kedua-dua skrip menyemak bahawa binaan itu menghormati cangkuk ujian, dan
+keluar dengan 2 jika tidak.
+
+**Semua semakan pentadbir sekali gus** (bina, ujian `#[ignore]` yang perlu
+pentadbir, kedua-dua skrip VHD, ringkasan LULUS/GAGAL dalam
+`target\semak-admin.log`), daripada PowerShell pentadbir:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Users\Hariz\Projects\cari\scripts\semak-admin.ps1
+```
+
+Keluar dari Cari (menu dulang) sebelum menjalankan semak-admin: skrip itu
+menunggu Enter (atau 10 saat) pada permulaan dan tidak pernah menghentikan
+pengindeks sebenar sendiri.
+
+### Semakan manual
+
+Perkara yang perlu dilihat oleh orang (gesaan UAC pada pelancaran pertama,
+tetingkap muncul dalam 200 ms selepas kekunci pantas, seret hasil ke folder
+Explorer, klik kanan menunjukkan menu Explorer, Delete ke Tong Kitar
+Semula, nama CJK dan emoji dipaparkan tanpa kotak kosong, tema gelap/cerah
+mengikut Windows, dan lain-lain) disenaraikan dengan langkah dan hasil yang
+dijangka dalam [`docs/manual-checklist-pelan-2.md`](docs/manual-checklist-pelan-2.md).
 
 ## English
 
@@ -91,6 +226,13 @@ telemetry, no runtime dependencies.
 This machine uses the `x86_64-pc-windows-gnu` toolchain (no Visual Studio C++
 Build Tools). `rust-toolchain.toml` selects it automatically; rustup installs
 it if missing. The CRT is linked statically through `.cargo/config.toml`.
+
+Building needs WinLibs MinGW-w64 (provides `dlltool` and `as`). Install it
+once, then open a new terminal so PATH is updated:
+
+```powershell
+winget install BrechtSanders.WinLibs.POSIX.UCRT --scope user
+```
 
 ```powershell
 cargo build --release          # target\release\cari.exe
@@ -111,9 +253,10 @@ cari search report --json             # one JSON object per line (NDJSON)
 cari search report --limit 0 --sort size --desc
 cari status                           # index status of each volume
 cari reindex                          # rebuild every volume's index
+cari stop                             # stop the indexer
 ```
 
-The Malay names work too: `cari`, `indeks-semula`, `--semua`, `--sistem`.
+The Malay names work too: `cari`, `indeks-semula`, `henti`, `--semua`, `--sistem`.
 
 - `--all` also shows other users' private folders, `System Volume
   Information`, other accounts' `$Recycle.Bin` folders and `C:\Windows\CSC`,
@@ -127,6 +270,81 @@ The Malay names work too: `cari`, `indeks-semula`, `--semua`, `--sistem`.
 on the first run or on `reindex`, then uses the saved index, which may be out
 of date (the summary says "slow mode").
 
+### Search window
+
+Double-click `cari.exe` (no arguments) to open the search window. No console
+window stays open. The window runs as the normal user; it asks for the
+indexer to run as administrator (one UAC prompt on first launch) so every
+volume stays in fast mode.
+
+- **Hotkey:** `Ctrl+Alt+Space` shows or hides the window from any app
+  (changeable in Settings).
+- **Keys in the result list:**
+
+  | Key | Action |
+  |---|---|
+  | `Enter` | open the file with its default program (at most 16 at once) |
+  | `Ctrl+Enter` | open Explorer with the file selected |
+  | `Ctrl+C` | copy the files (paste into an Explorer folder) |
+  | `Ctrl+Shift+C` | copy the paths as text |
+  | `Delete` | send to the Recycle Bin |
+  | `↑` `↓` `PgUp` `PgDn` `Home` `End`, `Shift`+arrows | move and select |
+  | `Ctrl+A` | select all |
+  | `Esc` | hide the window |
+
+  Right-click a result for the real Explorer menu; drag results into an
+  Explorer folder or another app. Click a column header to sort.
+- **Tray:** a magnifier icon. Left-click shows the window; right-click
+  offers Show, Settings and Exit. The X button only hides the window;
+  **Exit** closes the window, the tray icon and the indexer.
+- **Slow-mode label:** when UAC is refused or the account is not an
+  administrator, the window searches by itself in slow mode and shows the
+  yellow line "Slow mode: run as administrator for full speed" with a
+  **Run as administrator** button. "Indexer disconnected; reconnecting…"
+  means the indexer stopped; the window reconnects or falls back to slow
+  mode by itself.
+- Settings (⚙ or the tray menu): language, hotkey, excluded volumes and
+  folders, show system files, show all files. Saved in `settings.toml` in
+  the data folder.
+
+### Indexer
+
+`cari.exe --indexer` is the long-lived indexer (the window launches it
+through UAC). It owns the pipe `\\.\pipe\cari-<your SID>`, keeps every volume
+current (a change shows up in under 1 second in fast mode) and answers the
+window and the command line. `cari search`, `status` and `reindex` ask the
+indexer first; when it is not running they load the index themselves as
+before. The command line never launches the indexer (no UAC).
+
+**Stop the indexer:**
+
+```powershell
+cari stop         # or: cari henti
+```
+
+The indexer saves its index first, then exits (usually in under 3 seconds
+for an index of ordinary size; a very large index, or a running reindex
+that must be cancelled first, can take longer, and `cari henti` waits up
+to 60 seconds).
+Exit codes: `0` stopped, `1` no indexer running, `2` error. The tray menu's
+**Exit** does the same. An indexer from another version of Cari is stopped
+too (the window then launches the new one).
+
+When the indexer fails at start it exits with code `3` and writes why (a
+line `FATAL pid <number>: …`) to `cari-indexer-user.log` in the data folder.
+The window that launched it shows that reason. The user can write this
+file, so the elevated indexer never reads it.
+
+**Keep `cari.exe` in a folder you cannot write** (for example
+`C:\Program Files\Cari\`) for fast mode. The indexer runs elevated, and
+Windows loads some DLLs from the exe's folder first: a DLL that an ordinary
+program drops beside `cari.exe` (say, in Downloads) would run elevated.
+Slow mode (no UAC) is not affected.
+
+The window should not run elevated. When it starts that way it shows a
+notice: dragging files out does not work, and files you open run
+elevated too. It does not relaunch itself.
+
 ### Data folder
 
 Index files are named `index-<volume serial, 8 hex digits>.bin`, in:
@@ -134,6 +352,13 @@ Index files are named `index-<volume serial, 8 hex digits>.bin`, in:
 1. the folder of `cari.exe` itself, when a file `cari.portable` sits beside
    it (portable mode);
 2. otherwise `%LOCALAPPDATA%\Cari\`.
+
+The same folder holds `settings.toml` and the local logs (`cari-ui.log`,
+rotated at 1 MB × 3). The elevated indexer keeps its index files and
+`cari.log` in the protected `indexer\` subfolder. When the data folder's
+volume keeps no ACLs (FAT or exFAT, say a portable copy on a USB stick), a
+protected folder cannot exist there, so it goes to
+`%LOCALAPPDATA%\Cari\indexer\` instead.
 
 ### End-to-end test
 
@@ -143,11 +368,50 @@ junction loop) and tests reindexing, search, USN catch-up, a deleted journal
 and a small journal that wraps. Run it from an elevated PowerShell:
 
 ```powershell
-cargo build --release
-.\scripts\e2e-vhd.ps1 -Exe target\release\cari.exe
+cargo build
+.\scripts\e2e-vhd.ps1 -Exe target\debug\cari.exe
 ```
 
-Every check prints PASS or FAIL; the exit code is 0 only when all pass. The
-VHDX and the temporary data folder are always removed. Cari indexes **every**
-volume, not only the VHD, so the first run rescans all of them and the whole
-script takes a few minutes.
+`scripts\e2e-indexer.ps1` tests the indexer and the pipe on the same kind
+of VHDX: the elevated indexer in fast mode, a second indexer exiting 0, a
+new file, a rename and a delete seen within 1 second, a basic-user client
+(medium integrity) getting results through the pipe, privacy per client,
+`cari henti` within 3 seconds with the index saved, the index saved by
+`cari reindex` carried into the indexer without a rescan, and local search
+once the indexer is killed. It uses a pipe and data folder of its own, so the
+real indexer is never touched:
+
+```powershell
+cargo build --profile e2e      # optimised, but the test hooks still work
+.\scripts\e2e-indexer.ps1
+```
+
+A release build run as administrator ignores `CARI_PIPE`, `CARI_DATA_DIR`
+and `CARI_ROOTS`, which is why these scripts use a debug or `e2e` build.
+Every check prints PASS or FAIL; the exit code is 0 only when all pass, 2
+when not elevated. The VHDX and the temporary folders are always removed.
+e2e-indexer writes a `settings.toml` in its temporary data folder with
+every other volume in `excluded_volumes`, so only the VHD is indexed (the
+script checks that `status` lists the VHD alone). Before starting, both
+scripts check that the build honours the test hooks, and exit 2 if not.
+
+**Every elevated check at once** (build, the `#[ignore]` tests that need
+administrator rights, both VHD scripts, a PASS/FAIL summary in
+`target\semak-admin.log`), from an elevated PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Users\Hariz\Projects\cari\scripts\semak-admin.ps1
+```
+
+Exit Cari (tray menu) before running semak-admin: the script waits for
+Enter (or 10 seconds) at the start and never stops the real indexer itself.
+
+### Manual checks
+
+What a person has to look at (the UAC prompt on first launch, the window
+appearing within 200 ms of the hotkey, dragging a result into an Explorer
+folder, right-click showing the Explorer menu, Delete sending to the
+Recycle Bin, CJK and emoji names rendering without empty boxes, dark/light
+following Windows, and more) is listed with steps and expected results in
+[`docs/manual-checklist-pelan-2.md`](docs/manual-checklist-pelan-2.md)
+(Malay).

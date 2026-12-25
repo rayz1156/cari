@@ -1,15 +1,18 @@
 //! Bilingual (Bahasa Melayu / English) user-facing text.
 
 /// Display language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Variant order is part of the IPC wire format (postcard encodes the
+/// index); bump `cari_ipc::proto::PROTO_VERSION` if it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Lang {
     Ms,
     En,
 }
 
 /// Message identifiers. Templates may contain placeholders in braces (`{pos}`,
-/// `{detail}`, `{n}`, `{total}`, `{ms}`, `{root}`, `{age}`), which the caller
-/// substitutes.
+/// `{detail}`, `{n}`, `{total}`, `{ms}`, `{root}`, `{roots}`, `{age}`,
+/// `{mode}`, `{shown}`, `{indexed}`, `{key}`), which the caller substitutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg {
     ErrUnclosedQuote,
@@ -21,7 +24,8 @@ pub enum Msg {
     ErrTooComplex,
     /// Search summary: `{n}` shown, `{total}` matched, `{ms}` milliseconds.
     Summary,
-    /// Appended to [`Msg::Summary`] when a volume's index may be out of date.
+    /// Appended to [`Msg::Summary`] when some volume's index may be out of
+    /// date: `{roots}` names those volumes.
     SummaryStale,
     /// Heading of the suggestions after a search that found nothing.
     DidYouMean,
@@ -50,10 +54,150 @@ pub enum Msg {
     ErrNoVolumes,
     /// Writing the results failed: `{detail}`.
     ErrOutput,
-    /// The registry's profile list was read only in part.
-    WarnProfilesIncomplete,
-    /// The current account's SID is unknown, so every user folder is hidden.
-    WarnUnknownUser,
+    /// A warning that belongs to no volume: `{detail}` is its text.
+    WarningLine,
+    /// [`LoadWarning::FastModeUnavailable`]: `{detail}` from the OS.
+    WarnFastModeUnavailable,
+    /// [`LoadWarning::JournalUnavailable`]: `{detail}` from the OS.
+    WarnJournalUnavailable,
+    /// [`LoadWarning::RootUnreadable`]: `{detail}` from the OS.
+    WarnRootUnreadable,
+    /// [`LoadWarning::SaveFailed`]: `{detail}` from the OS.
+    WarnSaveFailed,
+    /// [`LoadWarning::PrivacyIncomplete`].
+    WarnPrivacyIncomplete,
+    /// [`LoadWarning::SidUnknown`].
+    WarnSidUnknown,
+    /// Placeholder text of the search window's search box.
+    UiSearchHint,
+    /// First line of `status` when the indexer answered: `{mode}` is
+    /// [`Msg::ModeFast`] or [`Msg::ModeSlow`].
+    IndexerRunning,
+    /// First line of `status` when no indexer answered.
+    IndexerNotRunning,
+    /// `indeks-semula` handed to the running indexer.
+    ReindexStarted,
+    /// `henti`: the indexer stopped (and saved its indexes).
+    IndexerStopped,
+    /// `henti` with no indexer running.
+    IndexerStopNotRunning,
+    /// `henti`: the indexer's pipe stayed busy for `{secs}` seconds.
+    IndexerStopBusy,
+    /// Hotkey refusals (settings).
+    HotkeyEmpty,
+    /// `{text}`: the hotkey as written.
+    HotkeyEmptyPart,
+    /// `{part}`: the modifier written twice.
+    HotkeyRepeated,
+    HotkeyTwoKeys,
+    /// `{part}`: the unknown key.
+    HotkeyUnknownKey,
+    HotkeyNoKey,
+    HotkeyTypingKey,
+    /// `{path}` will not be recycled: `{why}` (one of the `RecycleWhy*`).
+    RecycleRefused,
+    RecycleWhyNul,
+    RecycleWhyWildcard,
+    RecycleWhyNotFull,
+    RecycleWhyDotPart,
+    RecycleWhyRoot,
+    RecycleWhyTooLong,
+    /// The shell's own error `{code}` from moving files.
+    ShellOpError,
+    /// `henti`: the indexer agreed to stop but still runs after `{secs}` s.
+    ErrIndexerStillRunning,
+    /// Appended to [`Msg::Summary`] when the results may be out of date but
+    /// which volumes is not known.
+    SummaryStaleGeneric,
+    /// The running indexer is an older version that this CLI cannot talk
+    /// to; the volumes are loaded here instead.
+    WarnOldIndexer,
+    /// Status line of the search window: `{shown}` rows loaded of `{total}`
+    /// hits, `{indexed}` entries searched, `{ms}` milliseconds.
+    UiStatus,
+    /// The indexer kept dropping the search, so the window stopped asking.
+    UiSearchInterrupted,
+    /// The search window's age of an entry changed under a minute ago.
+    UiAgoNow,
+    /// `{n}` minutes ago (search window).
+    UiAgoMinutes,
+    /// `{n}` hours ago (search window).
+    UiAgoHours,
+    /// One day ago (search window).
+    UiAgoDay,
+    /// `{n}` days ago (search window).
+    UiAgoDays,
+    UiColName,
+    UiColPath,
+    UiColSize,
+    UiColModified,
+    UiColCreated,
+    /// Header menu item that shows or hides the Created column.
+    UiShowCreated,
+    /// The slow-mode banner (spec §7.3).
+    UiSlowMode,
+    /// The banner's button that launches the elevated indexer.
+    UiRunAsAdmin,
+    /// The connection to the indexer was lost.
+    UiIndexerLost,
+    /// The index is being loaded or the indexer reached.
+    UiLoading,
+    /// `{roots}`' indexes may be missing recent changes.
+    UiStaleRoots,
+    /// The user refused UAC when launching the indexer from the banner.
+    UiLaunchRefused,
+    /// The launched indexer did not answer in time.
+    UiLaunchNoAnswer,
+    /// The indexer could not be launched: `{detail}`.
+    UiLaunchFailed,
+    /// The banner's button launched the indexer; waiting for it.
+    UiLaunching,
+    /// The indexer's pipe is held by another program.
+    UiPipeTaken,
+    /// The indexer launched from the window exited at once; `{code}` and
+    /// the `{reason}` it logged.
+    UiIndexerExited,
+    /// As [`Msg::UiIndexerExited`], with no reason logged.
+    UiIndexerExitedNoReason,
+    /// The same search was answered too late twice running.
+    UiSearchTooSlow,
+    /// An indexer of another version of Cari was running; it was asked to
+    /// stop and did.
+    UiOldIndexerStopped,
+    /// An indexer of another version of Cari is running and would not stop.
+    UiOldIndexerRunning,
+    /// Local mode could not load the index: `{detail}`.
+    UiLocalLoadFailed,
+    /// A shell action failed: `{detail}`.
+    UiActionFailed,
+    /// Enter opened only the first `{n}` of `{total}` selected files.
+    UiOpenedSome,
+    UiSettings,
+    UiSetLang,
+    /// The language choice that follows Windows.
+    UiSetLangAuto,
+    UiSetHotkey,
+    UiSetStartWithWindows,
+    UiSetAutoUpdate,
+    UiSetExcludedVolumes,
+    UiSetExcludedFolders,
+    UiSetShowSystem,
+    UiSetShowAll,
+    UiSave,
+    UiCancel,
+    /// The settings could not be saved: `{detail}`.
+    UiSaveFailed,
+    /// The hotkey text is not valid: `{detail}`.
+    UiHotkeyInvalid,
+    UiElevatedWindow,
+    /// Another program holds the hotkey `{key}`: `{detail}`.
+    UiHotkeyTaken,
+    /// The tray menu's item that shows the window.
+    TrayShow,
+    /// The tray menu's item that opens the settings.
+    TraySettings,
+    /// The tray menu's item that ends Cari (window, tray and indexer).
+    TrayExit,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -75,7 +219,9 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::ErrBadDate) => {
             "Invalid date at position {pos}: \"{detail}\" (examples: dm:2026-12 or dm:today)"
         }
-        (Lang::Ms, Msg::ErrUnknownField) => "Medan tidak dikenali pada kedudukan {pos}: \"{detail}\"",
+        (Lang::Ms, Msg::ErrUnknownField) => {
+            "Medan tidak dikenali pada kedudukan {pos}: \"{detail}\""
+        }
         (Lang::En, Msg::ErrUnknownField) => "Unknown field at position {pos}: \"{detail}\"",
         (Lang::Ms, Msg::ErrTooComplex) => "Pertanyaan terlalu kompleks",
         (Lang::En, Msg::ErrTooComplex) => "Query is too complex",
@@ -87,8 +233,8 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::Ms, Msg::Summary) => "{n} daripada {total} hasil ({ms} ms)",
         (Lang::En, Msg::Summary) => "{n} of {total} results ({ms} ms)",
-        (Lang::Ms, Msg::SummaryStale) => " · mod perlahan, hasil mungkin lapuk",
-        (Lang::En, Msg::SummaryStale) => " · slow mode, results may be stale",
+        (Lang::Ms, Msg::SummaryStale) => " · {roots} mungkin lapuk",
+        (Lang::En, Msg::SummaryStale) => " · {roots} may be stale",
         (Lang::Ms, Msg::DidYouMean) => "Mungkin maksud anda:",
         (Lang::En, Msg::DidYouMean) => "Did you mean:",
         (Lang::Ms, Msg::ModeFast) => "laju",
@@ -123,17 +269,364 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::ErrNoVolumes) => "No volume could be loaded",
         (Lang::Ms, Msg::ErrOutput) => "Hasil tidak dapat ditulis: {detail}",
         (Lang::En, Msg::ErrOutput) => "Could not write the results: {detail}",
-        (Lang::Ms, Msg::WarnProfilesIncomplete) => {
-            "Amaran: senarai profil pengguna tidak dapat dibaca sepenuhnya; profil yang disimpan di luar folder Users mungkin tidak disembunyikan"
+        (Lang::Ms, Msg::WarningLine) => "Amaran: {detail}",
+        (Lang::En, Msg::WarningLine) => "Warning: {detail}",
+        (Lang::Ms, Msg::WarnFastModeUnavailable) => {
+            "mod pantas tidak tersedia ({detail}); folder diimbas satu demi satu"
         }
-        (Lang::En, Msg::WarnProfilesIncomplete) => {
-            "Warning: the list of user profiles could not be read in full; profiles kept outside the Users folder may not be hidden"
+        (Lang::En, Msg::WarnFastModeUnavailable) => {
+            "fast mode unavailable ({detail}); folders walked"
         }
-        (Lang::Ms, Msg::WarnUnknownUser) => {
-            "Amaran: akaun semasa tidak dapat dikenal pasti; semua folder pengguna disembunyikan"
+        (Lang::Ms, Msg::WarnJournalUnavailable) => {
+            "jurnal USN tidak tersedia ({detail}); setiap larian akan mengimbas semula"
         }
-        (Lang::En, Msg::WarnUnknownUser) => {
-            "Warning: the current account could not be identified; every user folder is hidden"
+        (Lang::En, Msg::WarnJournalUnavailable) => {
+            "USN journal unavailable ({detail}); every run will rescan"
         }
+        (Lang::Ms, Msg::WarnRootUnreadable) => {
+            "akar volum tidak dapat dibaca ({detail}); indeks tersimpan dikekalkan"
+        }
+        (Lang::En, Msg::WarnRootUnreadable) => {
+            "the root could not be read ({detail}); saved index kept"
+        }
+        (Lang::Ms, Msg::WarnSaveFailed) => "indeks tidak dapat disimpan ({detail})",
+        (Lang::En, Msg::WarnSaveFailed) => "the index could not be saved ({detail})",
+        (Lang::Ms, Msg::WarnPrivacyIncomplete) => {
+            "senarai profil pengguna tidak dapat dibaca sepenuhnya; folder peringkat atas yang mengandungi profil pengguna turut disembunyikan"
+        }
+        (Lang::En, Msg::WarnPrivacyIncomplete) => {
+            "the list of user profiles could not be read in full; top-level folders that hold a user profile are hidden too"
+        }
+        (Lang::Ms, Msg::WarnSidUnknown) => {
+            "akaun semasa tidak dapat dikenal pasti; semua folder pengguna disembunyikan"
+        }
+        (Lang::En, Msg::WarnSidUnknown) => {
+            "the current account could not be identified; every user folder is hidden"
+        }
+        (Lang::Ms, Msg::UiSearchHint) => "Cari fail dan folder",
+        (Lang::En, Msg::UiSearchHint) => "Search files and folders",
+        (Lang::Ms, Msg::IndexerRunning) => "pengindeks: berjalan ({mode})",
+        (Lang::En, Msg::IndexerRunning) => "indexer: running ({mode})",
+        (Lang::Ms, Msg::IndexerNotRunning) => "pengindeks: tidak berjalan",
+        (Lang::En, Msg::IndexerNotRunning) => "indexer: not running",
+        (Lang::Ms, Msg::ReindexStarted) => {
+            "Pengindeks sedang membina semula indeks di latar; jalankan status untuk melihat kemajuannya"
+        }
+        (Lang::En, Msg::ReindexStarted) => {
+            "The indexer is rebuilding the index in the background; run status to follow it"
+        }
+        (Lang::Ms, Msg::IndexerStopped) => "Pengindeks dihentikan.",
+        (Lang::En, Msg::IndexerStopped) => "Indexer stopped.",
+        (Lang::Ms, Msg::IndexerStopNotRunning) => "Pengindeks tidak berjalan.",
+        (Lang::En, Msg::IndexerStopNotRunning) => "The indexer is not running.",
+        (Lang::Ms, Msg::HotkeyEmpty) => "kosong",
+        (Lang::En, Msg::HotkeyEmpty) => "empty",
+        (Lang::Ms, Msg::HotkeyEmptyPart) => "bahagian kosong dalam \"{text}\"",
+        (Lang::En, Msg::HotkeyEmptyPart) => "empty part in \"{text}\"",
+        (Lang::Ms, Msg::HotkeyRepeated) => "\"{part}\" berulang",
+        (Lang::En, Msg::HotkeyRepeated) => "\"{part}\" repeated",
+        (Lang::Ms, Msg::HotkeyTwoKeys) => "lebih daripada satu kekunci dalam \"{text}\"",
+        (Lang::En, Msg::HotkeyTwoKeys) => "more than one key in \"{text}\"",
+        (Lang::Ms, Msg::HotkeyUnknownKey) => "kekunci tidak dikenali \"{part}\"",
+        (Lang::En, Msg::HotkeyUnknownKey) => "unknown key \"{part}\"",
+        (Lang::Ms, Msg::HotkeyNoKey) => "tiada kekunci selain Ctrl/Alt/Shift/Win",
+        (Lang::En, Msg::HotkeyNoKey) => "no key besides Ctrl/Alt/Shift/Win",
+        (Lang::Ms, Msg::HotkeyTypingKey) => {
+            "perlu Ctrl, Alt atau Win (kekunci ini digunakan untuk menaip)"
+        }
+        (Lang::En, Msg::HotkeyTypingKey) => "needs Ctrl, Alt or Win (this key is used for typing)",
+        (Lang::Ms, Msg::RecycleRefused) => {
+            "Cari tidak akan memindahkan {path} ke Tong Kitar Semula: {why}"
+        }
+        (Lang::En, Msg::RecycleRefused) => "Cari will not recycle {path}: {why}",
+        (Lang::Ms, Msg::RecycleWhyNul) => "ia mengandungi aksara NUL",
+        (Lang::En, Msg::RecycleWhyNul) => "it holds a NUL character",
+        (Lang::Ms, Msg::RecycleWhyWildcard) => {
+            "ia mengandungi * atau ?, yang dibaca oleh shell sebagai kad liar"
+        }
+        (Lang::En, Msg::RecycleWhyWildcard) => {
+            "it holds * or ?, which the shell reads as wildcards"
+        }
+        (Lang::Ms, Msg::RecycleWhyNotFull) => "ia bukan laluan penuh",
+        (Lang::En, Msg::RecycleWhyNotFull) => "it is not a full path",
+        (Lang::Ms, Msg::RecycleWhyDotPart) => "ia mengandungi bahagian . atau ..",
+        (Lang::En, Msg::RecycleWhyDotPart) => "it holds a . or .. part",
+        (Lang::Ms, Msg::RecycleWhyRoot) => "ia akar pemacu atau perkongsian",
+        (Lang::En, Msg::RecycleWhyRoot) => "it is a drive or share root",
+        (Lang::Ms, Msg::RecycleWhyTooLong) => "ia lebih panjang daripada 259 aksara",
+        (Lang::En, Msg::RecycleWhyTooLong) => "it is longer than 259 characters",
+        (Lang::Ms, Msg::ShellOpError) => "Windows Explorer menolak (kod {code})",
+        (Lang::En, Msg::ShellOpError) => "Windows Explorer refused (code {code})",
+        (Lang::Ms, Msg::IndexerStopBusy) => {
+            "Pengindeks sibuk dan tidak menerima sambungan dalam masa {secs} s"
+        }
+        (Lang::En, Msg::IndexerStopBusy) => {
+            "The indexer is busy and took no connection within {secs} s"
+        }
+        (Lang::Ms, Msg::ErrIndexerStillRunning) => {
+            "Pengindeks bersetuju berhenti tetapi masih berjalan selepas {secs} s"
+        }
+        (Lang::En, Msg::ErrIndexerStillRunning) => {
+            "The indexer agreed to stop but is still running after {secs} s"
+        }
+        (Lang::Ms, Msg::SummaryStaleGeneric) => " · hasil mungkin lapuk",
+        (Lang::En, Msg::SummaryStaleGeneric) => " · results may be stale",
+        (Lang::Ms, Msg::WarnOldIndexer) => {
+            "Pengindeks yang berjalan ialah versi lebih lama; indeks dimuatkan di sini"
+        }
+        (Lang::En, Msg::WarnOldIndexer) => {
+            "The running indexer is an older version; loading the index here instead"
+        }
+        (Lang::Ms, Msg::UiStatus) => {
+            "{shown} daripada {total} hasil · {indexed} fail diindeks · {ms} ms"
+        }
+        (Lang::En, Msg::UiStatus) => {
+            "{shown} of {total} results · {indexed} files indexed · {ms} ms"
+        }
+        (Lang::Ms, Msg::UiSearchInterrupted) => "Carian terganggu, cuba lagi",
+        (Lang::En, Msg::UiSearchInterrupted) => "Search interrupted, try again",
+        (Lang::Ms, Msg::UiAgoNow) => "baru sahaja",
+        (Lang::En, Msg::UiAgoNow) => "just now",
+        (Lang::Ms, Msg::UiAgoMinutes) => "{n} minit",
+        (Lang::En, Msg::UiAgoMinutes) => "{n} min",
+        (Lang::Ms, Msg::UiAgoHours) => "{n} jam",
+        (Lang::En, Msg::UiAgoHours) => "{n} h",
+        (Lang::Ms, Msg::UiAgoDay) => "1 hari",
+        (Lang::En, Msg::UiAgoDay) => "1 day",
+        (Lang::Ms, Msg::UiAgoDays) => "{n} hari",
+        (Lang::En, Msg::UiAgoDays) => "{n} days",
+        (Lang::Ms, Msg::UiColName) => "Nama",
+        (Lang::En, Msg::UiColName) => "Name",
+        (Lang::Ms, Msg::UiColPath) => "Laluan",
+        (Lang::En, Msg::UiColPath) => "Path",
+        (Lang::Ms, Msg::UiColSize) => "Saiz",
+        (Lang::En, Msg::UiColSize) => "Size",
+        (Lang::Ms, Msg::UiColModified) => "Diubah",
+        (Lang::En, Msg::UiColModified) => "Modified",
+        (Lang::Ms, Msg::UiColCreated) => "Dicipta",
+        (Lang::En, Msg::UiColCreated) => "Created",
+        (Lang::Ms, Msg::UiShowCreated) => "Tunjuk lajur Dicipta",
+        (Lang::En, Msg::UiShowCreated) => "Show the Created column",
+        (Lang::Ms, Msg::UiSlowMode) => {
+            "Mod perlahan: jalankan sebagai pentadbir untuk kelajuan penuh"
+        }
+        (Lang::En, Msg::UiSlowMode) => "Slow mode: run as administrator for full speed",
+        (Lang::Ms, Msg::UiRunAsAdmin) => "Jalankan sebagai pentadbir",
+        (Lang::En, Msg::UiRunAsAdmin) => "Run as administrator",
+        (Lang::Ms, Msg::UiIndexerLost) => "Pengindeks terputus; menyambung semula…",
+        (Lang::En, Msg::UiIndexerLost) => "Indexer disconnected; reconnecting…",
+        (Lang::Ms, Msg::UiLoading) => "Memuatkan indeks…",
+        (Lang::En, Msg::UiLoading) => "Loading the index…",
+        (Lang::Ms, Msg::UiStaleRoots) => "Indeks {roots} mungkin lapuk",
+        (Lang::En, Msg::UiStaleRoots) => "The index of {roots} may be stale",
+        (Lang::Ms, Msg::UiLaunchRefused) => {
+            "Kebenaran pentadbir ditolak; Cari kekal dalam mod perlahan"
+        }
+        (Lang::En, Msg::UiLaunchRefused) => {
+            "Administrator rights were refused; Cari stays in slow mode"
+        }
+        (Lang::Ms, Msg::UiLaunchNoAnswer) => {
+            "Pengindeks tidak menjawab; Cari kekal dalam mod perlahan"
+        }
+        (Lang::En, Msg::UiLaunchNoAnswer) => "The indexer did not answer; Cari stays in slow mode",
+        (Lang::Ms, Msg::UiLaunchFailed) => "Pengindeks tidak dapat dilancarkan: {detail}",
+        (Lang::En, Msg::UiLaunchFailed) => "The indexer could not be launched: {detail}",
+        (Lang::Ms, Msg::UiLaunching) => "Melancarkan pengindeks…",
+        (Lang::En, Msg::UiLaunching) => "Starting indexer…",
+        (Lang::Ms, Msg::UiPipeTaken) => {
+            "Paip pengindeks digunakan oleh program lain; Cari berjalan dalam mod perlahan"
+        }
+        (Lang::En, Msg::UiPipeTaken) => {
+            "Another program holds the indexer's pipe; Cari runs in slow mode"
+        }
+        (Lang::Ms, Msg::UiIndexerExited) => {
+            "Pengindeks berhenti sebaik dimulakan (kod {code}): {reason}"
+        }
+        (Lang::En, Msg::UiIndexerExited) => {
+            "The indexer stopped as soon as it started (code {code}): {reason}"
+        }
+        (Lang::Ms, Msg::UiIndexerExitedNoReason) => {
+            "Pengindeks berhenti sebaik dimulakan (kod {code}). Lihat cari-indexer-user.log dalam folder data Cari"
+        }
+        (Lang::En, Msg::UiIndexerExitedNoReason) => {
+            "The indexer stopped as soon as it started (code {code}). See cari-indexer-user.log in Cari's data folder"
+        }
+        (Lang::Ms, Msg::UiSearchTooSlow) => {
+            "Carian ini terlalu lama (lebih 30 saat) dan dihentikan. Cuba perkataan yang lebih khusus"
+        }
+        (Lang::En, Msg::UiSearchTooSlow) => {
+            "This search took too long (over 30 seconds) and was stopped. Try more specific words"
+        }
+        (Lang::Ms, Msg::UiOldIndexerStopped) => {
+            "Pengindeks daripada versi Cari yang lain sedang berjalan; ia telah dihentikan"
+        }
+        (Lang::En, Msg::UiOldIndexerStopped) => {
+            "An indexer from another version of Cari was running; it has been stopped"
+        }
+        (Lang::Ms, Msg::UiOldIndexerRunning) => {
+            "Pengindeks daripada versi Cari yang lebih lama sedang berjalan dan tidak dapat dihentikan; Cari berjalan dalam mod perlahan. Tamatkannya dalam Task Manager atau mulakan semula komputer"
+        }
+        (Lang::En, Msg::UiOldIndexerRunning) => {
+            "An indexer from an older version of Cari is running and could not be stopped; Cari runs in slow mode. End it in Task Manager or restart the computer"
+        }
+        (Lang::Ms, Msg::UiLocalLoadFailed) => "Indeks tidak dapat dimuatkan: {detail}",
+        (Lang::En, Msg::UiLocalLoadFailed) => "The index could not be loaded: {detail}",
+        (Lang::Ms, Msg::UiActionFailed) => "Tindakan gagal: {detail}",
+        (Lang::En, Msg::UiActionFailed) => "Action failed: {detail}",
+        (Lang::Ms, Msg::UiOpenedSome) => "{n} daripada {total} fail dibuka",
+        (Lang::En, Msg::UiOpenedSome) => "Opened {n} of {total} files",
+        (Lang::Ms, Msg::UiSettings) => "Tetapan",
+        (Lang::En, Msg::UiSettings) => "Settings",
+        (Lang::Ms, Msg::UiSetLang) => "Bahasa",
+        (Lang::En, Msg::UiSetLang) => "Language",
+        (Lang::Ms, Msg::UiSetLangAuto) => "Ikut Windows",
+        (Lang::En, Msg::UiSetLangAuto) => "Same as Windows",
+        (Lang::Ms, Msg::UiSetHotkey) => "Kekunci pantas",
+        (Lang::En, Msg::UiSetHotkey) => "Hotkey",
+        (Lang::Ms, Msg::UiSetStartWithWindows) => "Mula bersama Windows",
+        (Lang::En, Msg::UiSetStartWithWindows) => "Start with Windows",
+        (Lang::Ms, Msg::UiSetAutoUpdate) => "Kemas kini automatik",
+        (Lang::En, Msg::UiSetAutoUpdate) => "Automatic updates",
+        (Lang::Ms, Msg::UiSetExcludedVolumes) => "Volum dikecualikan (satu setiap baris)",
+        (Lang::En, Msg::UiSetExcludedVolumes) => "Excluded volumes (one per line)",
+        (Lang::Ms, Msg::UiSetExcludedFolders) => "Folder dikecualikan (satu setiap baris)",
+        (Lang::En, Msg::UiSetExcludedFolders) => "Excluded folders (one per line)",
+        (Lang::Ms, Msg::UiSetShowSystem) => "Papar fail tersembunyi/sistem",
+        (Lang::En, Msg::UiSetShowSystem) => "Show hidden/system files",
+        (Lang::Ms, Msg::UiSetShowAll) => "Papar semua fail (termasuk folder pengguna lain)",
+        (Lang::En, Msg::UiSetShowAll) => "Show all files (including other users' folders)",
+        (Lang::Ms, Msg::UiSave) => "Simpan",
+        (Lang::En, Msg::UiSave) => "Save",
+        (Lang::Ms, Msg::UiCancel) => "Batal",
+        (Lang::En, Msg::UiCancel) => "Cancel",
+        (Lang::Ms, Msg::UiSaveFailed) => "Tetapan tidak dapat disimpan: {detail}",
+        (Lang::En, Msg::UiSaveFailed) => "The settings could not be saved: {detail}",
+        (Lang::Ms, Msg::UiHotkeyInvalid) => "Kekunci pantas tidak sah: {detail}",
+        (Lang::En, Msg::UiHotkeyInvalid) => "Invalid hotkey: {detail}",
+        (Lang::Ms, Msg::UiElevatedWindow) => {
+            "Tetingkap ini berjalan sebagai pentadbir: menyeret fail keluar tidak berfungsi, dan fail yang dibuka juga berjalan sebagai pentadbir"
+        }
+        (Lang::En, Msg::UiElevatedWindow) => {
+            "This window runs as administrator: dragging files out does not work, and files you open run as administrator too"
+        }
+        (Lang::Ms, Msg::UiHotkeyTaken) => {
+            "Kekunci pantas {key} sudah digunakan oleh program lain; pilih yang lain dalam Tetapan ({detail})"
+        }
+        (Lang::En, Msg::UiHotkeyTaken) => {
+            "The hotkey {key} is already used by another program; choose another in Settings ({detail})"
+        }
+        (Lang::Ms, Msg::TrayShow) => "Tunjuk",
+        (Lang::En, Msg::TrayShow) => "Show",
+        (Lang::Ms, Msg::TraySettings) => "Tetapan",
+        (Lang::En, Msg::TraySettings) => "Settings",
+        (Lang::Ms, Msg::TrayExit) => "Keluar",
+        (Lang::En, Msg::TrayExit) => "Exit",
+    }
+}
+
+/// Something that degraded loading a volume, or filtering it, without
+/// stopping it. Shown with [`LoadWarning::message`]; an OS error `detail`
+/// stays as the OS gave it.
+///
+/// Sent over the pipe in `Status`: variant order is part of the IPC wire
+/// format; bump `cari_ipc::proto::PROTO_VERSION` if it changes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LoadWarning {
+    /// The volume could not be opened for the `$MFT` path; it was walked.
+    FastModeUnavailable { detail: String },
+    /// The USN journal could not be read, so every run rescans.
+    JournalUnavailable { detail: String },
+    /// The root could not be listed; the saved index was kept.
+    RootUnreadable { detail: String },
+    /// The index could not be saved; the file keeps its older contents.
+    SaveFailed { detail: String },
+    /// The registry's profile list was read only in part, so top-level
+    /// folders holding a profile hive are hidden as well.
+    PrivacyIncomplete,
+    /// The account's SID is unknown, so every user folder is hidden.
+    SidUnknown,
+}
+
+impl LoadWarning {
+    /// The warning in `lang`, without the volume's root.
+    pub fn message(&self, lang: Lang) -> String {
+        let (m, detail) = match self {
+            LoadWarning::FastModeUnavailable { detail } => (Msg::WarnFastModeUnavailable, detail),
+            LoadWarning::JournalUnavailable { detail } => (Msg::WarnJournalUnavailable, detail),
+            LoadWarning::RootUnreadable { detail } => (Msg::WarnRootUnreadable, detail),
+            LoadWarning::SaveFailed { detail } => (Msg::WarnSaveFailed, detail),
+            LoadWarning::PrivacyIncomplete => return t(lang, Msg::WarnPrivacyIncomplete).into(),
+            LoadWarning::SidUnknown => return t(lang, Msg::WarnSidUnknown).into(),
+        };
+        // One substitution into the template: braces in the detail stay.
+        t(lang, m).replacen("{detail}", detail, 1)
+    }
+}
+
+/// The short name of `month` (1 = January) in `lang`: "Dis" / "Dec".
+/// Empty for a number outside 1..=12.
+pub fn month_short(lang: Lang, month: u32) -> &'static str {
+    const MS: [&str; 12] = [
+        "Jan", "Feb", "Mac", "Apr", "Mei", "Jun", "Jul", "Ogo", "Sep", "Okt", "Nov", "Dis",
+    ];
+    const EN: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let names = match lang {
+        Lang::Ms => &MS,
+        Lang::En => &EN,
+    };
+    month
+        .checked_sub(1)
+        .and_then(|i| names.get(i as usize))
+        .copied()
+        .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_warning_messages_bm_en() {
+        let detail = "Access is denied. (os error 5) {detail}";
+        let all = [
+            LoadWarning::FastModeUnavailable {
+                detail: detail.into(),
+            },
+            LoadWarning::JournalUnavailable {
+                detail: detail.into(),
+            },
+            LoadWarning::RootUnreadable {
+                detail: detail.into(),
+            },
+            LoadWarning::SaveFailed {
+                detail: detail.into(),
+            },
+            LoadWarning::PrivacyIncomplete,
+            LoadWarning::SidUnknown,
+        ];
+        for w in &all {
+            let (ms, en) = (w.message(Lang::Ms), w.message(Lang::En));
+            assert!(!ms.is_empty() && !en.is_empty(), "{w:?}");
+            assert_ne!(ms, en, "{w:?}");
+            for text in [&ms, &en] {
+                if matches!(w, LoadWarning::PrivacyIncomplete | LoadWarning::SidUnknown) {
+                    assert!(!text.contains('{'), "{text}");
+                } else {
+                    // The OS detail is kept as given, braces and all, once.
+                    assert_eq!(text.matches(detail).count(), 1, "{text}");
+                }
+            }
+        }
+        let journal = LoadWarning::JournalUnavailable { detail: "x".into() };
+        assert_eq!(
+            journal.message(Lang::En),
+            "USN journal unavailable (x); every run will rescan"
+        );
+        assert_eq!(
+            journal.message(Lang::Ms),
+            "jurnal USN tidak tersedia (x); setiap larian akan mengimbas semula"
+        );
     }
 }
