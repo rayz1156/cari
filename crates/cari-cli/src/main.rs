@@ -486,9 +486,17 @@ mod app {
                 err_line(t(lang, Msg::IndexerStopNotRunning));
                 return NO_HITS;
             }
+            // Another version: the frozen Shutdown, sent without a Hello,
+            // stops any indexer of this version or a later one.
             Err(Failure::OldIndexer) => {
-                err_line(t(lang, Msg::WarnOldIndexer));
-                return ERROR;
+                return match stop_other_version(name) {
+                    Ok(()) => wait_until_stopped(lang, name),
+                    Err(e) => {
+                        err_line(t(lang, Msg::WarnOldIndexer));
+                        err_line(&format!("cari: {e}"));
+                        ERROR
+                    }
+                };
             }
             Err(Failure::Server(m)) => {
                 err_line(&m);
@@ -513,6 +521,19 @@ mod app {
             }
         }
         drop(remote);
+        wait_until_stopped(lang, name)
+    }
+
+    /// Asks the indexer on pipe `name`, whose `Hello` did not match, to stop
+    /// (`Shutdown` as the first message).
+    fn stop_other_version(name: &str) -> std::io::Result<()> {
+        let conn = cari_ipc::pipe::PipeClient::connect(name, cari_cli::remote::CONNECT_TIMEOUT)?;
+        cari_ipc::client::shutdown_first(conn, cari_cli::remote::REPLY_TIMEOUT)
+    }
+
+    /// The end of `henti` once the indexer agreed to stop: waits until its
+    /// pipe is gone (it drops it only after saving, just before it exits).
+    fn wait_until_stopped(lang: Lang, name: &str) -> u8 {
         let started = Instant::now();
         loop {
             match cari_ipc::pipe::pipe_exists(name) {
@@ -688,6 +709,10 @@ mod app {
 
     #[cfg(test)]
     mod tests {
+        use cari_ipc::proto::{
+            MAX_REQUEST, MAX_RESPONSE, Request, Response, read_frame, write_frame,
+        };
+
         use super::*;
 
         fn denied() -> Failure {
@@ -703,11 +728,67 @@ mod app {
         }
 
         #[test]
-        fn henti_exits_2_for_an_indexer_of_another_version() {
+        fn henti_exits_2_for_an_indexer_of_another_version_that_is_gone() {
             assert_eq!(
                 stop_connected(Lang::En, Err(Failure::OldIndexer), "unused"),
                 ERROR
             );
+        }
+
+        /// A pipe server in this test process standing in for an indexer
+        /// of another version: answers the first request with `answer`,
+        /// then goes away.
+        fn other_version(
+            answer: fn(&Request) -> Response,
+        ) -> (String, std::thread::JoinHandle<()>) {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            let name = format!(
+                r"\\.\pipe\cari-henti-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            );
+            let sid = cari_win::current_user_sid().unwrap();
+            let server = cari_ipc::pipe::PipeServer::bind(&name, &sid).unwrap();
+            let t = std::thread::spawn(move || {
+                let (mut conn, _) = server.accept().unwrap();
+                let req: Request = read_frame(&mut conn, MAX_REQUEST).unwrap();
+                write_frame(&mut conn, &answer(&req), MAX_RESPONSE).unwrap();
+                let _ = read_frame::<_, Request>(&mut conn, MAX_REQUEST);
+            });
+            (name, t)
+        }
+
+        #[test]
+        fn henti_stops_an_indexer_of_another_version_without_hello() {
+            fn stops(req: &Request) -> Response {
+                match req {
+                    Request::Shutdown => Response::Ok,
+                    other => panic!("Shutdown first expected, got {other:?}"),
+                }
+            }
+            let (name, t) = other_version(stops);
+            assert_eq!(
+                stop_connected(Lang::En, Err(Failure::OldIndexer), &name),
+                HITS
+            );
+            t.join().unwrap();
+        }
+
+        #[test]
+        fn henti_exits_2_when_an_older_indexer_refuses() {
+            fn refuses(_: &Request) -> Response {
+                Response::Error {
+                    seq: 0,
+                    message: "Hello expected first.".into(),
+                }
+            }
+            let (name, t) = other_version(refuses);
+            assert_eq!(
+                stop_connected(Lang::En, Err(Failure::OldIndexer), &name),
+                ERROR
+            );
+            t.join().unwrap();
         }
 
         #[test]

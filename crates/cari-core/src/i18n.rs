@@ -131,6 +131,11 @@ pub enum Msg {
     UiLaunching,
     /// The indexer's pipe is held by another program.
     UiPipeTaken,
+    /// An indexer of another version of Cari was running; it was asked to
+    /// stop and did.
+    UiOldIndexerStopped,
+    /// An indexer of another version of Cari is running and would not stop.
+    UiOldIndexerRunning,
     /// Local mode could not load the index: `{detail}`.
     UiLocalLoadFailed,
     /// A shell action failed: `{detail}`.
@@ -358,6 +363,18 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::En, Msg::UiPipeTaken) => {
             "Another program holds the indexer's pipe; Cari runs in slow mode"
+        }
+        (Lang::Ms, Msg::UiOldIndexerStopped) => {
+            "Pengindeks daripada versi Cari yang lain sedang berjalan; ia telah dihentikan"
+        }
+        (Lang::En, Msg::UiOldIndexerStopped) => {
+            "An indexer from another version of Cari was running; it has been stopped"
+        }
+        (Lang::Ms, Msg::UiOldIndexerRunning) => {
+            "Pengindeks daripada versi Cari yang lebih lama sedang berjalan dan tidak dapat dihentikan; Cari berjalan dalam mod perlahan. Tamatkannya dalam Task Manager atau mulakan semula komputer"
+        }
+        (Lang::En, Msg::UiOldIndexerRunning) => {
+            "An indexer from an older version of Cari is running and could not be stopped; Cari runs in slow mode. End it in Task Manager or restart the computer"
         }
         (Lang::Ms, Msg::UiLocalLoadFailed) => "Indeks tidak dapat dimuatkan: {detail}",
         (Lang::En, Msg::UiLocalLoadFailed) => "The index could not be loaded: {detail}",

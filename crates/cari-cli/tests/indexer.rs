@@ -662,6 +662,18 @@ fn first_request_must_be_hello() {
 }
 
 #[test]
+fn shutdown_without_hello_stops_the_indexer() {
+    // Any Cari, of whatever version, can stop this indexer: the frozen
+    // Shutdown frame is accepted as the first message.
+    let f = Fixture::new("stopfirst");
+    let mut ix = f.start();
+    let c = connect(&f.pipe);
+    cari_ipc::client::shutdown_first(c, Duration::from_secs(30)).unwrap();
+    let status = ix.wait(Duration::from_secs(15)).expect("still running");
+    assert_eq!(status.code(), Some(0), "{}", f.log());
+}
+
+#[test]
 fn hello_with_another_version_is_refused() {
     let f = Fixture::new("version");
     let mut ix = f.start();

@@ -308,6 +308,12 @@ impl View {
                 let lang = self.state.lang;
                 self.notice = Some(match p {
                     Problem::PipeTaken => t(lang, Msg::UiPipeTaken).to_string(),
+                    Problem::OldIndexer { stopped: true } => {
+                        t(lang, Msg::UiOldIndexerStopped).to_string()
+                    }
+                    Problem::OldIndexer { stopped: false } => {
+                        t(lang, Msg::UiOldIndexerRunning).to_string()
+                    }
                     Problem::LocalLoadFailed(d) => {
                         t(lang, Msg::UiLocalLoadFailed).replace("{detail}", &d)
                     }
@@ -1272,6 +1278,10 @@ mod window_tests {
         assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiPipeTaken)));
         view.on_event(Event::Problem(Problem::LocalLoadFailed("x".into())));
         assert_eq!(view.notice(), Some("The index could not be loaded: x"));
+        view.on_event(Event::Problem(Problem::OldIndexer { stopped: true }));
+        assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiOldIndexerStopped)));
+        view.on_event(Event::Problem(Problem::OldIndexer { stopped: false }));
+        assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiOldIndexerRunning)));
     }
 
     #[test]

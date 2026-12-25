@@ -20,8 +20,9 @@
 //!
 //! **Connections.** At most [`MAX_CONNECTIONS`]; one more is closed at
 //! once. Each gets a [`ConnId`] and a thread. Its first request must be a
-//! `Hello` with this [`PROTO_VERSION`]; anything else is answered with an
-//! `Error` and the connection closed. A reader thread decodes requests
+//! `Hello` with this [`PROTO_VERSION`], or a `Shutdown` (which any version
+//! may send without a `Hello`); anything else is answered with an `Error`
+//! and the connection closed. A reader thread decodes requests
 //! into a queue of [`QUEUE`]; the connection thread answers them in order,
 //! one response per request. A `Search` arriving makes the search before
 //! it stop (its answer is then an empty `Error`), so fast typing never
@@ -575,10 +576,14 @@ fn watch_writes(ctx: &Ctx) {
     }
 }
 
-/// The answer to a first request that is not a matching `Hello`, if any.
+/// The answer to a first request that is neither a matching `Hello` nor a
+/// `Shutdown`, if any. A `Shutdown` needs no `Hello`, from this version on
+/// and in every later one (see [`Request::Shutdown`]): a Cari of another
+/// version can always stop this indexer.
 fn refuse_first(req: &Request) -> Option<Response> {
     let message = match req {
         Request::Hello { version } if *version == PROTO_VERSION => return None,
+        Request::Shutdown => return None,
         Request::Hello { .. } => {
             "This Cari does not match the running indexer; restart Cari. / \
              Cari ini tidak sepadan dengan pengindeks yang sedang berjalan; mulakan semula Cari."
@@ -815,18 +820,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_request_must_be_a_matching_hello() {
+    fn first_request_must_be_a_matching_hello_or_shutdown() {
         assert!(
             refuse_first(&Request::Hello {
                 version: PROTO_VERSION
             })
             .is_none()
         );
+        // Stopping needs no Hello, whatever the client's version.
+        assert!(refuse_first(&Request::Shutdown).is_none());
         for req in [
             Request::Hello {
                 version: PROTO_VERSION + 1,
             },
             Request::Status,
+            Request::Reindex,
         ] {
             match refuse_first(&req) {
                 Some(Response::Error { seq: 0, message }) => assert!(!message.is_empty()),

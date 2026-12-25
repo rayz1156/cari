@@ -40,8 +40,24 @@ pub enum Request {
     },
     Status,
     Reindex,
+    /// Stops the indexer (it saves first and answers [`Response::Ok`]).
+    ///
+    /// **Frozen.** Accepted as the first message of a connection, without a
+    /// `Hello`, by this version of the indexer and every later one, so any
+    /// Cari can stop an indexer of another version. Its encoding must never
+    /// change: postcard variant tag [`SHUTDOWN_TAG`], the whole frame
+    /// [`SHUTDOWN_FRAME`]. So no variant may be added before it or this
+    /// one removed; new requests go after it.
     Shutdown,
 }
+
+/// The postcard tag of [`Request::Shutdown`]; frozen (see there).
+pub const SHUTDOWN_TAG: u8 = 5;
+/// The whole frame of [`Request::Shutdown`]: length 1, then its tag.
+pub const SHUTDOWN_FRAME: [u8; 5] = [1, 0, 0, 0, SHUTDOWN_TAG];
+/// The postcard tag of [`Response::Ok`], the answer to a `Shutdown`;
+/// frozen like it: no variant may be added before `Ok`.
+pub const OK_TAG: u8 = 4;
 
 /// A search. `seq` grows with each search on a connection; a newer search
 /// cancels an older one.
@@ -94,6 +110,8 @@ pub enum Response {
         seq: u64,
         message: String,
     },
+    /// **Frozen** tag [`OK_TAG`]: the answer to a `Shutdown` sent without a
+    /// `Hello` (see [`Request::Shutdown`]).
     Ok,
 }
 
@@ -183,6 +201,23 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R, max: usize) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins the frozen encodings: an indexer of any later version must
+    /// read these bytes as `Shutdown`, and its `Ok` as these.
+    #[test]
+    fn shutdown_and_its_ok_keep_their_encoding() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &Request::Shutdown, MAX_REQUEST).unwrap();
+        assert_eq!(buf, SHUTDOWN_FRAME);
+        assert_eq!(buf, [1, 0, 0, 0, 5]);
+        let back: Request = read_frame(&mut &SHUTDOWN_FRAME[..], MAX_REQUEST).unwrap();
+        assert_eq!(back, Request::Shutdown);
+
+        let mut ok = Vec::new();
+        write_frame(&mut ok, &Response::Ok, MAX_RESPONSE).unwrap();
+        assert_eq!(ok, [1, 0, 0, 0, OK_TAG]);
+        assert_eq!(OK_TAG, 4);
+    }
 
     fn row(path: &str, name_start: u32) -> HitRow {
         HitRow {

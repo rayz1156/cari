@@ -108,6 +108,31 @@ impl Session {
     }
 }
 
+/// Asks the indexer on `conn` to stop with a `Shutdown` as the very first
+/// message, no `Hello` (see [`Request::Shutdown`]): any indexer of this
+/// version or a later one accepts it, so it stops an indexer whose `Hello`
+/// did not match. Waits up to `timeout` for its `Ok`.
+///
+/// `Ok(())` once the indexer agreed; it then saves, drops its pipe and
+/// exits. Another answer (an older indexer refuses anything but `Hello`)
+/// gives `InvalidData`; no answer, the error of the read.
+pub fn shutdown_first(conn: PipeConn, timeout: Duration) -> io::Result<()> {
+    let closer = conn.try_clone()?;
+    let mut session = Session {
+        conn,
+        watchdog: Watchdog::start(closer)?,
+        reply_timeout: timeout,
+        elevated: false,
+    };
+    match session.ask_within(&Request::Shutdown, timeout)? {
+        Response::Ok => Ok(()),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the indexer refused to stop: {other:?}"),
+        )),
+    }
+}
+
 /// Shuts the connection when an answer takes longer than the timeout.
 struct Watchdog {
     shared: Arc<Shared>,

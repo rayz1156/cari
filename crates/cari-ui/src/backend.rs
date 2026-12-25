@@ -278,6 +278,9 @@ pub enum Problem {
     PipeTaken,
     /// Local mode could not load the index.
     LocalLoadFailed(String),
+    /// An indexer of another version held the pipe. `stopped`: it was
+    /// asked to stop (`Request::Shutdown` without a Hello) and did.
+    OldIndexer { stopped: bool },
 }
 
 /// How the worker reaches the window and itself.
@@ -363,6 +366,14 @@ impl Backend {
         match (deps.connect)(&deps.pipe_name, CONNECT_TIMEOUT) {
             Ok(conn) => match Link::open(conn, deps, deps.hello_timeout, ports, generation) {
                 Ok(link) => return Backend::Pipe(link),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    log(Level::Warn, &format!("indexer not usable: {e}"));
+                    let stopped = stop_other_version(deps);
+                    ports.emit(Event::Problem(Problem::OldIndexer { stopped }));
+                    if stopped && let Some(link) = try_launch(deps, ports, generation) {
+                        return Backend::Pipe(link);
+                    }
+                }
                 Err(e) => log(Level::Warn, &format!("indexer not usable: {e}")),
             },
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -373,17 +384,8 @@ impl Backend {
             }
             Err(e) => {
                 log(Level::Info, &format!("no indexer: {e}"));
-                if deps.may_launch && (deps.is_admin_member)() {
-                    let _launching = ports.launch_guard();
-                    match (deps.launch_indexer_elevated)() {
-                        Ok(LaunchOutcome::Started) => {
-                            if let Some(link) = launched(deps, ports, generation) {
-                                return Backend::Pipe(link);
-                            }
-                        }
-                        Ok(LaunchOutcome::Refused) => log(Level::Info, "UAC refused"),
-                        Err(e) => log(Level::Warn, &format!("cannot launch the indexer: {e}")),
-                    }
+                if let Some(link) = try_launch(deps, ports, generation) {
+                    return Backend::Pipe(link);
                 }
             }
         }
@@ -408,6 +410,63 @@ impl Backend {
             Backend::Local(l) => l.stop(),
         }
     }
+}
+
+/// Launches the indexer elevated when this user may (UAC), and connects to
+/// it.
+fn try_launch(deps: &BackendDeps, ports: &Ports, generation: u64) -> Option<Link> {
+    if !deps.may_launch || !(deps.is_admin_member)() {
+        return None;
+    }
+    let _launching = ports.launch_guard();
+    match (deps.launch_indexer_elevated)() {
+        Ok(LaunchOutcome::Started) => launched(deps, ports, generation),
+        Ok(LaunchOutcome::Refused) => {
+            log(Level::Info, "UAC refused");
+            None
+        }
+        Err(e) => {
+            log(Level::Warn, &format!("cannot launch the indexer: {e}"));
+            None
+        }
+    }
+}
+
+/// How long an indexer of another version may take to save and go.
+pub const OTHER_VERSION_STOP_WAIT: Duration = Duration::from_secs(15);
+
+/// Asks an indexer of another version to stop with the frozen
+/// `Request::Shutdown` (no Hello), and waits for its pipe to go. Whether it
+/// went.
+fn stop_other_version(deps: &BackendDeps) -> bool {
+    let asked = (deps.connect)(&deps.pipe_name, CONNECT_TIMEOUT)
+        .and_then(|conn| cari_ipc::client::shutdown_first(conn, deps.reply_timeout));
+    if let Err(e) = asked {
+        log(
+            Level::Warn,
+            &format!("the indexer of another version did not stop: {e}"),
+        );
+        return false;
+    }
+    let started = Instant::now();
+    while started.elapsed() < OTHER_VERSION_STOP_WAIT {
+        match cari_ipc::pipe::pipe_exists(&deps.pipe_name) {
+            Ok(false) => {
+                log(Level::Info, "the indexer of another version stopped");
+                return true;
+            }
+            Ok(true) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                log(Level::Warn, &format!("cannot see the indexer's pipe: {e}"));
+                return false;
+            }
+        }
+    }
+    log(
+        Level::Warn,
+        "the indexer of another version is still running",
+    );
+    false
 }
 
 /// Connects to an indexer just launched. When the window closed meanwhile,
@@ -1530,6 +1589,74 @@ mod tests {
             "the connection closed before the indexer answered Shutdown"
         );
         server.join().unwrap();
+    }
+
+    /// An indexer of another version: it answers Hello with its own
+    /// version, and on the next connection answers a Shutdown sent without
+    /// a Hello with `answer`.
+    fn other_version(pipe: &str, answer: Response) -> JoinHandle<()> {
+        fake(pipe, 2, move |n, conn| {
+            let Ok(req) = read_frame::<_, Request>(conn, MAX_REQUEST) else {
+                return;
+            };
+            let resp = match (n, req) {
+                (0, Request::Hello { .. }) => Response::Hello {
+                    version: PROTO_VERSION + 1,
+                    elevated: true,
+                    pid: 1,
+                },
+                (1, Request::Shutdown) => answer.clone(),
+                (_, other) => panic!("unexpected request on connection {n}: {other:?}"),
+            };
+            let _ = write_frame(conn, &resp, MAX_RESPONSE);
+        })
+    }
+
+    fn old_indexer_problem(events: &Receiver<Event>) -> Option<bool> {
+        events.try_iter().find_map(|e| match e {
+            Event::Problem(Problem::OldIndexer { stopped }) => Some(stopped),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn an_indexer_of_another_version_is_stopped_and_named() {
+        let (root, data) = tree("oldstop");
+        let pipe = pipe_name("oldstop");
+        let server = other_version(&pipe, Response::Ok);
+        let loads = Arc::new(AtomicU32::new(0));
+        let d = deps(&pipe, local_loader(&root.0, &data.0, Arc::clone(&loads)));
+        let (ports, events, _jobs) = ports();
+        let b = Backend::connect_or_start(&Settings::default(), &d, &ports, 1);
+        assert_eq!(old_indexer_problem(&events), Some(true));
+        server.join().unwrap();
+        assert!(
+            !cari_ipc::pipe::pipe_exists(&pipe).unwrap(),
+            "the old indexer's pipe is gone"
+        );
+        assert_eq!(b.mode(), Mode::Local, "not an admin: no launch");
+        b.stop();
+    }
+
+    #[test]
+    fn an_indexer_of_another_version_that_refuses_is_named() {
+        let (root, data) = tree("oldrefuse");
+        let pipe = pipe_name("oldrefuse");
+        let server = other_version(
+            &pipe,
+            Response::Error {
+                seq: 0,
+                message: "Hello expected first".into(),
+            },
+        );
+        let loads = Arc::new(AtomicU32::new(0));
+        let d = deps(&pipe, local_loader(&root.0, &data.0, Arc::clone(&loads)));
+        let (ports, events, _jobs) = ports();
+        let b = Backend::connect_or_start(&Settings::default(), &d, &ports, 1);
+        assert_eq!(old_indexer_problem(&events), Some(false));
+        server.join().unwrap();
+        assert_eq!(b.mode(), Mode::Local);
+        b.stop();
     }
 
     fn launch_started() -> io::Result<LaunchOutcome> {
