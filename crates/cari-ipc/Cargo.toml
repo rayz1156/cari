@@ -10,6 +10,7 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 
 [target.'cfg(windows)'.dependencies]
+cari-update = { path = "../cari-update" }
 cari-win = { path = "../cari-win" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

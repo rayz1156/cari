@@ -277,6 +277,13 @@ fn checked(
     Ok(handle)
 }
 
+/// The owner and DACL (SDDL) of the folder `path`, which must be a plain
+/// folder (no reparse point) that reaches its own path.
+#[cfg(windows)]
+pub(crate) fn checked_owner_and_dacl(path: &Path) -> io::Result<String> {
+    sys::owner_and_dacl(&open_checked(path)?)
+}
+
 /// Removes everything inside `dir`. Links and junctions are removed
 /// themselves, never followed.
 #[cfg(windows)]

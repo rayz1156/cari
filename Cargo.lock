@@ -283,6 +283,7 @@ name = "cari-ipc"
 version = "0.1.0"
 dependencies = [
  "cari-core",
+ "cari-update",
  "cari-win",
  "postcard",
  "serde",
@@ -305,6 +306,7 @@ name = "cari-shell"
 version = "0.1.0"
 dependencies = [
  "cari-core",
+ "cari-win",
  "windows",
  "windows-core",
 ]

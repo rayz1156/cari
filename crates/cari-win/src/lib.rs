@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 pub mod device;
+pub mod install;
 pub mod secure_dir;
 pub mod session;
 #[cfg(windows)]

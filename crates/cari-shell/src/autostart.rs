@@ -1,0 +1,636 @@
+//! Start with Windows (spec §7.1, §7.11-1): the per-user Task Scheduler
+//! task that starts the installed indexer elevated at logon without a UAC
+//! prompt, the HKCU Run entry that starts the window hidden, and starting
+//! the indexer through that task.
+//!
+//! The task `\Cari\<sid>` runs `"<Program Files>\Cari\cari.exe" --indexer`
+//! with the highest privileges at that user's logon. Its descriptor lets
+//! Administrators and SYSTEM change it and the user only read and run it,
+//! so a running window can start the indexer through it (no UAC) but not
+//! change what it runs. Registering or deleting it needs an elevated
+//! token; reading and running it does not.
+//!
+//! Task Scheduler is COM. Every call runs on a short-lived helper thread of
+//! its own, in the multithreaded apartment, so it never meets the
+//! single-threaded apartment of the window's thread or of the UAC launch
+//! (`OleInitialize`), and that apartment is gone again before a fallback
+//! UAC launch runs on the calling thread.
+
+use std::io;
+use std::path::Path;
+
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+};
+use windows::Win32::System::TaskScheduler::{
+    ITaskService, TASK_CREATE_OR_UPDATE, TASK_ENUM_HIDDEN, TASK_LOGON_INTERACTIVE_TOKEN,
+    TaskScheduler,
+};
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VariantClear};
+use windows::core::{BSTR, PCWSTR};
+
+use crate::elevate::{LaunchOutcome, Launched, launch_indexer_elevated};
+use crate::wide;
+
+/// The Task Scheduler folder that holds one task per user.
+pub const TASK_FOLDER: &str = r"\Cari";
+/// The name of the HKCU Run value.
+pub const RUN_VALUE: &str = "Cari";
+/// The per-user Run key.
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// What the task passes to the installed exe.
+const INDEXER_ARGS: &str = "--indexer";
+
+/// The task of user `sid`: `\Cari\<sid>`.
+pub fn task_path(sid: &str) -> String {
+    format!(r"{TASK_FOLDER}\{sid}")
+}
+
+/// The task's descriptor: full control for Administrators and SYSTEM, read
+/// and run for the user.
+fn task_sddl(sid: &str) -> String {
+    format!("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;{sid})")
+}
+
+/// The definition of the task of user `sid`, which starts `exe --indexer`
+/// with the highest privileges at that user's logon (schema 1.4).
+pub fn task_xml(sid: &str, exe: &Path) -> String {
+    task_xml_with(sid, exe, INDEXER_ARGS)
+}
+
+fn task_xml_with(sid: &str, exe: &Path, args: &str) -> String {
+    let sid = xml_escape(sid);
+    let command = xml_escape(&exe.to_string_lossy());
+    let args = xml_escape(args);
+    format!(
+        r#"<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Cari: pengindeks fail / file indexer</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{sid}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>6</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{command}</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Registers (or replaces) the task of user `sid` to start `exe --indexer`.
+/// Needs an elevated token.
+pub fn register_task(sid: &str, exe: &Path) -> io::Result<()> {
+    register_task_in(TASK_FOLDER, sid, exe, INDEXER_ARGS)
+}
+
+/// Deletes the task of user `sid` (none is fine). `true` when `\Cari` then
+/// holds no task, and the folder was deleted too; `false` when another
+/// user's task remains. Needs an elevated token.
+pub fn delete_task(sid: &str) -> io::Result<bool> {
+    delete_task_in(TASK_FOLDER, sid)
+}
+
+/// Whether the task of user `sid` is registered (and this user may see
+/// it). Any failure counts as not registered.
+pub fn task_registered(sid: &str) -> bool {
+    task_registered_in(TASK_FOLDER, sid)
+}
+
+/// Starts the task of user `sid` now. `Ok(false)` when it is not
+/// registered.
+pub fn run_task(sid: &str) -> io::Result<bool> {
+    run_task_in(TASK_FOLDER, sid)
+}
+
+/// A SID as a token gives it (`S-1-` and digits): nothing else may reach
+/// the task's name, definition or descriptor.
+fn check_sid(sid: &str) -> io::Result<()> {
+    let ok = sid.strip_prefix("S-1-").is_some_and(|rest| {
+        rest.split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a SID: {sid:?}"),
+        ))
+    }
+}
+
+/// `folder` as a name relative to the root folder.
+fn relative(folder: &str) -> BSTR {
+    BSTR::from(folder.trim_start_matches('\\'))
+}
+
+fn register_task_in(folder: &str, sid: &str, exe: &Path, args: &str) -> io::Result<()> {
+    check_sid(sid)?;
+    let xml = task_xml_with(sid, exe, args);
+    let sddl = task_sddl(sid);
+    let (folder, sid) = (folder.to_string(), sid.to_string());
+    with_scheduler(move |svc| {
+        // SAFETY: COM calls on interfaces this thread created; every
+        // argument lives across its call.
+        unsafe {
+            let root = svc.GetFolder(&BSTR::from(r"\"))?;
+            let dir = match root.GetFolder(&BSTR::from(folder.as_str())) {
+                Ok(dir) => dir,
+                Err(e) if is_not_found(&e) => {
+                    root.CreateFolder(&relative(&folder), &VARIANT::default())?
+                }
+                Err(e) => return Err(e),
+            };
+            let sddl = BstrVariant::new(&sddl);
+            dir.RegisterTask(
+                &BSTR::from(sid.as_str()),
+                &BSTR::from(xml.as_str()),
+                TASK_CREATE_OR_UPDATE.0,
+                &VARIANT::default(),
+                &VARIANT::default(),
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &sddl.0,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn delete_task_in(folder: &str, sid: &str) -> io::Result<bool> {
+    check_sid(sid)?;
+    let (folder, sid) = (folder.to_string(), sid.to_string());
+    with_scheduler(move |svc| {
+        // SAFETY: as in register_task_in.
+        unsafe {
+            let root = svc.GetFolder(&BSTR::from(r"\"))?;
+            let dir = match root.GetFolder(&BSTR::from(folder.as_str())) {
+                Ok(dir) => dir,
+                Err(e) if is_not_found(&e) => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            match dir.DeleteTask(&BSTR::from(sid.as_str()), 0) {
+                Ok(()) => {}
+                Err(e) if is_not_found(&e) => {}
+                Err(e) => return Err(e),
+            }
+            let tasks = dir.GetTasks(TASK_ENUM_HIDDEN.0)?.Count()?;
+            let folders = dir.GetFolders(0)?.Count()?;
+            if tasks > 0 || folders > 0 {
+                return Ok(false);
+            }
+            drop(dir);
+            root.DeleteFolder(&relative(&folder), 0)?;
+        }
+        Ok(true)
+    })
+}
+
+fn task_registered_in(folder: &str, sid: &str) -> bool {
+    if check_sid(sid).is_err() {
+        return false;
+    }
+    let (folder, sid) = (folder.to_string(), sid.to_string());
+    with_scheduler(move |svc| {
+        // SAFETY: as in register_task_in.
+        unsafe {
+            svc.GetFolder(&BSTR::from(folder.as_str()))?
+                .GetTask(&BSTR::from(sid.as_str()))?;
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
+fn run_task_in(folder: &str, sid: &str) -> io::Result<bool> {
+    check_sid(sid)?;
+    let (folder, sid) = (folder.to_string(), sid.to_string());
+    with_scheduler(move |svc| {
+        // SAFETY: as in register_task_in.
+        unsafe {
+            let task = match svc
+                .GetFolder(&BSTR::from(folder.as_str()))
+                .and_then(|dir| dir.GetTask(&BSTR::from(sid.as_str())))
+            {
+                Ok(task) => task,
+                Err(e) if is_not_found(&e) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            task.Run(&VARIANT::default())?;
+        }
+        Ok(true)
+    })
+}
+
+/// A missing folder or task (`ERROR_FILE_NOT_FOUND`, `ERROR_PATH_NOT_FOUND`
+/// as HRESULTs).
+fn is_not_found(e: &windows::core::Error) -> bool {
+    matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0003)
+}
+
+/// Runs `f` with a connected Task Scheduler on a helper thread of its own,
+/// in the multithreaded apartment.
+fn with_scheduler<T, F>(f: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&ITaskService) -> windows::core::Result<T> + Send + 'static,
+{
+    let worker = std::thread::Builder::new()
+        .name("cari-tasks".into())
+        .spawn(move || -> io::Result<T> {
+            // Dropped last: every interface below is released before COM
+            // is let go.
+            let _com = Com::init()?;
+            // SAFETY: COM is initialised on this thread; empty VARIANTs
+            // connect to this computer as this user.
+            let svc: ITaskService = unsafe {
+                let svc: ITaskService =
+                    CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+                svc.Connect(
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                )?;
+                svc
+            };
+            Ok(f(&svc)?)
+        })?;
+    worker
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("the Task Scheduler thread panicked")))
+}
+
+/// COM in the multithreaded apartment while it lives. A thread already in
+/// the single-threaded apartment (`RPC_E_CHANGED_MODE`) keeps it, and is
+/// left as it was on drop.
+struct Com(bool);
+
+impl Com {
+    fn init() -> io::Result<Com> {
+        // SAFETY: balanced in Drop on this thread when it succeeded.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            return Ok(Com(false));
+        }
+        hr.ok()?;
+        Ok(Com(true))
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: CoInitializeEx succeeded on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// A `VT_BSTR` VARIANT, cleared on drop.
+struct BstrVariant(VARIANT);
+
+impl BstrVariant {
+    fn new(text: &str) -> BstrVariant {
+        let mut v = VARIANT::default();
+        // SAFETY: a zeroed VARIANT is VT_EMPTY; writing the tag and the
+        // matching field makes a valid VT_BSTR that VariantClear frees.
+        unsafe {
+            let inner = &mut *v.Anonymous.Anonymous;
+            inner.vt = VT_BSTR;
+            inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(text));
+        }
+        BstrVariant(v)
+    }
+}
+
+impl Drop for BstrVariant {
+    fn drop(&mut self) {
+        // SAFETY: a valid VARIANT that owns its BSTR.
+        let _ = unsafe { VariantClear(&mut self.0) };
+    }
+}
+
+/// The Run entry's command: `"<exe>" --hidden`.
+pub fn run_command(exe: &Path) -> String {
+    format!("\"{}\" --hidden", exe.display())
+}
+
+/// Sets the HKCU Run value `Cari` to [`run_command`] of `exe`.
+pub fn set_run_entry(exe: &Path) -> io::Result<()> {
+    set_run_entry_named(RUN_VALUE, exe)
+}
+
+/// Removes the HKCU Run value `Cari`; one that is not there is fine.
+pub fn remove_run_entry() -> io::Result<()> {
+    remove_run_entry_named(RUN_VALUE)
+}
+
+/// The HKCU Run value `Cari`, when set.
+pub fn run_entry() -> Option<String> {
+    run_entry_named(RUN_VALUE)
+}
+
+fn set_run_entry_named(name: &str, exe: &Path) -> io::Result<()> {
+    let key = wide(RUN_KEY);
+    let name = wide(name);
+    let data = wide(&run_command(exe));
+    // SAFETY: the strings are NUL-terminated; `data` holds `cbdata` bytes
+    // (its NUL included, as REG_SZ wants).
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * 2) as u32,
+        )
+    }
+    .ok()?;
+    Ok(())
+}
+
+fn remove_run_entry_named(name: &str) -> io::Result<()> {
+    let key = wide(RUN_KEY);
+    let name = wide(name);
+    // SAFETY: the strings are NUL-terminated.
+    let status = unsafe {
+        RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+        )
+    };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status.0 as i32))
+    }
+}
+
+fn run_entry_named(name: &str) -> Option<String> {
+    let key = wide(RUN_KEY);
+    let name = wide(name);
+    let mut buf = vec![0u16; 1024];
+    for _ in 0..2 {
+        let mut bytes = (buf.len() * 2) as u32;
+        // SAFETY: the strings are NUL-terminated; `buf` holds `bytes` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(key.as_ptr()),
+                PCWSTR(name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            let len = (bytes as usize / 2).min(buf.len());
+            let text = &buf[..len];
+            let end = text.iter().position(|&c| c == 0).unwrap_or(len);
+            return Some(String::from_utf16_lossy(&text[..end]));
+        }
+        // ERROR_MORE_DATA: `bytes` is the size needed; try that once.
+        if status.0 != 234 {
+            return None;
+        }
+        buf.resize((bytes as usize).div_ceil(2) + 1, 0);
+    }
+    None
+}
+
+/// Starts the indexer: through the task when it is registered for the
+/// current user (no UAC), else with [`launch_indexer_elevated`] (UAC). A
+/// task start is not tracked (`Launched::untracked`).
+pub fn launch_indexer() -> io::Result<LaunchOutcome> {
+    launch_with(
+        &|| run_task(&cari_win::current_user_sid()?),
+        &launch_indexer_elevated,
+    )
+}
+
+/// [`launch_indexer`] with the task start and the UAC launch passed in. A
+/// task that cannot be read or started falls back to UAC too.
+fn launch_with(
+    task: &dyn Fn() -> io::Result<bool>,
+    runas: &dyn Fn() -> io::Result<LaunchOutcome>,
+) -> io::Result<LaunchOutcome> {
+    match task() {
+        Ok(true) => Ok(LaunchOutcome::Started(Launched::untracked())),
+        Ok(false) | Err(_) => runas(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    const SID: &str = "S-1-5-21-1-2-3-1001";
+
+    #[test]
+    fn task_xml_has_logon_trigger_highest_and_exe() {
+        let exe = Path::new(r"C:\Program Files\Cari\cari.exe");
+        let xml = task_xml(SID, exe);
+        for part in [
+            r#"<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">"#,
+            "<Description>Cari: pengindeks fail / file indexer</Description>",
+            "<LogonTrigger>",
+            "<UserId>S-1-5-21-1-2-3-1001</UserId>",
+            "<LogonType>InteractiveToken</LogonType>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<Priority>6</Priority>",
+            "<AllowHardTerminate>true</AllowHardTerminate>",
+            r"<Command>C:\Program Files\Cari\cari.exe</Command>",
+            "<Arguments>--indexer</Arguments>",
+        ] {
+            assert!(xml.contains(part), "missing {part}\n{xml}");
+        }
+        // The trigger and the principal both name the user.
+        assert_eq!(
+            xml.matches("<UserId>S-1-5-21-1-2-3-1001</UserId>").count(),
+            2
+        );
+
+        let odd = task_xml(SID, Path::new(r"C:\A&B <x>\cari.exe"));
+        assert!(
+            odd.contains(r"<Command>C:\A&amp;B &lt;x&gt;\cari.exe</Command>"),
+            "{odd}"
+        );
+        assert!(!odd.contains("A&B"));
+    }
+
+    #[test]
+    fn task_names_and_descriptor() {
+        assert_eq!(task_path(SID), r"\Cari\S-1-5-21-1-2-3-1001");
+        assert_eq!(
+            task_sddl(SID),
+            "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;S-1-5-21-1-2-3-1001)"
+        );
+        assert_eq!(
+            run_command(Path::new(r"C:\Program Files\Cari\cari.exe")),
+            r#""C:\Program Files\Cari\cari.exe" --hidden"#
+        );
+    }
+
+    #[test]
+    fn only_sids_reach_the_task() {
+        assert!(check_sid(SID).is_ok());
+        assert!(check_sid("S-1-5-18").is_ok());
+        for bad in [
+            "",
+            "S-1-",
+            "S-1-5-",
+            "S-1-5-18)(A;;FA;;;WD",
+            r"..\x",
+            "S-1-5-1a",
+        ] {
+            assert!(check_sid(bad).is_err(), "{bad:?}");
+            assert!(!task_registered(bad));
+            assert!(run_task(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn run_entry_roundtrip() {
+        let name = format!("CariTest-{}", std::process::id());
+        /// Removes the test value however the test ends.
+        struct Cleanup<'a>(&'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = remove_run_entry_named(self.0);
+            }
+        }
+        let _cleanup = Cleanup(&name);
+        let exe = PathBuf::from(r"C:\Program Files\Cari\cari.exe");
+        assert_eq!(run_entry_named(&name), None);
+        set_run_entry_named(&name, &exe).unwrap();
+        assert_eq!(run_entry_named(&name), Some(run_command(&exe)));
+        // Set again: replaced, not added.
+        let other = PathBuf::from(r"D:\Elsewhere\cari.exe");
+        set_run_entry_named(&name, &other).unwrap();
+        assert_eq!(run_entry_named(&name), Some(run_command(&other)));
+        remove_run_entry_named(&name).unwrap();
+        assert_eq!(run_entry_named(&name), None);
+        // Removing what is not there is fine.
+        remove_run_entry_named(&name).unwrap();
+    }
+
+    #[test]
+    fn unregistered_task_is_not_run() {
+        let sid = "S-1-5-21-1-2-3-999";
+        assert!(!run_task(sid).unwrap());
+        assert!(!task_registered(sid));
+        // A folder that does not exist either.
+        let folder = format!(r"\CariTest\{}", std::process::id());
+        assert!(!run_task_in(&folder, sid).unwrap());
+        assert!(!task_registered_in(&folder, sid));
+    }
+
+    #[test]
+    fn launch_prefers_the_task() {
+        let runas_calls = Cell::new(0);
+        let runas = || {
+            runas_calls.set(runas_calls.get() + 1);
+            Ok(LaunchOutcome::Refused)
+        };
+        let started = launch_with(&|| Ok(true), &runas).unwrap();
+        assert!(matches!(started, LaunchOutcome::Started(ref p) if p.pid().is_none()));
+        assert_eq!(runas_calls.get(), 0);
+
+        let r = launch_with(&|| Ok(false), &runas).unwrap();
+        assert!(matches!(r, LaunchOutcome::Refused));
+        assert_eq!(runas_calls.get(), 1);
+
+        // A task that cannot be read falls back to UAC too.
+        let r = launch_with(&|| Err(io::Error::other("no scheduler")), &runas).unwrap();
+        assert!(matches!(r, LaunchOutcome::Refused));
+        assert_eq!(runas_calls.get(), 2);
+    }
+
+    #[test]
+    fn scheduler_calls_work_from_a_single_threaded_apartment() {
+        // The window's thread and the UAC launch use OLE; a task query from
+        // there must neither fail nor leave that apartment changed.
+        let _ole = crate::Ole::init().unwrap();
+        assert!(!run_task("S-1-5-21-1-2-3-999").unwrap());
+        drop(_ole);
+        let _ole = crate::Ole::init().unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs an elevated terminal"]
+    fn register_run_delete_roundtrip() {
+        let sid = cari_win::current_user_sid().unwrap();
+        let folder = format!(r"\CariTest\{}", std::process::id());
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        register_task_in(&folder, &sid, cmd, "/c exit 0").unwrap();
+        let outcome = (|| -> io::Result<()> {
+            assert!(task_registered_in(&folder, &sid));
+            assert!(run_task_in(&folder, &sid)?);
+            Ok(())
+        })();
+        let emptied = delete_task_in(&folder, &sid);
+        // The parent test folder goes too when nothing else is in it.
+        let _ = with_scheduler(|svc| unsafe {
+            svc.GetFolder(&BSTR::from(r"\"))?
+                .DeleteFolder(&BSTR::from("CariTest"), 0)
+        });
+        outcome.unwrap();
+        assert!(emptied.unwrap());
+        assert!(!task_registered_in(&folder, &sid));
+        let gone = with_scheduler(move |svc| {
+            unsafe { svc.GetFolder(&BSTR::from(folder.as_str())) }.map(|_| ())
+        })
+        .is_err();
+        assert!(gone, "the test folder is still there");
+    }
+}
