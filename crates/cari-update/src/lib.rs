@@ -3,6 +3,8 @@
 //! that puts them together. Only [`swap`] and [`UpdateState`] write to the
 //! disk, and the network is reached only through [`Fetch`].
 
+#[cfg(windows)]
+mod http;
 mod release;
 mod state;
 #[cfg(windows)]
@@ -15,6 +17,8 @@ mod version;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+#[cfg(windows)]
+pub use http::{USER_AGENT, WinHttp, read_capped, split_https_url};
 pub use release::{MAX_EXE, Release, parse_latest};
 pub use state::{CHECK_EVERY_S, RETRY_AFTER_FAIL_S, UpdateState};
 #[cfg(windows)]
