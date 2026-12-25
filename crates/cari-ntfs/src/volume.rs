@@ -12,8 +12,8 @@ use std::ptr::{NonNull, null, null_mut};
 
 use cari_core::model::{FsKind, Meta, RawEntry, VolumeInfo};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, GENERIC_READ, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_FOUND,
+    GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
     GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, OpenFileById, ReadFile,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_GET_NTFS_VOLUME_DATA, MFT_ENUM_DATA_V0, NTFS_VOLUME_DATA_BUFFER,
 };
@@ -515,6 +515,23 @@ impl NtfsVolume {
     /// The raw volume handle, for the journal control codes.
     pub(crate) fn handle(&self) -> &Handle {
         &self.volume
+    }
+
+    /// Cancels I/O pending on the volume handle from any thread, such as a
+    /// `journal::read(.., wait = true)` blocked until a change: that read
+    /// then fails with `ERROR_OPERATION_ABORTED`. A read that starts after
+    /// this call is not affected, so a stopper repeats it until the reader
+    /// has seen its stop flag. `Ok` also when nothing was pending.
+    pub fn cancel_io(&self) -> io::Result<()> {
+        // SAFETY: the handle is open; a null OVERLAPPED cancels every
+        // request this process has pending on it.
+        if unsafe { CancelIoEx(self.volume.0, null()) } == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// The device path the volume handle was opened on.

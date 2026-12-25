@@ -183,6 +183,57 @@ pub fn load_all_in(
     load_each(data_dir, &volumes, cari_win::is_elevated(), force_rescan)
 }
 
+/// Loads the one volume indexed under `root` (as [`LoadedVolume::index`]
+/// records it), with index files in `data_dir`: the mounted volume with
+/// that root, fast when this process is elevated, or else the folder `root`
+/// walked as a volume, as for [`ROOTS_ENV`] (always so when that variable
+/// is set). Used for a volume plugged in while running, and to rebuild one
+/// whose journal broke (`force_rescan`).
+pub fn load_root_in(
+    data_dir: &Path,
+    root: &str,
+    force_rescan: bool,
+) -> Result<LoadedVolume, LoadError> {
+    if std::env::var_os(ROOTS_ENV).is_none()
+        && let Some(desc) = mounted(root)
+    {
+        return load_volume_in(&desc, data_dir, cari_win::is_elevated(), force_rescan);
+    }
+    let desc = folder_desc(Path::new(root))?;
+    load_volume_in(&desc, data_dir, false, force_rescan)
+}
+
+/// The mounted volume indexed under `root`, if any.
+fn mounted(root: &str) -> Option<VolumeDesc> {
+    list_volumes()
+        .ok()?
+        .into_iter()
+        .find(|d| volume_root(d).eq_ignore_ascii_case(root))
+}
+
+/// The roots volumes are indexed under: those of the mounted volumes, or
+/// the folders in [`ROOTS_ENV`] when it is set (never the real volumes
+/// then).
+pub fn mounted_roots() -> io::Result<Vec<String>> {
+    if let Some(env) = std::env::var_os(ROOTS_ENV) {
+        return roots_from(&env)
+            .iter()
+            .map(|r| folder_desc(r).map(|d| volume_root(&d)))
+            .collect();
+    }
+    Ok(list_volumes()?.iter().map(volume_root).collect())
+}
+
+/// What to pass to `NtfsVolume::open` for the volume indexed under `root`:
+/// the root itself for a drive letter, else the volume's GUID path (a
+/// folder mount point cannot be opened as a volume).
+pub fn ntfs_open_root(root: &str) -> String {
+    if is_drive_root(root) {
+        return root.to_string();
+    }
+    mounted(root).map_or_else(|| root.to_string(), |d| d.guid_path)
+}
+
 /// [`load_all`] with index files in `data_dir`, for `roots` walked as if
 /// each were a volume (see [`ROOTS_ENV`]).
 pub fn load_roots_in(

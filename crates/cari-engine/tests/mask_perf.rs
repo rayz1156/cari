@@ -89,6 +89,8 @@ fn mask_recompute_on_2m_entries() {
         live: false,
         warnings: Vec::new(),
         generation: 1,
+        id: 1,
+        dirty: Default::default(),
     };
     let mut worst = 0u128;
     for generation in 1..=5 {

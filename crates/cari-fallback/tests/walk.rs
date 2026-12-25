@@ -245,3 +245,34 @@ fn missing_root_yields_only_the_root() {
     assert_eq!(raws.len(), 1);
     assert!(raws[0].is_dir);
 }
+
+#[test]
+fn list_dir_lists_one_level_with_metadata() {
+    let t = Temp::new();
+    t.dir(r"sub\dalam");
+    t.file(r"sub\dalam\jauh.txt", "x");
+    let f = t.file("atas.txt", "12345");
+    let listing = cari_fallback::list_dir(&t.0).expect("list");
+    let mut names: Vec<&str> = listing.iter().map(|r| r.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["atas.txt", "sub"]);
+    let file = listing.iter().find(|r| r.name == "atas.txt").unwrap();
+    let meta = fs::metadata(&f).unwrap();
+    use std::os::windows::fs::MetadataExt;
+    assert_eq!(file.size, 5);
+    assert!(!file.is_dir);
+    assert_eq!(file.mtime, meta.last_write_time() as i64);
+    assert_eq!(file.attrs, meta.file_attributes());
+    let sub = listing.iter().find(|r| r.name == "sub").unwrap();
+    assert!(sub.is_dir);
+    assert_eq!(sub.size, 0);
+    assert!(listing.iter().all(|r| r.frn == 0 && r.parent_frn == 0));
+}
+
+#[test]
+fn list_dir_of_empty_and_missing_dirs() {
+    let t = Temp::new();
+    let empty = t.dir("kosong");
+    assert!(cari_fallback::list_dir(&empty).expect("list").is_empty());
+    assert!(cari_fallback::list_dir(&t.0.join("tiada")).is_err());
+}

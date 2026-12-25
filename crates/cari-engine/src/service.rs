@@ -2,9 +2,13 @@
 //! command line: the loaded volumes, searches with per-client privacy
 //! masks, paging of results, and status.
 //!
-//! **Volumes.** The set of volumes is fixed until [`Service::set_volumes`]
-//! replaces it (reindex, hotplug). Each volume sits behind its own
-//! `RwLock`. Every change to an index — live updates (Task 6), compaction,
+//! **Volumes.** The set of volumes changes only through
+//! [`Service::set_volumes`] (reindex), [`Service::add_volume`] and
+//! [`Service::remove_volume`] (hotplug); each change makes a new set, and a
+//! set already handed out stays as it was. Each volume sits behind its own
+//! `RwLock` and has an [`Volume::id`] that no other volume of the service
+//! ever has, so a live thread can tell its volume from one loaded later at
+//! the same root. Every change to an index — live updates (Task 6), compaction,
 //! anything else — goes through [`Service::modify`], which gives the volume
 //! a new generation before releasing the write lock, so no search sees a
 //! changed index with an old generation. Generations are unique across the
@@ -32,7 +36,7 @@
 //! something to show, the client searches again.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Instant, SystemTime};
@@ -68,6 +72,11 @@ pub struct Volume {
     pub warnings: Vec<String>,
     /// Changes whenever the index does; see the module notes.
     pub generation: u64,
+    /// Unique in the service, never reused.
+    pub id: u64,
+    /// Changed since it was last saved. Writers set it under the write
+    /// lock; the saver clears it under a read lock while it writes the file.
+    pub dirty: AtomicBool,
 }
 
 /// One client connection, numbered by the pipe server (or the UI's local
@@ -77,7 +86,7 @@ pub struct Volume {
 pub struct ConnId(pub u64);
 
 /// The volumes, as one set.
-type VolumeSet = Arc<[RwLock<Volume>]>;
+type VolumeSet = Arc<[Arc<RwLock<Volume>>]>;
 
 /// A connection's latest search, for paging.
 struct Kept {
@@ -100,6 +109,7 @@ pub struct Service {
     /// Latest search per (client SID uppercased, connection).
     kept: Mutex<HashMap<(String, ConnId), Kept>>,
     generations: AtomicU64,
+    ids: AtomicU64,
     /// [`PAGE_BYTES`]; smaller in tests.
     page_bytes: usize,
 }
@@ -225,6 +235,7 @@ impl Service {
             masks,
             kept: Mutex::new(HashMap::new()),
             generations: AtomicU64::new(0),
+            ids: AtomicU64::new(0),
             page_bytes,
         };
         svc.set_volumes(volumes);
@@ -234,29 +245,64 @@ impl Service {
     /// The current set of volumes, to read. Change an index only through
     /// [`Service::modify`]. A later [`Service::set_volumes`] does not change
     /// a set already returned.
-    pub fn volumes(&self) -> Arc<[RwLock<Volume>]> {
+    pub fn volumes(&self) -> Arc<[Arc<RwLock<Volume>>]> {
         Arc::clone(&read(&self.volumes))
     }
 
-    /// Replaces every volume (reindex, hotplug). Kept results and masks of
-    /// the old set are forgotten.
-    pub fn set_volumes(&self, v: Vec<LoadedVolume>) {
-        let set: Vec<RwLock<Volume>> = v
-            .into_iter()
-            .map(|l| {
-                RwLock::new(Volume {
-                    index: l.index,
-                    mode: l.mode,
-                    stale: l.stale,
-                    live: false,
-                    warnings: l.warnings,
-                    generation: self.next_generation(),
-                })
-            })
-            .collect();
-        *self.volumes.write().unwrap_or_else(PoisonError::into_inner) = Arc::from(set);
+    /// The folder holding the index files.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn volume(&self, l: LoadedVolume) -> Arc<RwLock<Volume>> {
+        Arc::new(RwLock::new(Volume {
+            index: l.index,
+            mode: l.mode,
+            stale: l.stale,
+            live: false,
+            warnings: l.warnings,
+            generation: self.next_generation(),
+            id: self.ids.fetch_add(1, Ordering::Relaxed) + 1,
+            dirty: AtomicBool::new(false),
+        }))
+    }
+
+    /// Replaces the set with `edit` applied to the current one. Kept
+    /// results and masks of the old set are forgotten (masks are filed by
+    /// position in the set).
+    fn edit_set<R>(&self, edit: impl FnOnce(&mut Vec<Arc<RwLock<Volume>>>) -> R) -> R {
+        let mut current = self.volumes.write().unwrap_or_else(PoisonError::into_inner);
+        let mut set: Vec<Arc<RwLock<Volume>>> = current.iter().cloned().collect();
+        let r = edit(&mut set);
+        *current = Arc::from(set);
+        drop(current);
         self.masks.clear();
         lock(&self.kept).clear();
+        r
+    }
+
+    /// Replaces every volume (reindex).
+    pub fn set_volumes(&self, v: Vec<LoadedVolume>) {
+        let fresh: Vec<_> = v.into_iter().map(|l| self.volume(l)).collect();
+        self.edit_set(|set| *set = fresh);
+    }
+
+    /// Adds a volume (plugged in) and returns its [`Volume::id`].
+    pub fn add_volume(&self, v: LoadedVolume) -> u64 {
+        let vol = self.volume(v);
+        let id = read(&vol).id;
+        self.edit_set(|set| set.push(vol));
+        id
+    }
+
+    /// Removes the volume with [`Volume::id`] `id` (unplugged). Returns
+    /// whether there was one.
+    pub fn remove_volume(&self, id: u64) -> bool {
+        self.edit_set(|set| {
+            let before = set.len();
+            set.retain(|v| read(v).id != id);
+            set.len() != before
+        })
     }
 
     /// A generation no volume has had.
@@ -351,7 +397,7 @@ impl Service {
         } else {
             self.prepare(client_sid, &set)
         };
-        let guards: Vec<RwLockReadGuard<Volume>> = set.iter().map(read).collect();
+        let guards: Vec<RwLockReadGuard<Volume>> = set.iter().map(|v| read(v)).collect();
         let masks = (!req.show_all).then(|| self.masks_of(client_sid, &guards, &paths));
         let hidden: Vec<Option<&FixedBitSet>> = match &masks {
             Some(m) => m.iter().map(|m| Some(&*m.bits)).collect(),
@@ -445,7 +491,7 @@ impl Service {
         } else {
             self.prepare(client_sid, &set)
         };
-        let guards: Vec<RwLockReadGuard<Volume>> = set.iter().map(read).collect();
+        let guards: Vec<RwLockReadGuard<Volume>> = set.iter().map(|v| read(v)).collect();
         let masks = (!show_all).then(|| self.masks_of(client_sid, &guards, &paths));
         let rows_of = Rows {
             guards: &guards,

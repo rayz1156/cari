@@ -18,7 +18,11 @@ use std::sync::{Mutex, PoisonError};
 
 use cari_core::model::RawEntry;
 use rayon::Scope;
-use windows_sys::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
+pub mod watch;
+
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, FindClose,
     FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
@@ -88,6 +92,65 @@ pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The entries directly inside `dir`, not recursive: names, attributes,
+/// sizes and times as [`walk`] gives them, with `frn` and `parent_frn` left
+/// 0 for the caller to fill.
+pub fn list_dir(dir: &Path) -> io::Result<Vec<RawEntry>> {
+    let path = verbatim(dir)?;
+    let (mut find, mut data) = match Find::first(&path) {
+        Ok(found) => found,
+        // An empty drive root has no `.` entries, so nothing matches.
+        Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    loop {
+        let wide = file_name(&data);
+        if !is_dot(wide) {
+            out.push(raw_entry(&data, String::from_utf16_lossy(wide), 0, 0));
+        }
+        match find.next(&mut data) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) => return Ok(out),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The name in `data`, without its terminating NUL.
+fn file_name(data: &WIN32_FIND_DATAW) -> &[u16] {
+    let len = data.cFileName.iter().position(|&c| c == 0);
+    &data.cFileName[..len.unwrap_or(data.cFileName.len())]
+}
+
+/// `.` or `..`.
+fn is_dot(wide: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    wide == [DOT] || wide == [DOT, DOT]
+}
+
+/// The entry `data` describes, named `name`.
+fn raw_entry(data: &WIN32_FIND_DATAW, name: String, frn: u64, parent_frn: u64) -> RawEntry {
+    let attrs = data.dwFileAttributes;
+    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+    RawEntry {
+        frn,
+        parent_frn,
+        name,
+        is_dir,
+        size: if is_dir {
+            0
+        } else {
+            u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow)
+        },
+        mtime: ticks(data.ftLastWriteTime),
+        ctime: ticks(data.ftCreationTime),
+        attrs,
+    }
+}
+
 /// A directory waiting to be listed.
 struct Dir {
     frn: u64,
@@ -133,10 +196,8 @@ impl Walker {
         data: &WIN32_FIND_DATAW,
         batch: &mut Vec<RawEntry>,
     ) {
-        let len = data.cFileName.iter().position(|&c| c == 0);
-        let wide = &data.cFileName[..len.unwrap_or(data.cFileName.len())];
-        const DOT: u16 = b'.' as u16;
-        if wide == [DOT] || wide == [DOT, DOT] {
+        let wide = file_name(data);
+        if is_dot(wide) {
             return;
         }
         let name = String::from_utf16_lossy(wide);
@@ -151,22 +212,8 @@ impl Walker {
         };
 
         let attrs = data.dwFileAttributes;
-        let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
         let frn = self.next_frn.fetch_add(1, Ordering::Relaxed);
-        batch.push(RawEntry {
-            frn,
-            parent_frn: dir.frn,
-            name,
-            is_dir,
-            size: if is_dir {
-                0
-            } else {
-                u64::from(data.nFileSizeHigh) << 32 | u64::from(data.nFileSizeLow)
-            },
-            mtime: ticks(data.ftLastWriteTime),
-            ctime: ticks(data.ftCreationTime),
-            attrs,
-        });
+        batch.push(raw_entry(data, name, frn, dir.frn));
 
         // For a reparse point, dwReserved0 is its tag.
         if should_descend(attrs, data.dwReserved0) {
