@@ -29,6 +29,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cari_core::VolumeIndex;
 use cari_core::model::{FsKind, Meta, RawEntry, UsnState, VolumeInfo};
@@ -79,6 +80,41 @@ pub enum LoadError {
     Scan(String),
     #[error("the volume root cannot be read: {0}")]
     RootUnreadable(io::Error),
+    /// Given up on request ([`load_root_with`]'s `cancel`).
+    #[error("cancelled")]
+    Cancelled,
+}
+
+/// How a load may be stopped and whether it saves what it built.
+#[derive(Clone, Copy)]
+struct Ctl<'a> {
+    /// Set: stop as soon as possible, save nothing, return
+    /// [`LoadError::Cancelled`].
+    cancel: &'a AtomicBool,
+    /// Write the index file (a live rescan saves after its swap instead).
+    save: bool,
+}
+
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+impl Ctl<'_> {
+    const PLAIN: Ctl<'static> = Ctl {
+        cancel: &NEVER,
+        save: true,
+    };
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Saves `ix` unless told not to; `None` when not saved or saved.
+    fn save(&self, ix: &VolumeIndex, path: &Path) -> Option<io::Error> {
+        if self.save && !self.cancelled() {
+            persist::save(ix, path).err()
+        } else {
+            None
+        }
+    }
 }
 
 /// What the fast path needs from an NTFS volume. Implemented by
@@ -194,13 +230,27 @@ pub fn load_root_in(
     root: &str,
     force_rescan: bool,
 ) -> Result<LoadedVolume, LoadError> {
+    load_root_with(data_dir, root, force_rescan, &NEVER, true)
+}
+
+/// [`load_root_in`] that gives up with [`LoadError::Cancelled`] (and saves
+/// nothing) once `cancel` is set, and writes the index file only when
+/// `save` (a live rescan saves after swapping the result in).
+pub fn load_root_with(
+    data_dir: &Path,
+    root: &str,
+    force_rescan: bool,
+    cancel: &AtomicBool,
+    save: bool,
+) -> Result<LoadedVolume, LoadError> {
+    let ctl = Ctl { cancel, save };
     if std::env::var_os(ROOTS_ENV).is_none()
         && let Some(desc) = mounted(root)
     {
-        return load_volume_in(&desc, data_dir, cari_win::is_elevated(), force_rescan);
+        return load_volume_ctl(&desc, data_dir, cari_win::is_elevated(), force_rescan, ctl);
     }
     let desc = folder_desc(Path::new(root))?;
-    load_volume_in(&desc, data_dir, false, force_rescan)
+    load_volume_ctl(&desc, data_dir, false, force_rescan, ctl)
 }
 
 /// The mounted volume indexed under `root`, if any.
@@ -316,12 +366,24 @@ fn load_volume_in(
     elevated: bool,
     force_rescan: bool,
 ) -> Result<LoadedVolume, LoadError> {
+    load_volume_ctl(desc, data_dir, elevated, force_rescan, Ctl::PLAIN)
+}
+
+fn load_volume_ctl(
+    desc: &VolumeDesc,
+    data_dir: &Path,
+    elevated: bool,
+    force_rescan: bool,
+    ctl: Ctl,
+) -> Result<LoadedVolume, LoadError> {
     let open =
         |root: &str| -> io::Result<Box<dyn VolumeSource>> { Ok(Box::new(NtfsVolume::open(root)?)) };
-    load_volume_with(desc, data_dir, elevated, force_rescan, &open, &walk_root)
+    let walk = |root: &Path| walk_root(root, ctl.cancel);
+    load_volume_with_ctl(desc, data_dir, elevated, force_rescan, &open, &walk, ctl)
 }
 
 /// [`load_volume_in`] with the volume opener and the walker passed in.
+#[cfg(test)]
 fn load_volume_with(
     desc: &VolumeDesc,
     data_dir: &Path,
@@ -329,6 +391,26 @@ fn load_volume_with(
     force_rescan: bool,
     open: &dyn Fn(&str) -> io::Result<Box<dyn VolumeSource>>,
     walk: &dyn Fn(&Path) -> io::Result<Vec<RawEntry>>,
+) -> Result<LoadedVolume, LoadError> {
+    load_volume_with_ctl(
+        desc,
+        data_dir,
+        elevated,
+        force_rescan,
+        open,
+        walk,
+        Ctl::PLAIN,
+    )
+}
+
+fn load_volume_with_ctl(
+    desc: &VolumeDesc,
+    data_dir: &Path,
+    elevated: bool,
+    force_rescan: bool,
+    open: &dyn Fn(&str) -> io::Result<Box<dyn VolumeSource>>,
+    walk: &dyn Fn(&Path) -> io::Result<Vec<RawEntry>>,
+    ctl: Ctl,
 ) -> Result<LoadedVolume, LoadError> {
     let path = paths::index_path_in(data_dir, desc.serial);
     let root = volume_root(desc);
@@ -345,7 +427,7 @@ fn load_volume_with(
             Ok(vol) => {
                 let mut info = vol.info();
                 info.root = root;
-                return load_fast_with(vol.as_ref(), info, &path, force_rescan);
+                return load_fast_ctl(vol.as_ref(), info, &path, force_rescan, ctl);
             }
             // Locked, or access refused: the walk still works.
             Err(e) => warnings.push(format!("fast mode unavailable ({e}); folders walked")),
@@ -353,7 +435,7 @@ fn load_volume_with(
     }
     let info = walk_info(desc);
     let walk_from = PathBuf::from(&info.root);
-    let mut loaded = load_slow_with(info, &path, force_rescan, &|| walk(&walk_from))?;
+    let mut loaded = load_slow_ctl(info, &path, force_rescan, &|| walk(&walk_from), ctl)?;
     warnings.append(&mut loaded.warnings);
     loaded.warnings = warnings;
     Ok(loaded)
@@ -362,8 +444,8 @@ fn load_volume_with(
 /// `cari_fallback::walk`, but an error when the root itself cannot be
 /// listed (the walk then returns the root alone, as it does for an empty
 /// volume).
-fn walk_root(root: &Path) -> io::Result<Vec<RawEntry>> {
-    let entries = cari_fallback::walk(root, &[]);
+fn walk_root(root: &Path, cancel: &AtomicBool) -> io::Result<Vec<RawEntry>> {
+    let entries = cari_fallback::walk_cancellable(root, &[], cancel);
     if entries.len() > 1 {
         return Ok(entries);
     }
@@ -380,22 +462,32 @@ fn is_drive_root(root: &str) -> bool {
 
 /// Fast path: catch up a saved index, or rescan. `info` is what the index
 /// records about the volume (its root may differ from `src.info()`).
+#[cfg(test)]
 fn load_fast_with(
     src: &dyn VolumeSource,
     info: VolumeInfo,
     path: &Path,
     force_rescan: bool,
 ) -> Result<LoadedVolume, LoadError> {
+    load_fast_ctl(src, info, path, force_rescan, Ctl::PLAIN)
+}
+
+fn load_fast_ctl(
+    src: &dyn VolumeSource,
+    info: VolumeInfo,
+    path: &Path,
+    force_rescan: bool,
+    ctl: Ctl,
+) -> Result<LoadedVolume, LoadError> {
     if !force_rescan
         && let Ok(mut ix) = persist::load(path)
         && ix.info() == &info
         && let Ok(save) = catch_up(src, &mut ix)
     {
-        let save_error = if save {
-            persist::save(&ix, path).err()
-        } else {
-            None
-        };
+        if ctl.cancelled() {
+            return Err(LoadError::Cancelled);
+        }
+        let save_error = if save { ctl.save(&ix, path) } else { None };
         return Ok(LoadedVolume {
             index: ix,
             mode: Mode::Fast,
@@ -404,7 +496,7 @@ fn load_fast_with(
             warnings: Vec::new(),
         });
     }
-    rescan(src, info, path)
+    rescan(src, info, path, ctl)
 }
 
 /// Applies the journal records written since `ix.usn` and moves `ix.usn`
@@ -455,6 +547,7 @@ fn rescan(
     src: &dyn VolumeSource,
     info: VolumeInfo,
     path: &Path,
+    ctl: Ctl,
 ) -> Result<LoadedVolume, LoadError> {
     let mut warnings = Vec::new();
     let usn = match src.journal() {
@@ -474,9 +567,12 @@ fn rescan(
             raws
         }
     };
+    if ctl.cancelled() {
+        return Err(LoadError::Cancelled);
+    }
     let mut ix = VolumeIndex::build(info, raws);
     ix.usn = usn;
-    let save_error = persist::save(&ix, path).err();
+    let save_error = ctl.save(&ix, path);
     Ok(LoadedVolume {
         index: ix,
         mode: Mode::Fast,
@@ -502,11 +598,22 @@ fn fill_meta(src: &dyn VolumeSource, raws: &mut [RawEntry]) {
 
 /// Slow path: the saved index as it is, or a fresh walk. `walk` returns an
 /// error when the root cannot be listed.
+#[cfg(test)]
 fn load_slow_with(
     info: VolumeInfo,
     path: &Path,
     force_rescan: bool,
     walk: &dyn Fn() -> io::Result<Vec<RawEntry>>,
+) -> Result<LoadedVolume, LoadError> {
+    load_slow_ctl(info, path, force_rescan, walk, Ctl::PLAIN)
+}
+
+fn load_slow_ctl(
+    info: VolumeInfo,
+    path: &Path,
+    force_rescan: bool,
+    walk: &dyn Fn() -> io::Result<Vec<RawEntry>>,
+    ctl: Ctl,
 ) -> Result<LoadedVolume, LoadError> {
     // The file is named after the serial; the root must match too, or its
     // paths would point at another drive letter.
@@ -523,7 +630,11 @@ fn load_slow_with(
     if !force_rescan && let Some(ix) = saved {
         return Ok(stale(ix, Vec::new()));
     }
-    let raws = match walk() {
+    let walked = walk();
+    if ctl.cancelled() {
+        return Err(LoadError::Cancelled);
+    }
+    let raws = match walked {
         Ok(raws) => raws,
         // Never replace a good index with an empty one.
         Err(e) => {
@@ -534,7 +645,7 @@ fn load_slow_with(
         }
     };
     let ix = VolumeIndex::build(info, raws);
-    let save_error = persist::save(&ix, path).err();
+    let save_error = ctl.save(&ix, path);
     Ok(LoadedVolume {
         index: ix,
         mode: Mode::Slow,
@@ -1065,6 +1176,41 @@ mod tests {
         assert_eq!(v.mode, Mode::Slow);
         assert!(v.stale);
         assert!(searchable(&v.index, 40));
+    }
+
+    #[test]
+    fn cancelled_walk_saves_nothing_and_is_an_error() {
+        let t = Temp::new("slow-cancel");
+        let cancel = AtomicBool::new(false);
+        let ctl = Ctl {
+            cancel: &cancel,
+            save: true,
+        };
+        let r = load_slow_ctl(
+            walked_info(),
+            &t.index(),
+            true,
+            &|| {
+                cancel.store(true, Ordering::Relaxed);
+                Ok(walked())
+            },
+            ctl,
+        );
+        assert!(matches!(r, Err(LoadError::Cancelled)), "{:?}", r.err());
+        assert!(!t.index().exists());
+    }
+
+    #[test]
+    fn a_load_told_not_to_save_writes_no_file() {
+        let t = Temp::new("slow-nosave");
+        let ctl = Ctl {
+            cancel: &NEVER,
+            save: false,
+        };
+        let v = load_slow_ctl(walked_info(), &t.index(), true, &|| Ok(walked()), ctl).unwrap();
+        assert!(searchable(&v.index, 2));
+        assert!(v.save_error.is_none());
+        assert!(!t.index().exists());
     }
 
     #[test]

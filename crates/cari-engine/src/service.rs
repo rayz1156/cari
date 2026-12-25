@@ -200,6 +200,19 @@ impl Rows<'_> {
     }
 }
 
+/// Gives a new index room to grow by an eighth (at least [`HEADROOM_MIN`]
+/// entries) while nobody holds it: growing past its capacity under the
+/// write lock would copy every entry there (a quarter second at 2 million).
+fn reserve_headroom(ix: &mut VolumeIndex) {
+    let want = (ix.slots() as usize / 8).max(HEADROOM_MIN);
+    if ix.spare_capacity() < want {
+        ix.reserve(want);
+    }
+}
+
+/// Least room [`reserve_headroom`] leaves.
+const HEADROOM_MIN: usize = 4_096;
+
 fn masked(bits: &FixedBitSet, idx: u32) -> bool {
     idx as usize >= bits.len() || bits.contains(idx as usize)
 }
@@ -254,7 +267,8 @@ impl Service {
         &self.data_dir
     }
 
-    fn volume(&self, l: LoadedVolume) -> Arc<RwLock<Volume>> {
+    fn volume(&self, mut l: LoadedVolume) -> Arc<RwLock<Volume>> {
+        reserve_headroom(&mut l.index);
         Arc::new(RwLock::new(Volume {
             index: l.index,
             mode: l.mode,
@@ -293,6 +307,39 @@ impl Service {
         let id = read(&vol).id;
         self.edit_set(|set| set.push(vol));
         id
+    }
+
+    /// Replaces the index of the volume with [`Volume::id`] `id` by `l` (a
+    /// rescan or walk finished in the background), keeping its id and live
+    /// flag. The volume is put in a new set, so kept results (which point
+    /// into the old index) and masks are forgotten; the client searches
+    /// again. The new index is marked [`Volume::dirty`]: it is not saved
+    /// yet. Returns whether there was such a volume.
+    pub fn swap_index(&self, id: u64, mut l: LoadedVolume) -> bool {
+        reserve_headroom(&mut l.index);
+        let generation = self.next_generation();
+        self.edit_set(|set| {
+            let Some(pos) = set.iter().position(|v| read(v).id == id) else {
+                return false;
+            };
+            let live = read(&set[pos]).live;
+            set[pos] = Arc::new(RwLock::new(Volume {
+                index: l.index,
+                mode: l.mode,
+                stale: l.stale,
+                live,
+                warnings: l.warnings,
+                generation,
+                id,
+                dirty: AtomicBool::new(true),
+            }));
+            true
+        })
+    }
+
+    /// Whether `set` is still the current set of volumes.
+    fn is_current_set(&self, set: &VolumeSet) -> bool {
+        Arc::ptr_eq(set, &read(&self.volumes))
     }
 
     /// Removes the volume with [`Volume::id`] `id` (unplugged). Returns
@@ -437,8 +484,10 @@ impl Service {
         drop(guards);
 
         let mut kept = lock(&self.kept);
-        // A newer search may have started while this one ran.
-        if cancel.load(Ordering::Relaxed) {
+        // A newer search may have started while this one ran; or the set
+        // changed (its kept results were cleared after the change, so ours
+        // would point into a set already replaced).
+        if cancel.load(Ordering::Relaxed) || !self.is_current_set(&set) {
             return gone();
         }
         kept.insert(
@@ -1038,6 +1087,47 @@ mod tests {
         assert_eq!(error(f.svc.page(SID, C, 1, 10, 10)).0, 1);
         let r = found(search(&f.svc, SID, &req(2, "fail", 10)));
         assert_eq!((r.total, names(&r.rows)), (1, vec!["fail-lain.txt"]));
+    }
+
+    #[test]
+    fn swap_index_forgets_kept_results_and_keeps_the_id() {
+        let f = fixture("swap", hundreds);
+        let first = found(search(&f.svc, SID, &req(1, "fail", 10)));
+        assert_eq!(first.total, 250);
+        let id = f.svc.volumes()[0].read().unwrap().id;
+        let other = Temp::new("swap-other");
+        touch(&other.0, r"lain\fail-lain.txt");
+        let data = Temp::new("swap-other-data");
+        let (mut vols, errors) = load_roots_in(&data.0, std::slice::from_ref(&other.0), false);
+        assert!(errors.is_empty());
+        assert!(f.svc.swap_index(id, vols.remove(0)));
+        assert_eq!(error(f.svc.page(SID, C, 1, 10, 10)), (1, String::new()));
+        {
+            let set = f.svc.volumes();
+            let v = set[0].read().unwrap();
+            assert_eq!(v.id, id);
+            assert!(
+                v.dirty.load(Ordering::Relaxed),
+                "the swapped index is unsaved"
+            );
+        }
+        let r = found(search(&f.svc, SID, &req(2, "fail", 10)));
+        assert_eq!((r.total, names(&r.rows)), (1, vec!["fail-lain.txt"]));
+        assert!(!f.svc.swap_index(id + 99, {
+            let (mut v, _) = load_roots_in(&data.0, std::slice::from_ref(&other.0), false);
+            v.remove(0)
+        }));
+    }
+
+    #[test]
+    fn a_search_that_raced_a_set_change_keeps_nothing() {
+        let f = fixture("race", hundreds);
+        let set = f.svc.volumes();
+        // The set changes after the search took it.
+        let id = set[0].read().unwrap().id;
+        f.svc.remove_volume(id);
+        assert!(!f.svc.is_current_set(&set));
+        assert!(f.svc.is_current_set(&f.svc.volumes()));
     }
 
     #[test]

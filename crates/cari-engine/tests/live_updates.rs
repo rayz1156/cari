@@ -333,7 +333,10 @@ fn fast_live_sees_create_within_1s() {
     let _ = std::fs::remove_file(&file);
     let stop = Instant::now();
     live.stop();
-    println!("found after {took:?}; stop took {:?}", stop.elapsed());
+    let stopped = stop.elapsed();
+    println!("found after {took:?}; stop took {stopped:?}");
     let took = took.expect("never found");
     assert!(took < Duration::from_secs(1), "found after {took:?}");
+    // The blocked journal read is cancelled; the save included.
+    assert!(stopped < Duration::from_secs(2), "stop took {stopped:?}");
 }

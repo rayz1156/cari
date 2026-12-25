@@ -48,9 +48,6 @@ pub fn refresh_dir(
     listing: Vec<RawEntry>,
     walk_new_dir: &mut dyn FnMut(&Path) -> Vec<RawEntry>,
 ) -> RefreshStats {
-    let mut stats = RefreshStats::default();
-    let dir_frn = ix.entry(dir_slot).frn;
-    let dir_path = PathBuf::from(ix.full_path(dir_slot));
     // One pass: the directory's children, and the largest frn in use
     // (deleted slots included, so a frn is never reused).
     let mut children: HashMap<String, u32> = HashMap::new();
@@ -63,6 +60,24 @@ pub fn refresh_dir(
         }
     }
     let mut next_frn = max_frn + 1;
+    refresh_dir_with(ix, dir_slot, children, &mut next_frn, listing, walk_new_dir)
+}
+
+/// [`refresh_dir`] without its passes over the whole index: `children`
+/// are the directory's live children by lowercase name, and `next_frn` is
+/// above every frn the index has held (it moves past the frns given out).
+/// Costs time in the size of the directory and its new subtrees only.
+pub fn refresh_dir_with(
+    ix: &mut VolumeIndex,
+    dir_slot: u32,
+    mut children: HashMap<String, u32>,
+    next_frn: &mut u64,
+    listing: Vec<RawEntry>,
+    walk_new_dir: &mut dyn FnMut(&Path) -> Vec<RawEntry>,
+) -> RefreshStats {
+    let mut stats = RefreshStats::default();
+    let dir_frn = ix.entry(dir_slot).frn;
+    let dir_path = PathBuf::from(ix.full_path(dir_slot));
 
     let mut seen = std::collections::HashSet::new();
     for raw in listing {
@@ -74,7 +89,7 @@ pub fn refresh_dir(
         }
         match children.remove(&key) {
             None => {
-                stats.added += insert(ix, raw, dir_frn, &dir_path, &mut next_frn, walk_new_dir);
+                stats.added += insert(ix, raw, dir_frn, &dir_path, next_frn, walk_new_dir);
             }
             Some(slot) => {
                 let e = *ix.entry(slot);
@@ -93,7 +108,7 @@ pub fn refresh_dir(
                         });
                     } else {
                         stats.added +=
-                            insert(ix, raw, dir_frn, &dir_path, &mut next_frn, walk_new_dir) - 1;
+                            insert(ix, raw, dir_frn, &dir_path, next_frn, walk_new_dir) - 1;
                     }
                     stats.updated += 1;
                 } else if e.size != raw.size

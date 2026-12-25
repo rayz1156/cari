@@ -13,42 +13,62 @@
 //!   does not parse) means a full rescan in the background: the old index
 //!   stays searchable and the new one is swapped in when ready (spec §7.2
 //!   "pulih sendiri"). To stop, the manager cancels the blocked read
-//!   (`CancelIoEx` on the volume handle) until the thread notices.
+//!   (`CancelIoEx` on the volume handle) until the thread notices. A volume
+//!   that has no journal even after a rescan is marked stale and left as it
+//!   is (results may be out of date; the status says so).
 //! - **Slow volumes** (walked folders; FAT drives, or no elevation): a
 //!   recursive `ReadDirectoryChangesW` on the root collects the parent
-//!   folders of the changed paths. After [`LiveConfig::debounce`] without
-//!   new events (or at most four debounce periods after the first), each
-//!   folder is found in the index by its names from the root, listed again
-//!   with `list_dir`, and patched with [`refresh_dir`]. A lost-changes
-//!   overflow, or a burst of more than [`MAX_DIRS`] folders, means a full
-//!   walk in the background, then a swap. A volume loaded `stale` (its
-//!   saved index, unchecked) gets that walk at once.
+//!   folders of the changed paths (changes inside the data folder, where
+//!   the index files are written, are ignored). After
+//!   [`LiveConfig::debounce`] without new events (or at most four debounce
+//!   periods after the first), the folders are refreshed in rounds of at
+//!   most [`MAX_DIRS`]: one pass over the index (under its read lock) finds
+//!   them by their names from the root, a second collects their children;
+//!   then each is listed again with `list_dir`, its new subfolders walked,
+//!   all outside the lock, and patched with [`refresh_dir_with`] under the
+//!   write lock, which then costs time in the size of that folder only. A
+//!   lost-changes overflow means a full walk in the background, then a swap
+//!   (a walk already running is cancelled and started again). A volume
+//!   loaded `stale` (its saved index, unchecked) gets that walk at once.
 //!
 //! The manager also polls the mounted volumes every
-//! [`LiveConfig::poll_volumes`] (the hotplug ruling: polling, not device
-//! notifications). A new root is loaded in the background and added; a
-//! root that is gone is saved, removed from the service and its thread
-//! stopped. Every [`LiveConfig::save_every`], and on [`Live::stop`], each
-//! volume changed since its last save is written with `persist::save`.
+//! [`LiveConfig::poll_volumes`] (the hotplug ruling). A new root is loaded
+//! in the background and added; a root that is gone is saved, removed from
+//! the service and its thread stopped. Every [`LiveConfig::save_every`], and
+//! on [`Live::stop`], each volume changed since its last save is written.
+//!
+//! **Removable drives.** Every handle a volume thread holds (the volume
+//! handle, or the watched root folder) is registered for device
+//! notifications. When Windows asks to remove the drive, the thread is
+//! stopped and its handles closed before the request is answered, so
+//! "Safely Remove Hardware" works while Cari runs; if the removal is
+//! cancelled the thread starts again, and once it is done the volume is
+//! removed from the service.
 //!
 //! **Writes.** Every index change goes through [`Service::modify`], so the
-//! volume gets a new generation before its write lock is released. The live
-//! index is never compacted. A thread is tied to one volume by
-//! [`Volume::id`]: a volume replaced by a reindex gets a new thread, and
-//! the old one ends when it finds its volume gone.
+//! volume gets a new generation before its write lock is released; a
+//! finished rescan or walk replaces the volume through
+//! [`Service::swap_index`], which also forgets kept results that point into
+//! the old index. The live index is never compacted. A thread is tied to
+//! one volume by [`Volume::id`]: a volume replaced by a reindex gets a new
+//! thread, and the old one ends when it finds its volume gone.
 //!
-//! **Saving** holds the volume's read lock while the file is written:
-//! searches go on, live writes to that volume wait. A volume a thread
-//! changed is marked [`Volume::dirty`]; the saver clears the mark under the
-//! same read lock, so no change can slip between the file and the mark.
+//! **Saving** takes a copy of the index under its read lock (and clears
+//! [`Volume::dirty`] there, so no change slips between the copy and the
+//! mark); compressing and writing the file happen after the lock is
+//! released, so live writes do not wait for the disk. A failed write marks
+//! the volume dirty again. Live saves are made one at a time, so a file is
+//! never overwritten by an older copy. Background rescans and walks save
+//! nothing themselves: they are saved after they are swapped in, and a
+//! rescan whose result will not be used is cancelled.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use cari_core::VolumeIndex;
@@ -56,29 +76,39 @@ use cari_core::model::{Meta, RawEntry, UsnState, flags};
 use cari_core::persist;
 use cari_fallback::watch::{DirWatcher, Watch};
 use cari_ntfs::journal::{self, UsnError};
-use cari_ntfs::usn::{PendingRenames, UsnRecord, apply_usn};
+use cari_ntfs::usn::{FILE_DELETE, PendingRenames, UsnRecord, apply_usn};
 use cari_ntfs::volume::NtfsVolume;
+pub use cari_win::device::DeviceEvent;
 use rayon::prelude::*;
 
-use crate::load::{LoadError, LoadedVolume, Mode, load_root_in, mounted_roots, ntfs_open_root};
+use crate::load::{LoadError, LoadedVolume, Mode, load_root_with, mounted_roots, ntfs_open_root};
 use crate::paths;
-use crate::refresh::refresh_dir;
+use crate::refresh::refresh_dir_with;
 use crate::service::{Service, Volume};
 
 /// Most journal records applied under one write lock.
 pub const BATCH: usize = 4_096;
-/// More changed folders than this in one debounce window: walk everything.
+/// Most changed folders refreshed after one pass over the index.
 pub const MAX_DIRS: usize = 256;
 /// How often the manager and the slow threads look at the stop flag.
 const TICK: Duration = Duration::from_millis(50);
-/// How long [`Live::stop`] waits for the volume threads.
+/// How long stopping one volume's thread may take.
 const STOP_WAIT: Duration = Duration::from_millis(1_500);
+/// How long [`Live::stop`] may wait for the threads, all together.
+const STOP_TOTAL: Duration = Duration::from_millis(2_000);
+/// How long a removal request waits for the volume's handles to close.
+const ACK_WAIT: Duration = Duration::from_secs(5);
 /// Read errors in a row before a fast thread gives up for a while.
 const MAX_READ_ERRORS: u32 = 5;
-const FILE_DELETE: u32 = 0x200;
 
 /// Lists the roots volumes are indexed under (tests inject one).
 pub type VolumesFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+/// Called with a device event from a system thread.
+pub type DeviceCallback = Box<dyn Fn(DeviceEvent) + Send + Sync>;
+/// Registers `callback` for the device behind a raw handle; the returned
+/// value unregisters on drop (`None`: could not register). Tests inject a
+/// fake.
+pub type RegisterFn = Arc<dyn Fn(isize, DeviceCallback) -> Option<Box<dyn Send>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct LiveConfig {
@@ -90,6 +120,8 @@ pub struct LiveConfig {
     pub debounce: Duration,
     /// Replaces `load::mounted_roots` for the volume poll (tests).
     pub volumes_fn: Option<VolumesFn>,
+    /// Replaces `cari_win::device::watch_device_handle` (tests).
+    pub register: Option<RegisterFn>,
 }
 
 impl Default for LiveConfig {
@@ -99,6 +131,7 @@ impl Default for LiveConfig {
             poll_volumes: Duration::from_secs(5),
             debounce: Duration::from_millis(200),
             volumes_fn: None,
+            register: None,
         }
     }
 }
@@ -113,6 +146,22 @@ struct Shared {
     svc: Arc<Service>,
     cfg: LiveConfig,
     stop: AtomicBool,
+    /// When [`Live::stop`] must be done waiting for threads.
+    deadline: Mutex<Option<Instant>>,
+    /// The manager thread, woken by device events.
+    manager: Mutex<Option<Thread>>,
+    saver: Arc<Saver>,
+}
+
+impl Shared {
+    /// When waiting for `wait` more must end: never past the stop deadline.
+    fn wait_until(&self, wait: Duration) -> Instant {
+        let own = Instant::now() + wait;
+        match *lock(&self.deadline) {
+            Some(d) => own.min(d),
+            None => own,
+        }
+    }
 }
 
 impl Live {
@@ -120,10 +169,14 @@ impl Live {
     /// volumes are already watched when this returns, so a change made
     /// after it is seen.
     pub fn start(svc: Arc<Service>, cfg: LiveConfig) -> Live {
+        let saver = Arc::new(Saver::new(svc.data_dir()));
         let shared = Arc::new(Shared {
             svc,
             cfg,
             stop: AtomicBool::new(false),
+            deadline: Mutex::new(None),
+            manager: Mutex::new(None),
+            saver,
         });
         let mut manager = Manager::new(Arc::clone(&shared));
         manager.ensure_threads();
@@ -133,16 +186,21 @@ impl Live {
             .name("cari-live".into())
             .spawn(move || manager.run())
             .ok();
+        if let Some(m) = &manager {
+            *lock(&shared.manager) = Some(m.thread().clone());
+        }
         Live { shared, manager }
     }
 
-    /// Stops every thread and saves the volumes changed since their last
-    /// save; returns once they are saved.
+    /// Stops every thread (waiting at most two seconds for them all) and
+    /// saves the volumes changed since their last save; returns once they
+    /// are saved.
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
+        *lock(&self.shared.deadline) = Some(Instant::now() + STOP_TOTAL);
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(m) = self.manager.take() {
             m.thread().unpark();
@@ -159,6 +217,10 @@ impl Drop for Live {
 
 fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Comparison form of a root: lowercase, ending in `\`.
@@ -191,21 +253,72 @@ fn modify_id<R>(svc: &Service, id: u64, f: impl FnOnce(&mut Volume) -> R) -> Opt
     None
 }
 
-/// Writes every volume changed since its last save.
-fn save_dirty(svc: &Service) {
-    for v in svc.volumes().iter() {
-        save_volume(svc.data_dir(), &read(v));
-    }
+/// Drops `value` (a device registration) on a thread of its own: a
+/// registration must not be dropped while its callback waits for us.
+fn drop_later(value: Box<dyn Send>) {
+    let _ = thread::Builder::new()
+        .name("cari-live-unregister".into())
+        .spawn(move || drop(value));
 }
 
-fn save_volume(data_dir: &Path, v: &Volume) {
-    // Under the read lock no writer runs, so the file holds every change
-    // the cleared mark stood for.
-    if v.dirty.swap(false, Ordering::Relaxed) {
-        let path = paths::index_path_in(data_dir, v.index.info().serial);
-        if persist::save(&v.index, &path).is_err() {
-            v.dirty.store(true, Ordering::Relaxed);
+// -------------------------------------------------------------------- saving
+
+/// Writes index files, one at a time.
+struct Saver {
+    data_dir: PathBuf,
+    /// Held from the copy to the end of the write, so the copies reach the
+    /// file in the order they were taken.
+    lock: Mutex<()>,
+}
+
+/// Writes an index to a file (`persist::save`; tests inject failures).
+type WriteFn<'a> = &'a dyn Fn(&VolumeIndex, &Path) -> io::Result<()>;
+
+impl Saver {
+    fn new(data_dir: &Path) -> Saver {
+        Saver {
+            data_dir: data_dir.to_path_buf(),
+            lock: Mutex::new(()),
         }
+    }
+
+    /// Writes every volume changed since its last save.
+    fn save_dirty(&self, svc: &Service) {
+        for v in svc.volumes().iter() {
+            self.save(v);
+        }
+    }
+
+    /// Writes the volume with id `id` if it changed since its last save.
+    fn save_id(&self, svc: &Service, id: u64) {
+        if let Some(v) = svc.volumes().iter().find(|v| read(v).id == id) {
+            self.save(v);
+        }
+    }
+
+    fn save(&self, vol: &RwLock<Volume>) {
+        self.save_with(vol, &|ix, path| persist::save(ix, path));
+    }
+
+    /// Copies the index under the read lock, then writes the copy with
+    /// `write` after releasing it. Returns whether a file was written.
+    fn save_with(&self, vol: &RwLock<Volume>, write: WriteFn) -> bool {
+        let _one_at_a_time = lock(&self.lock);
+        let copy = {
+            let v = read(vol);
+            // Under the read lock no writer runs, so the copy holds every
+            // change the cleared mark stood for.
+            if !v.dirty.swap(false, Ordering::Relaxed) {
+                return false;
+            }
+            v.index.clone()
+        };
+        let path = paths::index_path_in(&self.data_dir, copy.info().serial);
+        let written = write(&copy, &path).is_ok();
+        if !written {
+            read(vol).dirty.store(true, Ordering::Relaxed);
+        }
+        written
     }
 }
 
@@ -227,10 +340,47 @@ struct VolThread {
     handle: JoinHandle<End>,
     /// The fast thread's journal, to cancel its blocked read.
     journal: Option<Arc<dyn Journal>>,
+    /// The device notification on the thread's handle.
+    registration: Option<Box<dyn Send>>,
 }
 
-/// A load started by the volume poll.
-type Loading = Receiver<Result<LoadedVolume, LoadError>>;
+/// A background job (rescan, walk or load); cancelled when dropped.
+struct Job {
+    rx: Receiver<Result<LoadedVolume, LoadError>>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Work for a [`Job`]: gives up once its flag is set.
+type Work = Arc<dyn Fn(&AtomicBool) -> Result<LoadedVolume, LoadError> + Send + Sync>;
+
+impl Job {
+    /// Runs `work` on its own thread. A job that cannot start reports
+    /// failure (`Disconnected`).
+    fn start(name: &str, work: &Work) -> Job {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let work = Arc::clone(work);
+        let _ = thread::Builder::new().name(name.into()).spawn(move || {
+            let _ = tx.send(work(&flag));
+        });
+        Job { rx, cancel }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A device event for the manager; `ack` is answered once the volume's
+/// handles are closed.
+struct DevEvent {
+    id: u64,
+    event: DeviceEvent,
+    ack: Option<Sender<()>>,
+}
 
 struct Manager {
     shared: Arc<Shared>,
@@ -238,10 +388,17 @@ struct Manager {
     /// Volumes without a thread on purpose: never again (`None`) or not
     /// before a time.
     resting: HashMap<u64, Option<Instant>>,
+    /// Volumes whose drive is being removed, with their registration,
+    /// kept until the removal is cancelled or done.
+    held: HashMap<u64, Option<Box<dyn Send>>>,
     /// Loads in flight, by root key.
-    loading: HashMap<String, Loading>,
+    loading: HashMap<String, Job>,
     /// Roots whose load failed; tried again once they leave the list.
     failed: HashSet<String>,
+    /// The roots of the last poll (`None` before the first).
+    listed: Option<HashSet<String>>,
+    events: Receiver<DevEvent>,
+    events_tx: Sender<DevEvent>,
     next_poll: Instant,
     next_save: Instant,
 }
@@ -259,12 +416,17 @@ impl Manager {
         let now = Instant::now();
         let next_poll = now + shared.cfg.poll_volumes;
         let next_save = now + shared.cfg.save_every;
+        let (events_tx, events) = mpsc::channel();
         Manager {
             shared,
             threads: HashMap::new(),
             resting: HashMap::new(),
+            held: HashMap::new(),
             loading: HashMap::new(),
             failed: HashSet::new(),
+            listed: None,
+            events,
+            events_tx,
             next_poll,
             next_save,
         }
@@ -276,6 +438,7 @@ impl Manager {
 
     fn run(mut self) {
         while !self.shared.stop.load(Ordering::Relaxed) {
+            self.device_events();
             self.collect_loads();
             self.ensure_threads();
             let now = Instant::now();
@@ -284,7 +447,7 @@ impl Manager {
                 self.next_poll = Instant::now() + self.shared.cfg.poll_volumes;
             }
             if now >= self.next_save {
-                save_dirty(self.svc());
+                self.shared.saver.save_dirty(self.svc());
                 self.next_save = Instant::now() + self.shared.cfg.save_every;
             }
             thread::park_timeout(TICK);
@@ -321,6 +484,11 @@ impl Manager {
             .collect();
         self.stop_threads(&gone);
         self.resting.retain(|id, _| ids.contains(id));
+        for (_, reg) in self.held.extract_if(|id, _| !ids.contains(id)) {
+            if let Some(r) = reg {
+                drop_later(r);
+            }
+        }
 
         let ended: Vec<u64> = self
             .threads
@@ -332,24 +500,66 @@ impl Manager {
             let Some(t) = self.threads.remove(&id) else {
                 continue;
             };
-            let retry = Some(Instant::now() + self.shared.cfg.poll_volumes);
-            let rest = match t.handle.join() {
-                Ok(End::GiveUp) => None,
-                _ => retry,
-            };
-            self.resting.insert(id, rest);
+            if let Some(r) = t.registration {
+                drop_later(r);
+            }
+            let end = t.handle.join().unwrap_or(End::Retry);
+            self.rest_after(id, end);
         }
 
         for p in present {
-            let waiting = match self.resting.get(&p.id) {
-                Some(None) => true,
-                Some(Some(at)) => Instant::now() < *at,
-                None => false,
-            };
+            let waiting = self.held.contains_key(&p.id)
+                || match self.resting.get(&p.id) {
+                    Some(None) => true,
+                    Some(Some(at)) => Instant::now() < *at,
+                    None => false,
+                };
             if !self.threads.contains_key(&p.id) && !waiting {
                 self.resting.remove(&p.id);
                 self.start_thread(p);
             }
+        }
+    }
+
+    /// Records what to do with volume `id` after its thread ended with
+    /// `end`. A volume that cannot be kept live is marked stale: its
+    /// results may be out of date.
+    fn rest_after(&mut self, id: u64, end: End) {
+        let rest = match end {
+            End::GiveUp => {
+                modify_id(self.svc(), id, |v| v.stale = true);
+                None
+            }
+            _ => Some(Instant::now() + self.shared.cfg.poll_volumes),
+        };
+        self.resting.insert(id, rest);
+    }
+
+    /// Registers for removal of the device behind `handle`, for volume `id`.
+    fn register(&self, id: u64, handle: isize) -> Option<Box<dyn Send>> {
+        let tx = self.events_tx.clone();
+        let shared = Arc::clone(&self.shared);
+        let callback: DeviceCallback = Box::new(move |event| {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            let wait = event == DeviceEvent::QueryRemove;
+            let ack = wait.then_some(ack_tx);
+            if tx.send(DevEvent { id, event, ack }).is_err() {
+                return;
+            }
+            if let Some(t) = lock(&shared.manager).as_ref() {
+                t.unpark();
+            }
+            if wait {
+                // Answered once the handles are closed (or the manager is
+                // gone: the sender is dropped).
+                let _ = ack_rx.recv_timeout(ACK_WAIT);
+            }
+        });
+        match &self.shared.cfg.register {
+            Some(f) => f(handle, callback),
+            None => cari_win::device::watch_device_handle(handle, callback)
+                .ok()
+                .map(|r| Box::new(r) as Box<dyn Send>),
         }
     }
 
@@ -360,23 +570,26 @@ impl Manager {
             id: p.id,
             root: p.root.clone(),
             stop: Arc::clone(&stop),
+            saver: Arc::clone(&self.shared.saver),
         };
-        let rescan = rescan_fn(self.svc(), &p.root);
+        let rescan = rescan_work(self.svc(), &p.root);
         let retry = Some(Instant::now() + self.shared.cfg.poll_volumes);
-        let (handle, journal) = match p.mode {
+        let (handle, journal, registration) = match p.mode {
             Mode::Fast => {
-                let journal: Arc<dyn Journal> = match NtfsVolume::open(&ntfs_open_root(&p.root)) {
-                    Ok(v) => Arc::new(v),
+                let vol = match NtfsVolume::open(&ntfs_open_root(&p.root)) {
+                    Ok(v) => v,
                     Err(_) => {
                         self.resting.insert(p.id, retry);
                         return;
                     }
                 };
+                let registration = self.register(p.id, vol.raw_handle());
+                let journal: Arc<dyn Journal> = Arc::new(vol);
                 let src = Arc::clone(&journal);
                 let spawned = thread::Builder::new()
                     .name("cari-live-usn".into())
                     .spawn(move || ctx.finish(run_fast(&ctx, src, rescan)));
-                (spawned, Some(journal))
+                (spawned, Some(journal), registration)
             }
             Mode::Slow => {
                 let watcher = match DirWatcher::open(Path::new(&p.root)) {
@@ -386,12 +599,13 @@ impl Manager {
                         return;
                     }
                 };
+                let registration = self.register(p.id, watcher.raw_handle());
                 let debounce = self.shared.cfg.debounce;
                 let stale = p.stale;
                 let spawned = thread::Builder::new()
                     .name("cari-live-dir".into())
                     .spawn(move || ctx.finish(run_slow(&ctx, watcher, debounce, rescan, stale)));
-                (spawned, None)
+                (spawned, None, registration)
             }
         };
         match handle {
@@ -403,28 +617,38 @@ impl Manager {
                         stop,
                         handle,
                         journal,
+                        registration,
                     },
                 );
             }
             Err(_) => {
+                if let Some(r) = registration {
+                    drop_later(r);
+                }
                 self.resting.insert(p.id, retry);
             }
         }
     }
 
     /// Stops the threads of `ids` and waits (a bounded time) for them.
-    fn stop_threads(&mut self, ids: &[u64]) {
-        let stopping: Vec<VolThread> = ids
+    /// Their registrations are returned, for the caller to drop (later).
+    fn stop_threads(&mut self, ids: &[u64]) -> Vec<(u64, Box<dyn Send>)> {
+        let mut stopping: Vec<(u64, VolThread)> = ids
             .iter()
-            .filter_map(|id| self.threads.remove(id))
+            .filter_map(|&id| self.threads.remove(&id).map(|t| (id, t)))
             .collect();
-        for t in &stopping {
+        let registrations = stopping
+            .iter_mut()
+            .filter_map(|(id, t)| t.registration.take().map(|r| (*id, r)))
+            .collect();
+        for (_, t) in &stopping {
             t.stop.store(true, Ordering::Relaxed);
         }
-        let deadline = Instant::now() + STOP_WAIT;
+        let deadline = self.shared.wait_until(STOP_WAIT);
         loop {
             let running: Vec<&VolThread> = stopping
                 .iter()
+                .map(|(_, t)| t)
                 .filter(|t| !t.handle.is_finished())
                 .collect();
             if running.is_empty() || Instant::now() >= deadline {
@@ -438,11 +662,59 @@ impl Manager {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        for t in stopping {
+        for (_, t) in stopping {
             // One still blocked is left to end on its own.
             if t.handle.is_finished() {
                 let _ = t.handle.join();
             }
+        }
+        registrations
+    }
+
+    /// Stops the thread of volume `id`, drops its registration later, saves
+    /// and removes the volume from the service.
+    fn remove(&mut self, id: u64) {
+        for (_, r) in self.stop_threads(&[id]) {
+            drop_later(r);
+        }
+        if let Some(Some(r)) = self.held.remove(&id) {
+            drop_later(r);
+        }
+        self.shared.saver.save_id(self.svc(), id);
+        self.svc().remove_volume(id);
+        self.resting.remove(&id);
+    }
+
+    /// Acts on the removal events of the drives.
+    fn device_events(&mut self) {
+        while let Ok(e) = self.events.try_recv() {
+            self.device_event(e);
+        }
+    }
+
+    fn device_event(&mut self, e: DevEvent) {
+        match e.event {
+            DeviceEvent::QueryRemove => {
+                // Close the handles before Windows goes on: the thread's
+                // own, and the manager's copy of the journal.
+                let reg = self.stop_threads(&[e.id]).pop().map(|(_, r)| r);
+                let reg = match self.held.remove(&e.id) {
+                    Some(Some(old)) => Some(old),
+                    _ => reg,
+                };
+                self.held.insert(e.id, reg);
+                modify_id(self.svc(), e.id, |v| v.live = false);
+            }
+            DeviceEvent::RemoveCancelled => {
+                // Its thread starts again (with a new registration).
+                if let Some(Some(r)) = self.held.remove(&e.id) {
+                    drop_later(r);
+                }
+            }
+            DeviceEvent::RemoveComplete => self.remove(e.id),
+        }
+        if let Some(ack) = e.ack {
+            let _ = ack.send(());
         }
     }
 
@@ -460,48 +732,42 @@ impl Manager {
             roots.into_iter().map(|r| (root_key(&r), r)).collect();
         for p in self.present() {
             if !listed.contains_key(&root_key(&p.root)) {
-                self.stop_threads(&[p.id]);
-                let svc = Arc::clone(&self.shared.svc);
-                if let Some(v) = svc.volumes().iter().find(|v| read(v).id == p.id) {
-                    save_volume(svc.data_dir(), &read(v));
-                }
-                svc.remove_volume(p.id);
-                self.resting.remove(&p.id);
+                self.remove(p.id);
             }
         }
         self.failed.retain(|k| listed.contains_key(k));
+        // A load of a root that left meanwhile is cancelled.
+        self.loading.retain(|k, _| listed.contains_key(k));
+        self.listed = Some(listed.keys().cloned().collect());
         let known: HashSet<String> = self.present().iter().map(|p| root_key(&p.root)).collect();
         for (key, root) in listed {
             if known.contains(&key) || self.loading.contains_key(&key) || self.failed.contains(&key)
             {
                 continue;
             }
-            let (tx, rx) = mpsc::channel();
             let data_dir = self.svc().data_dir().to_path_buf();
-            let spawned = thread::Builder::new()
-                .name("cari-live-load".into())
-                .spawn(move || {
-                    let _ = tx.send(load_root_in(&data_dir, &root, false));
-                });
-            if spawned.is_ok() {
-                self.loading.insert(key, rx);
-            }
+            let work: Work =
+                Arc::new(move |cancel| load_root_with(&data_dir, &root, false, cancel, true));
+            self.loading
+                .insert(key, Job::start("cari-live-load", &work));
         }
     }
 
-    /// Adds the volumes whose load finished.
+    /// Adds the volumes whose load finished, if their root is still listed.
     fn collect_loads(&mut self) {
         let keys: Vec<String> = self.loading.keys().cloned().collect();
         for key in keys {
-            let result = match self.loading.get(&key).map(Receiver::try_recv) {
+            let result = match self.loading.get(&key).map(|j| j.rx.try_recv()) {
                 Some(Err(TryRecvError::Empty)) | None => continue,
                 Some(r) => r,
             };
             self.loading.remove(&key);
+            let still_listed = self.listed.as_ref().is_none_or(|l| l.contains(&key));
             match result {
-                Ok(Ok(v)) => {
+                Ok(Ok(v)) if still_listed => {
                     self.svc().add_volume(v);
                 }
+                Ok(Ok(_)) => {}
                 _ => {
                     self.failed.insert(key);
                 }
@@ -512,19 +778,26 @@ impl Manager {
 
 impl Drop for Manager {
     fn drop(&mut self) {
+        self.loading.clear();
         let ids: Vec<u64> = self.threads.keys().copied().collect();
-        self.stop_threads(&ids);
-        save_dirty(self.svc());
+        for (_, r) in self.stop_threads(&ids) {
+            drop_later(r);
+        }
+        for (_, r) in self.held.drain() {
+            if let Some(r) = r {
+                drop_later(r);
+            }
+        }
+        self.shared.saver.save_dirty(self.svc());
     }
 }
 
-/// A full rebuild of the volume at `root`, saved, for a swap.
-type Rescan = Arc<dyn Fn() -> Result<LoadedVolume, LoadError> + Send + Sync>;
-
-fn rescan_fn(svc: &Service, root: &str) -> Rescan {
+/// A full rebuild of the volume at `root`, not saved (it is saved once
+/// swapped in).
+fn rescan_work(svc: &Service, root: &str) -> Work {
     let data_dir = svc.data_dir().to_path_buf();
     let root = root.to_string();
-    Arc::new(move || load_root_in(&data_dir, &root, true))
+    Arc::new(move |cancel| load_root_with(&data_dir, &root, true, cancel, false))
 }
 
 // ------------------------------------------------------------ volume threads
@@ -535,6 +808,7 @@ struct VolCtx {
     id: u64,
     root: String,
     stop: Arc<AtomicBool>,
+    saver: Arc<Saver>,
 }
 
 impl VolCtx {
@@ -567,44 +841,36 @@ impl VolCtx {
         end
     }
 
-    /// Runs `rescan` on its own thread, so a stop request is not held up
-    /// by it, and swaps the result in. The old index stays searchable
-    /// meanwhile.
-    fn rescan_and_swap(&self, rescan: &Rescan) -> Swap {
-        let (tx, rx) = mpsc::channel();
-        let job = Arc::clone(rescan);
-        let spawned = thread::Builder::new()
-            .name("cari-live-rescan".into())
-            .spawn(move || {
-                let _ = tx.send(job());
-            });
-        if spawned.is_err() {
-            return Swap::Failed;
+    /// Swaps a finished rescan or walk in and saves it. `None` when the
+    /// volume left the service.
+    fn swap(&self, loaded: LoadedVolume) -> Option<(Mode, Option<UsnState>)> {
+        let mode = loaded.mode;
+        let usn = loaded.index.usn.clone();
+        if !self.svc.swap_index(self.id, loaded) {
+            return None;
         }
+        self.saver.save_id(&self.svc, self.id);
+        Some((mode, usn))
+    }
+
+    /// Runs `rescan` as a [`Job`], so a stop request is not held up by it
+    /// (it is cancelled then), and swaps the result in. The old index stays
+    /// searchable meanwhile.
+    fn rescan_and_swap(&self, rescan: &Work) -> Swap {
+        let job = Job::start("cari-live-rescan", rescan);
         let loaded = loop {
             if self.stopped() {
                 return Swap::Stopped;
             }
-            match rx.recv_timeout(TICK) {
+            match job.rx.recv_timeout(TICK) {
                 Ok(Ok(l)) => break l,
                 Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return Swap::Failed,
                 Err(RecvTimeoutError::Timeout) => {}
             }
         };
-        let mode = loaded.mode;
-        let swapped = self.modify(|v| {
-            v.index = loaded.index;
-            v.mode = loaded.mode;
-            v.stale = loaded.stale;
-            v.warnings = loaded.warnings;
-            // The load saved it, unless that failed.
-            v.dirty
-                .store(loaded.save_error.is_some(), Ordering::Relaxed);
-            v.index.usn.clone()
-        });
-        match swapped {
+        match self.swap(loaded) {
             None => Swap::Stopped,
-            Some(usn) => Swap::Done { mode, usn },
+            Some((mode, usn)) => Swap::Done { mode, usn },
         }
     }
 }
@@ -640,7 +906,7 @@ impl Journal for NtfsVolume {
 }
 
 /// The fast volume thread; see the module notes.
-fn run_fast(ctx: &VolCtx, src: Arc<dyn Journal>, rescan: Rescan) -> End {
+fn run_fast(ctx: &VolCtx, src: Arc<dyn Journal>, rescan: Work) -> End {
     let Some(mut pos) = ctx.read(|v| v.index.usn.clone()) else {
         return End::Stopped;
     };
@@ -749,21 +1015,41 @@ impl Watcher for DirWatcher {
     }
 }
 
+/// The data folder relative to `root`, lowercase, when it lies inside it.
+fn inside_root(root: &str, dir: &Path) -> Option<String> {
+    let dir = std::path::absolute(dir)
+        .ok()?
+        .display()
+        .to_string()
+        .to_lowercase();
+    let rel = dir.strip_prefix(&root_key(root))?.trim_end_matches('\\');
+    (!rel.is_empty()).then(|| rel.to_string())
+}
+
+/// Whether `path` (relative to the root) is `dir` or lies inside it.
+fn is_under(path: &str, dir: &str) -> bool {
+    let p = path.to_lowercase();
+    p.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
 /// The slow volume thread; see the module notes.
 fn run_slow(
     ctx: &VolCtx,
     mut watcher: Box<dyn Watcher>,
     debounce: Duration,
-    walk: Rescan,
+    walk: Work,
     stale: bool,
 ) -> End {
+    // Our own index files change there; listing them is pointless.
+    let ignored = inside_root(&ctx.root, ctx.svc.data_dir());
     // Folders to list again, relative to the root ("" is the root).
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     let mut first_event: Option<Instant> = None;
     let mut last_event: Option<Instant> = None;
-    let mut walking: Option<Receiver<Result<LoadedVolume, LoadError>>> =
-        stale.then(|| start_walk(&walk));
-    let mut walk_again = false;
+    let mut walking: Option<Job> = stale.then(|| Job::start("cari-live-walk", &walk));
+    // Above every frn the index has held; found by the first round.
+    let mut next_frn: Option<u64> = None;
     loop {
         if ctx.stopped() {
             return End::Stopped;
@@ -777,20 +1063,22 @@ fn run_slow(
         match watcher.next(wait) {
             Ok(Watch::Changed(paths)) => {
                 for p in paths {
+                    if ignored.as_deref().is_some_and(|d| is_under(&p, d)) {
+                        continue;
+                    }
                     dirs.insert(parent_of(&p));
                 }
-                let now = Instant::now();
-                first_event.get_or_insert(now);
-                last_event = Some(now);
+                if !dirs.is_empty() {
+                    let now = Instant::now();
+                    first_event.get_or_insert(now);
+                    last_event = Some(now);
+                }
             }
             Ok(Watch::Overflow) => {
                 // Anything may have changed. A walk already running may
-                // have read past some of the lost changes: walk again.
-                if walking.is_some() {
-                    walk_again = true;
-                } else {
-                    walking = Some(start_walk(&walk));
-                }
+                // have read past some of the lost changes: start it again
+                // (dropping the old job cancels it).
+                walking = Some(Job::start("cari-live-walk", &walk));
                 dirs.clear();
                 first_event = None;
             }
@@ -800,22 +1088,17 @@ fn run_slow(
             Err(_) => return End::Retry,
         }
 
-        if let Some(rx) = &walking {
-            match rx.try_recv() {
+        if let Some(job) = &walking {
+            match job.rx.try_recv() {
                 Err(TryRecvError::Empty) => {}
                 Ok(Ok(loaded)) => {
-                    if !swap_walk(ctx, loaded) {
+                    walking = None;
+                    if ctx.swap(loaded).is_none() {
                         return End::Stopped;
                     }
-                    walking = None;
+                    next_frn = None;
                 }
                 Ok(Err(_)) | Err(TryRecvError::Disconnected) => walking = None,
-            }
-            if walking.is_none() && walk_again {
-                walk_again = false;
-                walking = Some(start_walk(&walk));
-                dirs.clear();
-                first_event = None;
             }
         }
 
@@ -823,41 +1106,11 @@ fn run_slow(
         let overdue = first_event.is_some_and(|t| t.elapsed() >= debounce * 4);
         if walking.is_none() && !dirs.is_empty() && (quiet || overdue) {
             first_event = None;
-            if dirs.len() > MAX_DIRS {
-                walking = Some(start_walk(&walk));
-                dirs.clear();
-            } else if !refresh_all(ctx, std::mem::take(&mut dirs)) {
+            if !refresh_all(ctx, std::mem::take(&mut dirs), &mut next_frn) {
                 return End::Stopped;
             }
         }
     }
-}
-
-/// Starts a full walk on its own thread. A walk that cannot start reports
-/// failure through the channel.
-fn start_walk(walk: &Rescan) -> Receiver<Result<LoadedVolume, LoadError>> {
-    let (tx, rx) = mpsc::channel();
-    let job = Arc::clone(walk);
-    // On a spawn failure the sender is dropped and the receiver reports
-    // `Disconnected`.
-    let _ = thread::Builder::new()
-        .name("cari-live-walk".into())
-        .spawn(move || {
-            let _ = tx.send(job());
-        });
-    rx
-}
-
-/// Swaps a finished walk in. `false` when the volume left the service.
-fn swap_walk(ctx: &VolCtx, loaded: LoadedVolume) -> bool {
-    ctx.modify(|v| {
-        v.index = loaded.index;
-        v.stale = loaded.stale;
-        v.warnings = loaded.warnings;
-        v.dirty
-            .store(loaded.save_error.is_some(), Ordering::Relaxed);
-    })
-    .is_some()
 }
 
 /// The folder holding `path` (relative to the root): `""` for the root.
@@ -867,72 +1120,159 @@ fn parent_of(path: &str) -> String {
         .map_or_else(String::new, |i| p[..i].to_string())
 }
 
-/// Refreshes `dirs`, shallowest first, so a new folder is inserted before
-/// its own changes are looked at. `false` when the volume left the
-/// service.
-fn refresh_all(ctx: &VolCtx, dirs: BTreeSet<String>) -> bool {
+/// Depth of a relative path: `""` is 0.
+fn depth(rel: &str) -> usize {
+    rel.split('\\').filter(|c| !c.is_empty()).count()
+}
+
+/// Refreshes `dirs`, shallowest first (so a new folder is inserted, walked,
+/// before its own changes are looked at), in rounds of [`MAX_DIRS`].
+/// `false` when the volume left the service.
+fn refresh_all(ctx: &VolCtx, dirs: BTreeSet<String>, next_frn: &mut Option<u64>) -> bool {
     let mut dirs: Vec<String> = dirs.into_iter().collect();
-    dirs.sort_by_key(|d| (d.split('\\').filter(|c| !c.is_empty()).count(), d.clone()));
-    dirs.iter().all(|d| refresh_one(ctx, d))
+    dirs.sort_by_key(|d| (depth(d), d.clone()));
+    for round in dirs.chunks(MAX_DIRS) {
+        if ctx.stopped() {
+            return true;
+        }
+        if refresh_round(ctx, round, next_frn).is_none() {
+            return false;
+        }
+    }
+    true
 }
 
-/// A folder found in an index.
-struct Found {
-    slot: u32,
-    /// Relative to the root, as found (an ancestor of what was asked for
-    /// when that is not in the index yet).
-    rel: String,
-    /// Its full path, lowercase.
-    path: String,
+/// The live folders of an index by parent, with lowercase names: enough to
+/// find a folder by its path without a pass over every entry. Built under
+/// the read lock; valid while only the slow thread writes the index.
+struct Tree {
+    root: u32,
+    dirs: HashMap<u32, Vec<(String, u32)>>,
+    max_frn: u64,
 }
 
-/// The deepest folder of `rel` (relative to the root) that the index has:
-/// `rel` itself, else its nearest ancestor present, else the root. One
-/// pass over the entries finds the candidates by name; their paths decide.
-fn resolve(ix: &VolumeIndex, rel: &str) -> Option<Found> {
-    let root = ix
-        .find(ix.info().root_frn)
-        .into_iter()
-        .find(|&s| ix.entry(s).flags & flags::DELETED == 0)?;
-    let comps: Vec<String> = rel
-        .split('\\')
-        .filter(|c| !c.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    let mut candidates: Vec<Vec<u32>> = vec![Vec::new(); comps.len()];
-    if !comps.is_empty() {
+impl Tree {
+    fn build(ix: &VolumeIndex) -> Option<Tree> {
+        let root = ix
+            .find(ix.info().root_frn)
+            .into_iter()
+            .find(|&s| ix.entry(s).flags & flags::DELETED == 0)?;
+        let mut dirs: HashMap<u32, Vec<(String, u32)>> = HashMap::new();
+        let mut max_frn = 0;
         for s in 0..ix.slots() {
             let e = ix.entry(s);
-            if e.flags & flags::DIR == 0 || e.flags & flags::DELETED != 0 {
-                continue;
+            // Deleted slots too: a frn is never given out twice.
+            max_frn = max_frn.max(e.frn);
+            if e.flags & (flags::DIR | flags::DELETED | flags::ORPHAN) == flags::DIR && s != root {
+                dirs.entry(e.parent)
+                    .or_default()
+                    .push((ix.lower_name(s).to_string(), s));
             }
-            let name = ix.lower_name(s);
-            for (k, c) in comps.iter().enumerate() {
-                if name == c {
-                    candidates[k].push(s);
+        }
+        Some(Tree {
+            root,
+            dirs,
+            max_frn,
+        })
+    }
+
+    /// The deepest folder of `rel` (relative to the root) the index has:
+    /// its slot, its path relative to the root (lowercase), and whether it
+    /// is `rel` itself.
+    fn resolve(&self, rel: &str) -> (u32, String, bool) {
+        let mut cur = self.root;
+        let mut found: Vec<String> = Vec::new();
+        let comps: Vec<String> = rel
+            .split('\\')
+            .filter(|c| !c.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        for c in &comps {
+            let next = self
+                .dirs
+                .get(&cur)
+                .and_then(|kids| kids.iter().find(|(n, _)| n == c));
+            match next {
+                Some(&(_, s)) => {
+                    cur = s;
+                    found.push(c.clone());
                 }
+                None => break,
             }
         }
+        let exact = found.len() == comps.len();
+        (cur, found.join("\\"), exact)
     }
-    let root_path = ix.info().root.to_lowercase();
-    for k in (0..comps.len()).rev() {
-        let want_rel = comps[..=k].join("\\");
-        let want = format!("{root_path}{want_rel}");
-        for &s in &candidates[k] {
-            if ix.is_searchable(s) && ix.full_path(s).to_lowercase() == want {
-                return Some(Found {
-                    slot: s,
-                    rel: want_rel,
-                    path: want,
-                });
-            }
+}
+
+/// `rel` with its short (8.3) names expanded, lowercase, when that differs.
+fn long_rel(root: &str, rel: &str) -> Option<String> {
+    let full = Path::new(root).join(rel);
+    let long = cari_fallback::long_path(&full)?;
+    let long = long.display().to_string().to_lowercase();
+    let rel2 = long.strip_prefix(&root_key(root))?.trim_end_matches('\\');
+    (rel2 != rel.to_lowercase()).then(|| rel2.to_string())
+}
+
+/// A child in the index: its slot, and whether it is a folder.
+type Children = HashMap<String, (u32, bool)>;
+
+/// The live children of each of `targets`, by lowercase name.
+fn children_of(ix: &VolumeIndex, targets: &HashSet<u32>) -> HashMap<u32, Children> {
+    let mut out: HashMap<u32, Children> = HashMap::new();
+    for s in 0..ix.slots() {
+        let e = ix.entry(s);
+        if e.flags & flags::DELETED == 0 && targets.contains(&e.parent) && s != e.parent {
+            out.entry(e.parent)
+                .or_default()
+                .insert(ix.lower_name(s).to_string(), (s, e.flags & flags::DIR != 0));
         }
     }
-    Some(Found {
-        slot: root,
-        rel: String::new(),
-        path: root_path,
-    })
+    out
+}
+
+/// Refreshes the folders `rels` with two passes over the index under its
+/// read lock. Returns how long each folder held the write lock, or `None`
+/// when the volume left the service.
+fn refresh_round(
+    ctx: &VolCtx,
+    rels: &[String],
+    next_frn: &mut Option<u64>,
+) -> Option<Vec<Duration>> {
+    let (tree, root_lower) =
+        ctx.read(|v| (Tree::build(&v.index), v.index.info().root.to_lowercase()))?;
+    let Some(tree) = tree else {
+        return Some(Vec::new());
+    };
+    let next = next_frn.get_or_insert(tree.max_frn + 1);
+    // Each folder found once; one not in the index yet stands for its
+    // deepest ancestor there, whose refresh walks it in whole.
+    let mut targets: HashMap<u32, String> = HashMap::new();
+    for rel in rels {
+        let (mut slot, mut found, exact) = tree.resolve(rel);
+        if !exact && let Some(long) = long_rel(&ctx.root, rel) {
+            let (s, f, _) = tree.resolve(&long);
+            if depth(&f) > depth(&found) {
+                (slot, found) = (s, f);
+            }
+        }
+        targets.insert(slot, found);
+    }
+    let set: HashSet<u32> = targets.keys().copied().collect();
+    let mut children = ctx.read(|v| children_of(&v.index, &set))?;
+    let mut order: Vec<(u32, String)> = targets.into_iter().collect();
+    order.sort_by_key(|(_, rel)| (depth(rel), rel.clone()));
+    let mut held = Vec::with_capacity(order.len());
+    for (slot, rel) in order {
+        if ctx.stopped() {
+            break;
+        }
+        let kids = children.remove(&slot).unwrap_or_default();
+        if let Some(t) = refresh_one(ctx, slot, &rel, &root_lower, kids, next)? {
+            held.push(t);
+        }
+    }
+    Some(held)
 }
 
 /// Whether `slot` is still the folder at `path` (lowercase full path).
@@ -944,70 +1284,65 @@ fn still_at(ix: &VolumeIndex, slot: u32, path: &str) -> bool {
 
 /// The walk of a new folder, or nothing for a junction, mount point or
 /// symlink (their targets are elsewhere).
-fn walk_dir(path: &Path) -> Vec<RawEntry> {
+fn walk_dir(path: &Path, cancel: &AtomicBool) -> Vec<RawEntry> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if !m.file_type().is_symlink() => cari_fallback::walk(path, &[]),
+        Ok(m) if !m.file_type().is_symlink() => cari_fallback::walk_cancellable(path, &[], cancel),
         _ => Vec::new(),
     }
 }
 
-/// Lists the folder `rel` (or its deepest ancestor in the index) again and
-/// patches the index. New subfolders are walked before the write lock is
-/// taken. `false` when the volume left the service.
-fn refresh_one(ctx: &VolCtx, rel: &str) -> bool {
-    let found = ctx.read(|v| {
-        let ix = &v.index;
-        resolve(ix, rel).map(|f| {
-            let children: HashSet<String> = (0..ix.slots())
-                .filter(|&s| {
-                    let e = ix.entry(s);
-                    e.parent == f.slot && e.flags & flags::DELETED == 0 && s != f.slot
-                })
-                .map(|s| ix.lower_name(s).to_string())
-                .collect();
-            (f, children)
-        })
-    });
-    let Some(found) = found else {
-        return false;
-    };
-    let Some((found, children)) = found else {
-        return true;
-    };
-    let dir: PathBuf = Path::new(&ctx.root).join(&found.rel);
+/// Lists the folder `rel` (at `slot`) again and patches the index. Every
+/// listed folder the index does not have as a folder is walked before the
+/// write lock is taken; nothing is walked under it. Returns how long the
+/// write lock was held (`None` inside: nothing was written), or `None`
+/// when the volume left the service.
+fn refresh_one(
+    ctx: &VolCtx,
+    slot: u32,
+    rel: &str,
+    root_lower: &str,
+    kids: Children,
+    next_frn: &mut u64,
+) -> Option<Option<Duration>> {
+    let dir: PathBuf = Path::new(&ctx.root).join(rel);
     // Gone already: its parent was reported too.
     let Ok(listing) = cari_fallback::list_dir(&dir) else {
-        return true;
+        return Some(None);
     };
     let mut walked: HashMap<String, Vec<RawEntry>> = listing
         .iter()
-        .filter(|r| r.is_dir && !children.contains(&r.name.to_lowercase()))
-        .map(|r| (r.name.to_lowercase(), walk_dir(&dir.join(&r.name))))
+        .filter(|r| r.is_dir && !kids.get(&r.name.to_lowercase()).is_some_and(|k| k.1))
+        .map(|r| {
+            (
+                r.name.to_lowercase(),
+                walk_dir(&dir.join(&r.name), &ctx.stop),
+            )
+        })
         .collect();
+    if ctx.stopped() {
+        // The walks may be cut short.
+        return Some(None);
+    }
+    let children: HashMap<String, u32> = kids.into_iter().map(|(n, (s, _))| (n, s)).collect();
+    let want = format!("{root_lower}{rel}");
     ctx.modify(|v| {
-        let ix = &mut v.index;
-        let slot = if still_at(ix, found.slot, &found.path) {
-            found.slot
-        } else {
-            match resolve(ix, &found.rel) {
-                Some(f) if f.rel == found.rel => f.slot,
-                _ => return,
-            }
-        };
+        let started = Instant::now();
+        if !still_at(&v.index, slot, &want) {
+            return None;
+        }
         let mut walk = |p: &Path| {
             let key = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            walked.remove(&key).unwrap_or_else(|| walk_dir(p))
+            walked.remove(&key).unwrap_or_default()
         };
-        if refresh_dir(ix, slot, listing, &mut walk).changed() {
+        if refresh_dir_with(&mut v.index, slot, children, next_frn, listing, &mut walk).changed() {
             v.dirty.store(true, Ordering::Relaxed);
         }
+        Some(started.elapsed())
     })
-    .is_some()
 }
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1149,8 +1484,18 @@ mod tests {
         }
     }
 
-    fn never_rescan() -> Rescan {
-        Arc::new(|| panic!("unexpected rescan"))
+    fn never_rescan() -> Work {
+        Arc::new(|_: &AtomicBool| panic!("unexpected rescan"))
+    }
+
+    fn ctx_for(svc: &Arc<Service>, root: &str, stop: &Arc<AtomicBool>) -> VolCtx {
+        VolCtx {
+            svc: Arc::clone(svc),
+            id: read(&svc.volumes()[0]).id,
+            root: root.into(),
+            stop: Arc::clone(stop),
+            saver: Arc::new(Saver::new(svc.data_dir())),
+        }
     }
 
     struct Running {
@@ -1161,17 +1506,11 @@ mod tests {
     }
 
     /// Runs the fast loop on one volume on its own thread.
-    fn run_fast_on(vol: LoadedVolume, src: Arc<FakeJournal>, rescan: Rescan) -> Running {
+    fn run_fast_on(vol: LoadedVolume, src: Arc<FakeJournal>, rescan: Work) -> Running {
         let data = Temp::new("data");
         let svc = Service::new(vec![vol], data.0.clone());
-        let id = read(&svc.volumes()[0]).id;
         let stop = Arc::new(AtomicBool::new(false));
-        let ctx = VolCtx {
-            svc: Arc::clone(&svc),
-            id,
-            root: r"Z:\".into(),
-            stop: Arc::clone(&stop),
-        };
+        let ctx = ctx_for(&svc, r"Z:\", &stop);
         let handle = thread::spawn(move || run_fast(&ctx, src, rescan));
         Running {
             svc,
@@ -1244,14 +1583,8 @@ mod tests {
         let data = Temp::new("pieces");
         let svc = Service::new(vec![vol], data.0.clone());
         let before = read(&svc.volumes()[0]).generation;
-        let id = read(&svc.volumes()[0]).id;
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let ctx = VolCtx {
-            svc: Arc::clone(&svc),
-            id,
-            root: r"Z:\".into(),
-            stop: Arc::clone(&stop_flag),
-        };
+        let ctx = ctx_for(&svc, r"Z:\", &stop_flag);
         let journal: Arc<dyn Journal> = Arc::clone(&src) as Arc<dyn Journal>;
         let handle = thread::spawn(move || run_fast(&ctx, journal, never_rescan()));
         assert!(wait_until(
@@ -1269,7 +1602,7 @@ mod tests {
     #[test]
     fn journal_reset_rescans_and_swaps() {
         let src = FakeJournal::new(vec![Err(UsnError::Reset)]);
-        let rescan: Rescan = Arc::new(|| Ok(fast_volume(&["imbas.txt"], usn(2, 5))));
+        let rescan: Work = Arc::new(|_: &AtomicBool| Ok(fast_volume(&["imbas.txt"], usn(2, 5))));
         let r = run_fast_on(
             fast_volume(&["lama.txt"], usn(1, 100)),
             Arc::clone(&src),
@@ -1277,6 +1610,12 @@ mod tests {
         );
         assert!(wait_until(|| has_name(&r.svc, "imbas.txt")));
         assert!(!has_name(&r.svc, "lama.txt"));
+        // Swapped in, then saved by the live saver.
+        assert!(wait_until(|| !read(&r.svc.volumes()[0])
+            .dirty
+            .load(Ordering::Relaxed)));
+        let path = paths::index_path_in(r.svc.data_dir(), 0xFA57);
+        assert!(wait_until(|| path.exists()));
         // Reading goes on from the new index's position.
         assert!(wait_until(|| src.froms.lock().unwrap().len() == 2));
         assert_eq!(src.froms.lock().unwrap()[1], usn(2, 5));
@@ -1288,11 +1627,17 @@ mod tests {
     fn old_index_stays_searchable_during_a_rescan_and_stop_does_not_wait_for_it() {
         let src = FakeJournal::new(vec![Err(UsnError::Truncated)]);
         let started = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&started);
-        let rescan: Rescan = Arc::new(move || {
+        let seen = Arc::clone(&cancelled);
+        let rescan: Work = Arc::new(move |cancel: &AtomicBool| {
             flag.store(true, Ordering::Relaxed);
-            thread::sleep(Duration::from_secs(3));
-            Ok(fast_volume(&[], usn(2, 0)))
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end && !cancel.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            seen.store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+            Err(LoadError::Cancelled)
         });
         let r = run_fast_on(
             fast_volume(&["lama.txt"], usn(1, 100)),
@@ -1304,12 +1649,14 @@ mod tests {
         let (end, took) = stop(r, &src);
         assert_eq!(end, End::Stopped);
         assert!(took < Duration::from_millis(500), "{took:?}");
+        // The rescan is told to give up.
+        assert!(wait_until(|| cancelled.load(Ordering::Relaxed)));
     }
 
     #[test]
     fn no_journal_after_a_rescan_gives_up() {
         let src = FakeJournal::new(vec![Err(UsnError::NotActive)]);
-        let rescan: Rescan = Arc::new(|| {
+        let rescan: Work = Arc::new(|_: &AtomicBool| {
             let mut v = fast_volume(&[], usn(0, 0));
             v.index.usn = None;
             Ok(v)
@@ -1334,6 +1681,7 @@ mod tests {
             id,
             root: r"Z:\".into(),
             stop: Arc::new(AtomicBool::new(false)),
+            saver: Arc::new(Saver::new(&data.0)),
         };
         assert_eq!(run_fast(&ctx, src, never_rescan()), End::Stopped);
     }
@@ -1363,16 +1711,10 @@ mod tests {
         let svc = Service::new(vols, data.0.clone());
         std::fs::create_dir(root.0.join("jauh")).unwrap();
         std::fs::write(root.0.join(r"jauh\hilang.txt"), "x").unwrap();
-        let id = read(&svc.volumes()[0]).id;
         let root_str = read(&svc.volumes()[0]).index.info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let ctx = VolCtx {
-            svc: Arc::clone(&svc),
-            id,
-            root: root_str.clone(),
-            stop: Arc::clone(&stop_flag),
-        };
-        let walk = rescan_fn(&svc, &root_str);
+        let ctx = ctx_for(&svc, &root_str, &stop_flag);
+        let walk = rescan_work(&svc, &root_str);
         let watcher = Box::new(FakeWatcher(VecDeque::from([Watch::Overflow])));
         let handle =
             thread::spawn(move || run_slow(&ctx, watcher, Duration::from_millis(20), walk, false));
@@ -1393,16 +1735,10 @@ mod tests {
         assert!(vols2[0].stale);
         let svc = Service::new(vols2, data.0.clone());
         assert!(!has_name(&svc, "selepas.txt"));
-        let id = read(&svc.volumes()[0]).id;
         let root_str = read(&svc.volumes()[0]).index.info().root.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let ctx = VolCtx {
-            svc: Arc::clone(&svc),
-            id,
-            root: root_str.clone(),
-            stop: Arc::clone(&stop_flag),
-        };
-        let walk = rescan_fn(&svc, &root_str);
+        let ctx = ctx_for(&svc, &root_str, &stop_flag);
+        let walk = rescan_work(&svc, &root_str);
         let watcher = Box::new(FakeWatcher(VecDeque::new()));
         let handle =
             thread::spawn(move || run_slow(&ctx, watcher, Duration::from_millis(20), walk, true));
@@ -1436,16 +1772,418 @@ mod tests {
                 raw(4, 1, "dua", true),
             ],
         );
-        let f = resolve(&ix, r"satu\DUA").unwrap();
+        let tree = Tree::build(&ix).unwrap();
+        assert_eq!(tree.max_frn, 4);
+        let (slot, rel, exact) = tree.resolve(r"satu\DUA");
         assert_eq!(
-            (ix.full_path(f.slot).as_str(), f.rel.as_str()),
-            (r"C:\akar\Satu\Dua", r"satu\dua")
+            (ix.full_path(slot).as_str(), rel.as_str(), exact),
+            (r"C:\akar\Satu\Dua", r"satu\dua", true)
         );
-        let f = resolve(&ix, r"satu\tiada\lagi").unwrap();
-        assert_eq!(ix.full_path(f.slot), r"C:\akar\Satu");
-        let f = resolve(&ix, "").unwrap();
-        assert_eq!(f.rel, "");
-        let f = resolve(&ix, r"tiada").unwrap();
-        assert_eq!(ix.full_path(f.slot), r"C:\akar\");
+        let (slot, rel, exact) = tree.resolve(r"satu\tiada\lagi");
+        assert_eq!(
+            (ix.full_path(slot).as_str(), exact),
+            (r"C:\akar\Satu", false)
+        );
+        assert_eq!(rel, "satu");
+        let (_, rel, exact) = tree.resolve("");
+        assert_eq!((rel.as_str(), exact), ("", true));
+        let (slot, _, exact) = tree.resolve(r"tiada");
+        assert_eq!((ix.full_path(slot).as_str(), exact), (r"C:\akar\", false));
+    }
+
+    // ---------------------------------------------------------------- saving
+
+    fn one_volume(tag: &str) -> (Arc<Service>, Temp) {
+        let data = Temp::new(tag);
+        let svc = Service::new(vec![fast_volume(&["a.txt"], usn(1, 1))], data.0.clone());
+        (svc, data)
+    }
+
+    #[test]
+    fn save_copies_under_the_lock_and_writes_after_it() {
+        let (svc, data) = one_volume("save-unlocked");
+        let saver = Saver::new(&data.0);
+        let set = svc.volumes();
+        let vol = &set[0];
+        read(vol).dirty.store(true, Ordering::Relaxed);
+        let free_while_writing = AtomicBool::new(false);
+        let written = saver.save_with(vol, &|ix, path| {
+            // The volume can be written to while the file is written.
+            free_while_writing.store(vol.try_write().is_ok(), Ordering::Relaxed);
+            persist::save(ix, path)
+        });
+        assert!(written);
+        assert!(free_while_writing.load(Ordering::Relaxed));
+        assert!(!read(vol).dirty.load(Ordering::Relaxed));
+        assert!(paths::index_path_in(&data.0, 0xFA57).exists());
+        // Clean: nothing to write.
+        assert!(!saver.save_with(vol, &|_, _| panic!("clean volume written")));
+    }
+
+    #[test]
+    fn failed_write_marks_the_volume_dirty_again() {
+        let (svc, data) = one_volume("save-fail");
+        let saver = Saver::new(&data.0);
+        let set = svc.volumes();
+        read(&set[0]).dirty.store(true, Ordering::Relaxed);
+        let written = saver.save_with(&set[0], &|_, _| Err(io::Error::other("disk full")));
+        assert!(!written);
+        assert!(read(&set[0]).dirty.load(Ordering::Relaxed));
+    }
+
+    // ------------------------------------------------------------ slow mode
+
+    /// A service over the folder `root` walked as one volume.
+    fn walked(root: &Temp, data: &Temp) -> Arc<Service> {
+        let (vols, errors) =
+            crate::load::load_roots_in(&data.0, std::slice::from_ref(&root.0), false);
+        assert!(errors.is_empty(), "{errors:?}");
+        Service::new(vols, data.0.clone())
+    }
+
+    #[test]
+    fn events_inside_the_data_folder_are_ignored() {
+        let root = Temp::new("ignore");
+        let data_dir = root.0.join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        let data = Temp(data_dir);
+        let svc = walked(&root, &data);
+        std::fs::write(data.0.join("index-x.tmp"), "x").unwrap();
+        std::fs::write(root.0.join("biasa.txt"), "x").unwrap();
+        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_for(&svc, &root_str, &stop_flag);
+        let watcher = Box::new(FakeWatcher(VecDeque::from([
+            Watch::Changed(vec![r"data\index-x.tmp".into()]),
+            Watch::Changed(vec!["biasa.txt".into()]),
+        ])));
+        let handle = thread::spawn(move || {
+            run_slow(
+                &ctx,
+                watcher,
+                Duration::from_millis(20),
+                never_rescan(),
+                false,
+            )
+        });
+        assert!(wait_until(|| has_name(&svc, "biasa.txt")));
+        thread::sleep(Duration::from_millis(100));
+        assert!(!has_name(&svc, "index-x.tmp"));
+        stop_flag.store(true, Ordering::Relaxed);
+        assert_eq!(handle.join().unwrap(), End::Stopped);
+        drop(data);
+    }
+
+    #[test]
+    fn more_folders_than_one_round_are_all_refreshed() {
+        let root = Temp::new("rounds");
+        let data = Temp::new("rounds-data");
+        let n = MAX_DIRS + 44;
+        for i in 0..n {
+            std::fs::create_dir(root.0.join(format!("d{i}"))).unwrap();
+        }
+        let svc = walked(&root, &data);
+        let rels: BTreeSet<String> = (0..n)
+            .map(|i| {
+                std::fs::write(root.0.join(format!(r"d{i}\f{i}.txt")), "x").unwrap();
+                format!("d{i}")
+            })
+            .collect();
+        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_for(&svc, &root_str, &stop_flag);
+        let mut next = None;
+        assert!(refresh_all(&ctx, rels, &mut next));
+        for i in [0, MAX_DIRS - 1, MAX_DIRS, n - 1] {
+            assert!(has_name(&svc, &format!("f{i}.txt")), "f{i}.txt");
+        }
+        assert!(read(&svc.volumes()[0]).dirty.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_folder_turned_from_a_file_is_walked_outside_the_lock() {
+        let root = Temp::new("kind");
+        let data = Temp::new("kind-data");
+        std::fs::write(root.0.join("jadi"), "x").unwrap();
+        let svc = walked(&root, &data);
+        std::fs::remove_file(root.0.join("jadi")).unwrap();
+        std::fs::create_dir(root.0.join("jadi")).unwrap();
+        std::fs::write(root.0.join(r"jadi\dalam.txt"), "x").unwrap();
+        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_for(&svc, &root_str, &stop_flag);
+        let mut next = None;
+        assert!(refresh_all(
+            &ctx,
+            BTreeSet::from([String::new()]),
+            &mut next
+        ));
+        assert!(has_name(&svc, "dalam.txt"));
+    }
+
+    #[test]
+    fn long_names_need_no_expanding() {
+        let root = Temp::new("long");
+        std::fs::create_dir(root.0.join("Folder Panjang")).unwrap();
+        let root_str = format!("{}\\", root.0.display());
+        assert_eq!(long_rel(&root_str, "folder panjang"), None);
+        assert_eq!(long_rel(&root_str, "tiada"), None);
+    }
+
+    #[test]
+    fn data_folder_inside_the_root_is_found() {
+        assert_eq!(
+            inside_root(r"C:\akar\", Path::new(r"C:\Akar\Data\Cari")).as_deref(),
+            Some(r"data\cari")
+        );
+        assert_eq!(inside_root(r"C:\akar\", Path::new(r"D:\data")), None);
+        assert!(is_under(r"Data\Cari\x.tmp", r"data\cari"));
+        assert!(is_under(r"data\cari", r"data\cari"));
+        assert!(!is_under(r"data\caribou.txt", r"data\cari"));
+    }
+
+    // ---------------------------------------------------------- the manager
+
+    #[test]
+    fn give_up_marks_the_volume_stale_and_rests_for_good() {
+        let (svc, _data) = one_volume("giveup");
+        let (mut m, _) = manager_for(&svc);
+        let id = read(&svc.volumes()[0]).id;
+        m.rest_after(id, End::GiveUp);
+        assert!(read(&svc.volumes()[0]).stale);
+        assert_eq!(m.resting.get(&id), Some(&None));
+        m.rest_after(id, End::Retry);
+        assert!(matches!(m.resting.get(&id), Some(Some(_))));
+    }
+
+    fn manager_for(svc: &Arc<Service>) -> (Manager, Arc<Shared>) {
+        let shared = Arc::new(Shared {
+            saver: Arc::new(Saver::new(svc.data_dir())),
+            svc: Arc::clone(svc),
+            cfg: LiveConfig::default(),
+            stop: AtomicBool::new(false),
+            deadline: Mutex::new(None),
+            manager: Mutex::new(None),
+        });
+        (Manager::new(Arc::clone(&shared)), shared)
+    }
+
+    #[test]
+    fn stop_waits_for_stuck_threads_no_longer_than_its_deadline() {
+        let (svc, _data) = one_volume("stuck");
+        let (mut m, shared) = manager_for(&svc);
+        for id in 100..103 {
+            let handle = thread::spawn(|| {
+                thread::sleep(Duration::from_secs(5));
+                End::Stopped
+            });
+            m.threads.insert(
+                id,
+                VolThread {
+                    stop: Arc::new(AtomicBool::new(false)),
+                    handle,
+                    journal: None,
+                    registration: None,
+                },
+            );
+        }
+        *lock(&shared.deadline) = Some(Instant::now() + Duration::from_millis(300));
+        let started = Instant::now();
+        drop(m);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    #[test]
+    fn a_load_finished_after_its_root_left_is_not_added() {
+        let (svc, _data) = one_volume("late");
+        let (mut m, _) = manager_for(&svc);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(fast_volume(&["lewat.txt"], usn(1, 1)))).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        m.loading.insert(
+            r"y:\".into(),
+            Job {
+                rx,
+                cancel: Arc::clone(&cancel),
+            },
+        );
+        m.listed = Some(HashSet::from([r"z:\".to_string()]));
+        m.collect_loads();
+        assert_eq!(svc.volumes().len(), 1);
+        assert!(m.loading.is_empty());
+        assert!(cancel.load(Ordering::Relaxed), "a dropped job is cancelled");
+    }
+
+    /// Callbacks given to the fake registration, in order.
+    type Registered = Arc<Mutex<Vec<Arc<DeviceCallback>>>>;
+
+    fn fake_register(store: &Registered) -> RegisterFn {
+        let store = Arc::clone(store);
+        Arc::new(move |_handle, cb| {
+            store.lock().unwrap().push(Arc::new(cb));
+            Some(Box::new(()) as Box<dyn Send>)
+        })
+    }
+
+    fn is_live(svc: &Service) -> bool {
+        svc.volumes().first().is_some_and(|v| read(v).live)
+    }
+
+    #[test]
+    fn query_remove_closes_cancel_reopens_complete_removes() {
+        let root = Temp::new("eject");
+        let data = Temp::new("eject-data");
+        let svc = walked(&root, &data);
+        let root_str = read(&svc.volumes()[0]).index.info().root.clone();
+        let registered: Registered = Arc::default();
+        let listed = root_str.clone();
+        let cfg = LiveConfig {
+            poll_volumes: Duration::from_millis(50),
+            debounce: Duration::from_millis(20),
+            volumes_fn: Some(Arc::new(move || vec![listed.clone()])),
+            register: Some(fake_register(&registered)),
+            ..LiveConfig::default()
+        };
+        let live = Live::start(Arc::clone(&svc), cfg);
+        assert!(is_live(&svc));
+        let first = Arc::clone(&registered.lock().unwrap()[0]);
+
+        // Windows asks: answered only once the thread and its handles are
+        // gone; the volume stays searchable meanwhile.
+        let started = Instant::now();
+        first(DeviceEvent::QueryRemove);
+        assert!(started.elapsed() < ACK_WAIT, "{:?}", started.elapsed());
+        assert!(!is_live(&svc));
+        assert_eq!(svc.volumes().len(), 1);
+        // Not restarted while the removal is pending, polls included.
+        thread::sleep(Duration::from_millis(300));
+        assert!(!is_live(&svc));
+        assert_eq!(registered.lock().unwrap().len(), 1);
+
+        // Cancelled: watched again, with a new registration.
+        first(DeviceEvent::RemoveCancelled);
+        assert!(wait_until(|| is_live(&svc)));
+        assert!(wait_until(|| registered.lock().unwrap().len() == 2));
+        std::fs::write(root.0.join("selepas.txt"), "x").unwrap();
+        assert!(wait_until(|| has_name(&svc, "selepas.txt")));
+
+        // Removed: the volume leaves the service.
+        let second = Arc::clone(&registered.lock().unwrap()[1]);
+        second(DeviceEvent::QueryRemove);
+        second(DeviceEvent::RemoveComplete);
+        assert!(wait_until(|| svc.volumes().is_empty()));
+        live.stop();
+    }
+
+    // ---------------------------------------------------------- timing tests
+
+    /// An index of about `n` entries under `root` (root frn
+    /// [`ROOT_FRN`]): `extra_dirs` in the root, then folders of 999 files.
+    fn big_index(root: &str, n: usize, extra_dirs: &[&str]) -> VolumeIndex {
+        let info = VolumeInfo {
+            serial: 0xB16,
+            root: root.into(),
+            fs: FsKind::Other("folder".into()),
+            root_frn: ROOT_FRN,
+        };
+        let mut raws = Vec::with_capacity(n + extra_dirs.len() + 1);
+        raws.push(raw(ROOT_FRN, ROOT_FRN, ".", true));
+        let mut frn = 10u64;
+        for d in extra_dirs {
+            raws.push(raw(frn, ROOT_FRN, d, true));
+            frn += 1;
+        }
+        while raws.len() < n {
+            let dir = frn;
+            raws.push(raw(dir, ROOT_FRN, &format!("pukal{dir}"), true));
+            frn += 1;
+            for i in 0..999 {
+                raws.push(raw(frn, dir, &format!("fail{i}.dat"), false));
+                frn += 1;
+            }
+        }
+        VolumeIndex::build(info, raws)
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release --ignored --nocapture"]
+    fn perf_refresh_50_dirs_on_a_2m_index() {
+        let root = Temp::new("perf-refresh");
+        let data = Temp::new("perf-refresh-data");
+        let names: Vec<String> = (0..50).map(|i| format!("ubah{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        for n in &names {
+            std::fs::create_dir(root.0.join(n)).unwrap();
+            for j in 0..20 {
+                std::fs::write(root.0.join(n).join(format!("baru{j}.txt")), "x").unwrap();
+            }
+        }
+        let root_str = format!("{}\\", root.0.display());
+        let index = big_index(&root_str, 2_000_000, &refs);
+        let svc = Service::new(
+            vec![LoadedVolume {
+                index,
+                mode: Mode::Slow,
+                stale: false,
+                save_error: None,
+                warnings: Vec::new(),
+            }],
+            data.0.clone(),
+        );
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_for(&svc, &root_str, &stop_flag);
+        let mut next = None;
+        let started = Instant::now();
+        let held = refresh_round(&ctx, &names, &mut next).unwrap();
+        let total = started.elapsed();
+        let max = held.iter().max().copied().unwrap_or_default();
+        let sum: Duration = held.iter().sum();
+        println!(
+            "refresh of {} dirs on {} entries: {total:?} in all; write lock per dir: \
+             max {max:?}, mean {:?}",
+            held.len(),
+            read(&svc.volumes()[0]).index.live_len(),
+            sum / held.len().max(1) as u32,
+        );
+        assert_eq!(held.len(), 50);
+        assert!(has_name(&svc, "baru19.txt"));
+        assert!(max < Duration::from_millis(20), "write lock held {max:?}");
+    }
+
+    #[test]
+    #[ignore = "timing; run with --release --ignored --nocapture"]
+    fn timing_apply_4096_records_through_modify() {
+        let mut vol = fast_volume(&[], usn(1, 0));
+        vol.index = big_index(r"Z:\", 2_000_000, &[]);
+        vol.index.usn = Some(usn(1, 0));
+        let records: Vec<UsnRecord> = (0..BATCH)
+            .map(|i| create(10_000_000 + i as u64, &format!("t{i}.txt"), i as i64))
+            .collect();
+        let src = FakeJournal::new(vec![Ok((usn(1, 99_999), records))]);
+        let data = Temp::new("apply-timing");
+        let svc = Service::new(vec![vol], data.0.clone());
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let ctx = ctx_for(&svc, r"Z:\", &stop_flag);
+        let records = match src.script.lock().unwrap().pop_front() {
+            Some(Ok((_, r))) => r,
+            _ => unreachable!(),
+        };
+        let mut pending = PendingRenames::default();
+        let started = Instant::now();
+        assert!(apply_batch(
+            &ctx,
+            src.as_ref(),
+            &records,
+            &usn(1, 99_999),
+            &mut pending
+        ));
+        let took = started.elapsed();
+        println!(
+            "{} records applied through modify on {} entries: {took:?}",
+            records.len(),
+            read(&svc.volumes()[0]).index.live_len()
+        );
+        assert!(has_name(&svc, "t4095.txt"));
     }
 }

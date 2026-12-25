@@ -155,6 +155,13 @@ impl DirWatcher {
 
     /// Waits up to `timeout` for changes. After an error the watcher is
     /// broken (the folder is gone, for one) and should be dropped.
+    /// The watched folder's handle, to register for device notifications
+    /// (it keeps the volume from being ejected while open). Valid while the
+    /// watcher lives.
+    pub fn raw_handle(&self) -> isize {
+        self.dir.0 as isize
+    }
+
     pub fn next(&mut self, timeout: Duration) -> io::Result<Watch> {
         if !self.pending {
             self.arm()?;

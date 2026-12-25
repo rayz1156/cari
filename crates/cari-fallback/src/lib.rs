@@ -13,7 +13,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use cari_core::model::RawEntry;
@@ -25,7 +25,8 @@ pub mod watch;
 
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, FindClose,
-    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetLongPathNameW,
+    WIN32_FIND_DATAW,
 };
 
 /// Frn of the root entry, which is also its own parent.
@@ -44,6 +45,12 @@ const NAME_SURROGATE: u32 = 0x2000_0000;
 /// walked. Paths in `excluded`, and everything under them, are left out
 /// (whole components, ignoring case).
 pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
+    walk_cancellable(root, excluded, &AtomicBool::new(false))
+}
+
+/// [`walk`], giving up early once `cancel` is set: no folder is listed
+/// after that, so the result is then incomplete and must be thrown away.
+pub fn walk_cancellable(root: &Path, excluded: &[PathBuf], cancel: &AtomicBool) -> Vec<RawEntry> {
     let mut root_entry = RawEntry {
         frn: ROOT_FRN,
         parent_frn: ROOT_FRN,
@@ -72,6 +79,7 @@ pub fn walk(root: &Path, excluded: &[PathBuf]) -> Vec<RawEntry> {
             .collect(),
         next_frn: AtomicU64::new(ROOT_FRN + 1),
         found: Mutex::new(vec![root_entry]),
+        cancel,
     };
     let key = fold(&path);
     let root_excluded = walker.excluded.iter().any(|e| {
@@ -119,6 +127,34 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<RawEntry>> {
     }
 }
 
+/// `path` with every short (8.3) component expanded to its long name, as
+/// `GetLongPathNameW` gives it; `None` when the path does not exist.
+pub fn long_path(path: &Path) -> Option<PathBuf> {
+    let wide = verbatim(path).ok()?;
+    let mut input = wide.clone();
+    input.push(0);
+    let mut buf = vec![0u16; wide.len() + 64];
+    loop {
+        // SAFETY: `input` is NUL-terminated; `buf` is writable for its length.
+        let n = unsafe { GetLongPathNameW(input.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+            as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            buf.truncate(n);
+            break;
+        }
+        buf.resize(n + 1, 0);
+    }
+    let long = String::from_utf16_lossy(&buf);
+    let plain = match long.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => long.strip_prefix(r"\\?\").unwrap_or(&long).to_string(),
+    };
+    Some(PathBuf::from(plain))
+}
+
 /// The name in `data`, without its terminating NUL.
 fn file_name(data: &WIN32_FIND_DATAW) -> &[u16] {
     let len = data.cFileName.iter().position(|&c| c == 0);
@@ -161,15 +197,19 @@ struct Dir {
     key: String,
 }
 
-struct Walker {
+struct Walker<'c> {
+    cancel: &'c AtomicBool,
     excluded: HashSet<String>,
     next_frn: AtomicU64,
     found: Mutex<Vec<RawEntry>>,
 }
 
-impl Walker {
+impl Walker<'_> {
     /// Record the children of `dir` and spawn a task for each subdirectory.
     fn list<'s>(&'s self, scope: &Scope<'s>, dir: Dir) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         // An error (access denied, vanished, ...) leaves the directory listed
         // by its parent, with no children.
         let Ok((mut find, mut data)) = Find::first(&dir.path) else {

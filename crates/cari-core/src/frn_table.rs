@@ -16,7 +16,7 @@ const MIN_CELLS: usize = 8;
 
 #[derive(Clone)]
 pub(crate) struct FrnTable {
-    cells: Vec<u32>,
+    pub(crate) cells: Vec<u32>,
     /// Non-`EMPTY` cells (live plus tombstones); bounds probe lengths.
     used: usize,
 }
@@ -71,6 +71,13 @@ impl FrnTable {
 
     /// Double the table and re-insert every registered slot. Tombstones are
     /// dropped.
+    /// Makes room for `more` further inserts without growing.
+    pub(crate) fn reserve(&mut self, more: usize, entries: &[Entry]) {
+        while (self.used + more) * 4 > self.cells.len() * 3 {
+            self.grow(entries);
+        }
+    }
+
     fn grow(&mut self, entries: &[Entry]) {
         let old = std::mem::take(&mut self.cells);
         self.cells = vec![EMPTY; (old.len() * 2).max(MIN_CELLS)];

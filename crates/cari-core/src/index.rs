@@ -411,6 +411,23 @@ impl VolumeIndex {
         slots.len()
     }
 
+    /// Makes room for `additional` more entries, so that many inserts do
+    /// not reallocate (which copies every entry). Live writers call it
+    /// before the index is shared, where the copy costs no lock time.
+    pub fn reserve(&mut self, additional: usize) {
+        let mean_name = self.names.len() / self.entries.len().max(1) + 1;
+        self.entries.reserve(additional);
+        self.child_count.reserve(additional);
+        self.names.reserve(additional * mean_name);
+        self.lowers.reserve(additional * mean_name);
+        self.by_frn.reserve(additional, &self.entries);
+    }
+
+    /// Room for further entries before a reallocation.
+    pub fn spare_capacity(&self) -> usize {
+        self.entries.capacity() - self.entries.len()
+    }
+
     /// Apply new metadata to every link of `frn`.
     pub fn update_meta(&mut self, frn: u64, meta: &Meta) {
         let slots = self.find(frn);
@@ -646,6 +663,20 @@ mod tests {
 
     fn raw(frn: u64, parent: u64, name: &str, is_dir: bool) -> RawEntry {
         RawEntry { frn, parent_frn: parent, name: name.to_string(), is_dir, size: 0, mtime: 0, ctime: 0, attrs: 0 }
+    }
+
+    #[test] fn reserved_room_takes_inserts_without_reallocating() {
+        let mut ix = VolumeIndex::build(vol(), vec![raw(5, 5, ".", true)]);
+        ix.reserve(100);
+        assert!(ix.spare_capacity() >= 100);
+        let entries = ix.entries.as_ptr();
+        let cells = ix.by_frn.cells.as_ptr();
+        for i in 0..100 {
+            ix.insert(raw(100 + i, 5, &format!("f{i}"), false));
+        }
+        assert_eq!(ix.entries.as_ptr(), entries);
+        assert_eq!(ix.by_frn.cells.as_ptr(), cells);
+        assert_eq!(ix.live_len(), 101);
     }
 
     #[test] fn builds_paths() {

@@ -5,9 +5,11 @@
 //! `Snapshot`.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use lz4_flex::frame::{FrameDecoder, FrameEncoder, FrameInfo};
 use serde::{Deserialize, Serialize};
@@ -47,7 +49,18 @@ struct Snapshot<'a> {
     orphans: Vec<(u32, u64)>,
 }
 
+/// One lock per index file: two saves of the same file (a live save and a
+/// load's save, say) would otherwise write the same `.tmp` at once.
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(locks.entry(path.to_path_buf()).or_default())
+}
+
 fn write_payload(payload: &[u8], path: &Path) -> io::Result<()> {
+    let lock = path_lock(path);
+    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let tmp = path.with_extension("tmp");
     let done = write_synced(payload, &tmp).and_then(|()| fs::rename(&tmp, path));
     if done.is_err() {

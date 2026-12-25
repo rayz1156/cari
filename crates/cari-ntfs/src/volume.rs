@@ -517,6 +517,13 @@ impl NtfsVolume {
         &self.volume
     }
 
+    /// The volume handle as a number, to register for device notifications
+    /// (an open handle keeps a removable drive from being ejected). Valid
+    /// while the volume lives.
+    pub fn raw_handle(&self) -> isize {
+        self.volume.0 as isize
+    }
+
     /// Cancels I/O pending on the volume handle from any thread, such as a
     /// `journal::read(.., wait = true)` blocked until a change: that read
     /// then fails with `ERROR_OPERATION_ABORTED`. A read that starts after

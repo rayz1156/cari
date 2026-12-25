@@ -278,3 +278,20 @@ fn random_churn_round_trips() {
         assert_same(&ix, &back);
     }
 }
+
+#[test]
+fn concurrent_saves_of_one_file_do_not_collide() {
+    let t = Temp::new("concurrent");
+    let path = t.file();
+    let ix = sample();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..10 {
+                    save(&ix, &path).expect("save");
+                }
+            });
+        }
+    });
+    assert_same(&ix, &load(&path).expect("load"));
+}

@@ -1,5 +1,8 @@
 //! Windows-specific helpers: elevation, user profiles, UI language.
 
+#[cfg(windows)]
+pub mod device;
+
 use std::path::Path;
 
 use cari_core::i18n::Lang;
