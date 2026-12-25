@@ -1,7 +1,7 @@
 //! Bilingual (Bahasa Melayu / English) user-facing text.
 
 /// Display language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Lang {
     Ms,
     En,

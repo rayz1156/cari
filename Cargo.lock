@@ -229,6 +229,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cari-ipc"
+version = "0.1.0"
+dependencies = [
+ "cari-core",
+ "postcard",
+ "serde",
+]
+
+[[package]]
 name = "cari-ntfs"
 version = "0.1.0"
 dependencies = [

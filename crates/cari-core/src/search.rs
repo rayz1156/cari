@@ -17,7 +17,7 @@ use crate::query::{Cmp, EntryKind, Node, Query, Term, TimeRange};
 /// Slots per work item; `cancel` is checked once per chunk.
 const CHUNK: u32 = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SortKey {
     Name,
     Path,
