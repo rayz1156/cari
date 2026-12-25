@@ -143,10 +143,9 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
-    use std::path::PathBuf;
     use std::time::{Duration, Instant, SystemTime};
 
-    use cari_cli::output::{self, Out, err_line, msg};
+    use cari_cli::output::{self, Offer, Out, Printed, err_line, msg};
     use cari_cli::remote::{Failure, Remote};
     use cari_core::VolumeIndex;
     use cari_core::fuzzy::{suggest, suggestion_term};
@@ -173,8 +172,9 @@ mod app {
 
     /// `cari cari`. The query is parsed first, so a mistake in it is
     /// reported at once. Then the indexer is asked; if it is not running,
-    /// or stops answering part way, the volumes are loaded here and the
-    /// rows already printed are not printed again.
+    /// is another version, or stops answering part way, the volumes are
+    /// loaded here and the rows already printed (matched by path) are not
+    /// printed again.
     pub fn search(lang: Lang, args: &SearchArgs) -> u8 {
         let text = args.query.join(" ");
         let q = match query::parse(&text, chrono::Local::now()) {
@@ -185,18 +185,45 @@ mod app {
             }
         };
         let mut out = Out::new(std::io::stdout().lock());
-        let mut written = 0usize;
         let failure = match Remote::connect() {
             Ok(mut remote) => {
-                match search_remote(lang, args, &text, &mut remote, &mut out, &mut written) {
+                let mut printed = Printed::new(args.limit, true);
+                match search_remote(lang, args, &text, &mut remote, &mut out, &mut printed) {
                     Ok(code) => return code,
+                    Err(f @ Failure::Indexer(_)) => {
+                        printed.stop_tracking();
+                        return fallback(lang, args, &q, &mut out, printed, f);
+                    }
                     Err(f) => f,
                 }
             }
             Err(f) => f,
         };
+        fallback(
+            lang,
+            args,
+            &q,
+            &mut out,
+            Printed::new(args.limit, false),
+            failure,
+        )
+    }
+
+    /// What to do when the indexer could not answer the whole search.
+    fn fallback(
+        lang: Lang,
+        args: &SearchArgs,
+        q: &Query,
+        out: &mut StdoutOut,
+        printed: Printed,
+        failure: Failure,
+    ) -> u8 {
         match failure {
-            Failure::Indexer(_) => search_local(lang, args, &q, &mut out, written),
+            Failure::Indexer(_) => search_local(lang, args, q, out, printed),
+            Failure::OldIndexer => {
+                err_line(t(lang, Msg::WarnOldIndexer));
+                search_local(lang, args, q, out, printed)
+            }
             Failure::Server(m) => {
                 let _ = out.flush();
                 err_line(&m);
@@ -220,7 +247,7 @@ mod app {
         }
     }
 
-    /// `cari cari` answered by the indexer. `written` counts the rows
+    /// `cari cari` answered by the indexer. `printed` holds the rows
     /// printed, also when this fails.
     fn search_remote(
         lang: Lang,
@@ -228,7 +255,7 @@ mod app {
         text: &str,
         remote: &mut Remote,
         out: &mut StdoutOut,
-        written: &mut usize,
+        printed: &mut Printed,
     ) -> Result<u8, Failure> {
         let req = SearchReq {
             seq: 0,
@@ -241,19 +268,24 @@ mod app {
             lang,
         };
         let found = remote.search(req, args.limit, &mut |row| {
+            match printed.offer(&row.path) {
+                Offer::Print => {}
+                Offer::Skip => return Ok(true),
+                Offer::Full => return Ok(false),
+            }
             let line = if args.json {
                 output::json_row(row)
             } else {
                 row.path.clone()
             };
             out.line(&line)?;
-            *written += 1;
-            Ok(!out.is_closed())
+            Ok(!out.is_closed() && !printed.is_full())
         })?;
         out.flush().map_err(Failure::Output)?;
         let total = usize::try_from(found.total).unwrap_or(usize::MAX);
         if !args.json {
-            // Which volumes are stale, only when some is.
+            // Which volumes are stale, only when some is. If the indexer
+            // cannot say, the note stays, without names.
             let stale_roots: Vec<String> = if found.stale {
                 remote
                     .status()
@@ -268,7 +300,14 @@ mod app {
                 Vec::new()
             };
             let took = Duration::from_millis(u64::from(found.elapsed_ms));
-            err_line(&output::summary(lang, *written, total, took, &stale_roots));
+            err_line(&output::summary(
+                lang,
+                printed.count(),
+                total,
+                took,
+                found.stale,
+                &stale_roots,
+            ));
             if total == 0 {
                 for line in output::suggestions(lang, &found.suggestions) {
                     err_line(&line);
@@ -278,16 +317,17 @@ mod app {
         Ok(if total > 0 { HITS } else { NO_HITS })
     }
 
-    /// `cari cari` over volumes loaded here. The first `skip` rows were
-    /// already printed (by the indexer, before it stopped answering).
+    /// `cari cari` over volumes loaded here. `printed` holds the rows the
+    /// indexer printed before it stopped answering; they are not printed
+    /// again.
     fn search_local(
         lang: Lang,
         args: &SearchArgs,
         q: &Query,
         out: &mut StdoutOut,
-        skip: usize,
+        mut printed: Printed,
     ) -> u8 {
-        let Some((volumes, _)) = load_here(lang, false) else {
+        let Some(volumes) = load_here(lang, false) else {
             let _ = out.flush();
             return ERROR;
         };
@@ -299,10 +339,11 @@ mod app {
         let hidden_refs: Vec<Option<&FixedBitSet>> = hidden.iter().map(Some).collect();
         let indexes: Vec<&VolumeIndex> = volumes.iter().map(|v| &v.index).collect();
         let opts = SearchOptions {
+            // Rows already printed may come again and are skipped.
             limit: if args.limit == 0 {
                 usize::MAX
             } else {
-                args.limit
+                args.limit.saturating_add(printed.count())
             },
             sort: sort_key(args.sort),
             descending: args.desc,
@@ -317,16 +358,22 @@ mod app {
         let written = result
             .hits
             .iter()
-            .skip(skip)
             .try_for_each(|h| {
                 let v = &volumes[usize::from(h.vol)];
+                let path = v.index.full_path(h.idx);
+                match printed.offer(&path) {
+                    Offer::Print => {}
+                    Offer::Skip => return Ok(()),
+                    Offer::Full => return Err(None),
+                }
                 let line = if args.json {
-                    output::json_hit(&v.index, h.idx, v.stale)
+                    output::json_hit_at(&v.index, h.idx, &path, v.stale)
                 } else {
-                    v.index.full_path(h.idx)
+                    path
                 };
-                out.line(&line)
+                out.line(&line).map_err(Some)
             })
+            .or_else(|e| e.map_or(Ok(()), Err))
             .and_then(|()| out.flush());
         if let Err(e) = written {
             return output_error(lang, &e);
@@ -340,9 +387,10 @@ mod app {
                 .collect();
             err_line(&output::summary(
                 lang,
-                result.hits.len(),
+                printed.count(),
                 result.total,
                 took,
+                !stale_roots.is_empty(),
                 &stale_roots,
             ));
             if result.total == 0
@@ -369,6 +417,10 @@ mod app {
         };
         match failure {
             Failure::Indexer(_) => status_local(lang, rescan),
+            Failure::OldIndexer => {
+                err_line(t(lang, Msg::WarnOldIndexer));
+                status_local(lang, rescan)
+            }
             Failure::Server(m) => {
                 err_line(&m);
                 ERROR
@@ -403,12 +455,12 @@ mod app {
     /// `status` over volumes loaded here (`rescan`: walked or scanned
     /// again).
     fn status_local(lang: Lang, rescan: bool) -> u8 {
-        let Some((volumes, dirs)) = load_here(lang, rescan) else {
+        let Some(volumes) = load_here(lang, rescan) else {
             return ERROR;
         };
         let statuses: Vec<VolumeStatus> = volumes
             .iter()
-            .map(|v| output::volume_status(v, index_age(&dirs, v.index.info().serial)))
+            .map(|v| output::volume_status(v, index_age(v)))
             .collect();
         print_status(lang, None, &statuses)
     }
@@ -435,29 +487,27 @@ mod app {
         HITS
     }
 
-    /// Age of the newest index file of volume `serial` in `dirs`; `None`
-    /// when there is none.
-    fn index_age(dirs: &[PathBuf], serial: u32) -> Option<Duration> {
-        dirs.iter()
-            .filter_map(|d| {
-                std::fs::metadata(paths::index_path_in(d, serial))
-                    .and_then(|m| m.modified())
-                    .ok()
-            })
-            .max()
-            .map(|newest| SystemTime::now().duration_since(newest).unwrap_or_default())
+    /// Age of the index file `v` was loaded from or saved to; `None` when
+    /// there is none.
+    fn index_age(v: &LoadedVolume) -> Option<Duration> {
+        let file = v.index_file.as_ref()?;
+        let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
+        Some(
+            SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or_default(),
+        )
     }
 
     /// Loads every volume here and reports problems on stderr. Returns the
-    /// volumes and the folders whose index files may have been read; `None`
-    /// (after an error message) when no volume loaded.
+    /// volumes; `None` (after an error message) when no volume loaded.
     ///
     /// Elevated, the index files are the protected ones the elevated
     /// indexer uses; the folder is held while they are written. Not
     /// elevated, they are the data folder's, and the elevated indexer's
     /// (which the user may read, not write) are read too: the newer file
     /// of a volume loaded as saved is used.
-    fn load_here(lang: Lang, rescan: bool) -> Option<(Vec<LoadedVolume>, Vec<PathBuf>)> {
+    fn load_here(lang: Lang, rescan: bool) -> Option<Vec<LoadedVolume>> {
         // The settings' exclusions apply here too. An unusable settings
         // file means the defaults; the indexer logs why.
         let dir = match paths::data_dir() {
@@ -468,7 +518,7 @@ mod app {
             }
         };
         let _ = load::apply_settings(&dir);
-        let (volumes, errors, dirs) = if cari_win::is_elevated() {
+        let (volumes, errors) = if cari_win::is_elevated() {
             let sid = cari_win::current_user_sid().unwrap_or_default();
             let protected = match cari_cli::hooks::protected_dir(&dir, &sid) {
                 Ok(p) => p,
@@ -481,12 +531,10 @@ mod app {
                 }
             };
             let never = std::sync::atomic::AtomicBool::new(false);
-            let (volumes, errors) = load::load_all_at(protected.path(), rescan, &never, true);
-            (volumes, errors, vec![protected.path().to_path_buf()])
+            load::load_all_at(protected.path(), rescan, &never, true)
         } else {
             let indexer_dir = dir.join(paths::INDEXER_DIR);
-            let (volumes, errors) = load::load_all_also_reading(&dir, &indexer_dir, rescan);
-            (volumes, errors, vec![dir, indexer_dir])
+            load::load_all_also_reading(&dir, &indexer_dir, rescan)
         };
         for line in output::load_problems(lang, &volumes, &errors) {
             err_line(&line);
@@ -495,7 +543,7 @@ mod app {
             err_line(t(lang, Msg::ErrNoVolumes));
             return None;
         }
-        Some((volumes, dirs))
+        Some(volumes)
     }
 
     /// The default privacy filter: one hidden set per volume, in order, built

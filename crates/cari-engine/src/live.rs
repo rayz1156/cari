@@ -1541,6 +1541,7 @@ mod tests {
             stale: false,
             save_error: None,
             warnings: Vec::new(),
+            index_file: None,
         }
     }
 
@@ -2388,6 +2389,7 @@ mod tests {
                 stale: false,
                 save_error: None,
                 warnings: Vec::new(),
+                index_file: None,
             }],
             data.0.clone(),
         );

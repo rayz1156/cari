@@ -67,6 +67,12 @@ pub enum Msg {
     IndexerNotRunning,
     /// `indeks-semula` handed to the running indexer.
     ReindexStarted,
+    /// Appended to [`Msg::Summary`] when the results may be out of date but
+    /// which volumes is not known.
+    SummaryStaleGeneric,
+    /// The running indexer is an older version that this CLI cannot talk
+    /// to; the volumes are loaded here instead.
+    WarnOldIndexer,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -159,6 +165,14 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::En, Msg::ReindexStarted) => {
             "The indexer is rebuilding the index in the background; run status to follow it"
+        }
+        (Lang::Ms, Msg::SummaryStaleGeneric) => " · hasil mungkin lapuk",
+        (Lang::En, Msg::SummaryStaleGeneric) => " · results may be stale",
+        (Lang::Ms, Msg::WarnOldIndexer) => {
+            "Pengindeks yang berjalan ialah versi lebih lama; indeks dimuatkan di sini"
+        }
+        (Lang::En, Msg::WarnOldIndexer) => {
+            "The running indexer is an older version; loading the index here instead"
         }
     }
 }

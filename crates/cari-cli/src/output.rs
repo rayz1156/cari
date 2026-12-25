@@ -126,9 +126,14 @@ pub fn rfc3339(filetime: i64) -> Option<String> {
 /// One NDJSON result line: `path`, `name`, `size`, `modified`, `created`
 /// (RFC 3339 UTC, or null), `is_dir` and `stale` (the volume's flag).
 pub fn json_hit(ix: &VolumeIndex, idx: u32, stale: bool) -> String {
+    json_hit_at(ix, idx, &ix.full_path(idx), stale)
+}
+
+/// [`json_hit`] when the entry's full path is already known.
+pub fn json_hit_at(ix: &VolumeIndex, idx: u32, path: &str, stale: bool) -> String {
     let e = ix.entry(idx);
     json_line(
-        &ix.full_path(idx),
+        path,
         ix.name(idx),
         e.size,
         e.mtime,
@@ -167,13 +172,15 @@ fn json_line(
     .to_string()
 }
 
-/// The search summary: shown and total counts, search time, and a note
-/// naming the volumes whose index may be out of date (`stale_roots`).
+/// The search summary: shown and total counts, search time, and, when
+/// `stale`, a note naming the volumes whose index may be out of date
+/// (`stale_roots`), or a generic note when which ones is not known.
 pub fn summary(
     lang: Lang,
     shown: usize,
     total: usize,
     took: Duration,
+    stale: bool,
     stale_roots: &[String],
 ) -> String {
     let mut s = msg(
@@ -191,8 +198,90 @@ pub fn summary(
             Msg::SummaryStale,
             &[("roots", &stale_roots.join(", "))],
         ));
+    } else if stale {
+        s.push_str(t(lang, Msg::SummaryStaleGeneric));
     }
     s
+}
+
+/// What [`Printed::offer`] says to do with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Print it.
+    Print,
+    /// Already printed: skip it.
+    Skip,
+    /// The limit is reached: print nothing more.
+    Full,
+}
+
+/// The rows a search has printed so far, by full path, so that a second
+/// snapshot of the results (the search started again after the indexer
+/// swapped its volumes, or the volumes loaded here after the indexer went
+/// away) prints only the rows not printed yet. Rows can move between
+/// snapshots, so they are matched by path, never by position.
+///
+/// A path is remembered as a 128-bit keyed hash, not as text, so that
+/// printing millions of rows costs tens of megabytes, not hundreds; two
+/// paths sharing a hash is too unlikely to matter.
+pub struct Printed {
+    keys: (std::hash::RandomState, std::hash::RandomState),
+    paths: std::collections::HashSet<u128>,
+    track: bool,
+    count: usize,
+    limit: usize,
+}
+
+impl Printed {
+    /// `limit` 0 means no limit. With `track` false nothing is remembered
+    /// (the last snapshot, which no other follows).
+    pub fn new(limit: usize, track: bool) -> Printed {
+        Printed {
+            keys: Default::default(),
+            paths: std::collections::HashSet::new(),
+            track,
+            count: 0,
+            limit,
+        }
+    }
+
+    /// Stops remembering new rows; rows already remembered are still
+    /// skipped.
+    pub fn stop_tracking(&mut self) {
+        self.track = false;
+    }
+
+    /// Decides about the row at `path`, and counts it when it is to be
+    /// printed.
+    pub fn offer(&mut self, path: &str) -> Offer {
+        if self.is_full() {
+            return Offer::Full;
+        }
+        let key = self.key(path);
+        if self.paths.contains(&key) {
+            return Offer::Skip;
+        }
+        if self.track {
+            self.paths.insert(key);
+        }
+        self.count += 1;
+        Offer::Print
+    }
+
+    fn key(&self, path: &str) -> u128 {
+        use std::hash::BuildHasher;
+        (u128::from(self.keys.0.hash_one(path)) << 64) | u128::from(self.keys.1.hash_one(path))
+    }
+
+    /// Rows printed.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Whether the limit is reached.
+    pub fn is_full(&self) -> bool {
+        self.limit != 0 && self.count >= self.limit
+    }
 }
 
 /// The "did you mean" lines: a heading, then one indented name per line.
@@ -365,15 +454,90 @@ mod tests {
     #[test]
     fn summary_names_the_stale_volumes() {
         let d = Duration::from_millis(12);
-        assert_eq!(summary(Lang::En, 3, 7, d, &[]), "3 of 7 results (12 ms)");
         assert_eq!(
-            summary(Lang::Ms, 3, 7, d, &[r"G:\".to_string()]),
+            summary(Lang::En, 3, 7, d, false, &[]),
+            "3 of 7 results (12 ms)"
+        );
+        assert_eq!(
+            summary(Lang::Ms, 3, 7, d, true, &[r"G:\".to_string()]),
             r"3 daripada 7 hasil (12 ms) · G:\ mungkin lapuk"
         );
         assert_eq!(
-            summary(Lang::En, 1, 1, d, &[r"E:\".to_string(), r"G:\".to_string()]),
+            summary(
+                Lang::En,
+                1,
+                1,
+                d,
+                true,
+                &[r"E:\".to_string(), r"G:\".to_string()]
+            ),
             r"1 of 1 results (12 ms) · E:\, G:\ may be stale"
         );
+        // Stale, but which volumes is unknown: the note stays, unnamed.
+        assert_eq!(
+            summary(Lang::En, 1, 1, d, true, &[]),
+            "1 of 1 results (12 ms) · results may be stale"
+        );
+        assert_eq!(
+            summary(Lang::Ms, 1, 1, d, true, &[]),
+            "1 daripada 1 hasil (12 ms) · hasil mungkin lapuk"
+        );
+    }
+
+    /// Feeds `rows` to `p`; returns the rows printed.
+    fn feed(p: &mut Printed, rows: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in rows {
+            match p.offer(r) {
+                Offer::Print => out.push(r.clone()),
+                Offer::Skip => {}
+                Offer::Full => break,
+            }
+        }
+        out
+    }
+
+    /// Snapshot A printed `k` rows; snapshot B (the search started again,
+    /// or the volumes loaded here) has a row inserted and one deleted
+    /// before position `k`. Merged, nothing repeats and nothing of B is
+    /// left out.
+    #[test]
+    fn merging_a_second_snapshot_neither_repeats_nor_drops_rows() {
+        let a: Vec<String> = (0..10).map(|i| format!(r"C:\a{i}")).collect();
+        let mut b = a.clone();
+        b.remove(2); // a2 deleted
+        b.insert(1, r"C:\x".to_string()); // x inserted
+        for (k, limit) in [(5, 0), (5, 8), (0, 0), (10, 0), (3, 4), (5, 5)] {
+            let mut p = Printed::new(limit, true);
+            let mut out = feed(&mut p, &a[..k]);
+            out.extend(feed(&mut p, &b));
+            // A's first k rows, then every row of B not among them, in B's
+            // order: nothing twice, and nothing of B left out.
+            let mut want: Vec<String> = a[..k].to_vec();
+            want.extend(b.iter().filter(|r| !a[..k].contains(r)).cloned());
+            if limit > 0 {
+                want.truncate(limit);
+            }
+            assert_eq!(out, want, "k {k} limit {limit}");
+            assert_eq!(p.count(), out.len());
+            assert!(out.contains(&r"C:\x".to_string()) || limit > 0 && out.len() == limit);
+        }
+    }
+
+    #[test]
+    fn printed_without_tracking_only_counts() {
+        let mut p = Printed::new(2, false);
+        assert!(matches!(p.offer("a"), Offer::Print));
+        assert!(matches!(p.offer("a"), Offer::Print));
+        assert!(p.is_full());
+        assert!(matches!(p.offer("b"), Offer::Full));
+        // Rows remembered while tracking are still skipped afterwards.
+        let mut p = Printed::new(0, true);
+        assert!(matches!(p.offer("a"), Offer::Print));
+        p.stop_tracking();
+        assert!(matches!(p.offer("a"), Offer::Skip));
+        assert!(matches!(p.offer("b"), Offer::Print));
+        assert!(matches!(p.offer("b"), Offer::Print));
     }
 
     /// The same entry printed from the index (local) and from a row sent by

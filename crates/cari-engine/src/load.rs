@@ -72,6 +72,9 @@ pub struct LoadedVolume {
     /// journal could not be read (every run will rescan), or the volume
     /// could not be opened for the fast path (it was walked instead).
     pub warnings: Vec<String>,
+    /// The index file this index was read from, or saved to; `None` when
+    /// neither (not saved, or the save failed).
+    pub index_file: Option<PathBuf>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -111,6 +114,11 @@ impl Ctl<'_> {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// `path` when a save just written there succeeded.
+    fn saved_to(&self, path: &Path, save_error: &Option<io::Error>) -> Option<PathBuf> {
+        (self.save && !self.cancelled() && save_error.is_none()).then(|| path.to_path_buf())
     }
 
     /// Saves `ix` unless told not to; `None` when not saved or saved.
@@ -687,6 +695,7 @@ fn load_fast_ctl(
             stale: false,
             save_error,
             warnings: Vec::new(),
+            index_file: Some(path.to_path_buf()),
         });
     }
     rescan(src, info, path, ctl)
@@ -767,6 +776,7 @@ fn rescan(
     ix.usn = usn;
     let save_error = ctl.save(&ix, path);
     Ok(LoadedVolume {
+        index_file: ctl.saved_to(path, &save_error),
         index: ix,
         mode: Mode::Fast,
         stale: false,
@@ -809,15 +819,16 @@ fn load_slow_ctl(
     ctl: Ctl,
 ) -> Result<LoadedVolume, LoadError> {
     let saved = saved_index(&info, path, ctl.also_read);
-    let stale = |index, warnings| LoadedVolume {
+    let stale = |(index, file), warnings| LoadedVolume {
         index,
         mode: Mode::Slow,
         stale: true,
         save_error: None,
         warnings,
+        index_file: Some(file),
     };
-    if !force_rescan && let Some(ix) = saved {
-        return Ok(stale(ix, Vec::new()));
+    if !force_rescan && let Some(found) = saved {
+        return Ok(stale(found, Vec::new()));
     }
     let walked = walk();
     if ctl.cancelled() {
@@ -829,13 +840,14 @@ fn load_slow_ctl(
         Err(e) => {
             let warning = format!("the root could not be read ({e}); saved index kept");
             return saved
-                .map(|ix| stale(ix, vec![warning]))
+                .map(|found| stale(found, vec![warning]))
                 .ok_or(LoadError::RootUnreadable(e));
         }
     };
     let ix = VolumeIndex::build(info, raws);
     let save_error = ctl.save(&ix, path);
     Ok(LoadedVolume {
+        index_file: ctl.saved_to(path, &save_error),
         index: ix,
         mode: Mode::Slow,
         stale: false,
@@ -848,8 +860,12 @@ fn load_slow_ctl(
 /// the file of the same name in `also_read`, the newer first. The file is
 /// named after the serial; the root must match too, or its paths would
 /// point at another drive letter. A file that does not load or match gives
-/// way to the other.
-fn saved_index(info: &VolumeInfo, path: &Path, also_read: Option<&Path>) -> Option<VolumeIndex> {
+/// way to the other. Returns the index and the file it was read from.
+fn saved_index(
+    info: &VolumeInfo,
+    path: &Path,
+    also_read: Option<&Path>,
+) -> Option<(VolumeIndex, PathBuf)> {
     let mut files = vec![path.to_path_buf()];
     if let (Some(dir), Some(name)) = (also_read, path.file_name()) {
         files.push(dir.join(name));
@@ -857,10 +873,11 @@ fn saved_index(info: &VolumeInfo, path: &Path, also_read: Option<&Path>) -> Opti
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     // Newest first; a file whose time is unknown last.
     files.sort_by_key(|p| std::cmp::Reverse(modified(p)));
-    files.iter().find_map(|p| {
-        persist::load(p)
+    files.into_iter().find_map(|p| {
+        persist::load(&p)
             .ok()
             .filter(|ix| ix.info().serial == info.serial && ix.info().root == info.root)
+            .map(|ix| (ix, p))
     })
 }
 
@@ -1453,6 +1470,7 @@ mod tests {
         assert!(searchable(&v.index, 2));
         assert!(v.save_error.is_none());
         assert!(!t.index().exists());
+        assert_eq!(v.index_file, None);
     }
 
     #[test]
@@ -1538,12 +1556,14 @@ mod tests {
         let v = slow_also_reading(&own.index(), &other.0, &no_walk).unwrap();
         assert!(v.stale);
         assert!(searchable(&v.index, 60) && !searchable(&v.index, 50));
+        assert_eq!(v.index_file, Some(other.index()));
 
         // Now the own file is the newer one.
         std::thread::sleep(Duration::from_millis(50));
         save_index_with(&own.index(), 50, "milik-sendiri.txt");
         let v = slow_also_reading(&own.index(), &other.0, &no_walk).unwrap();
         assert!(searchable(&v.index, 50) && !searchable(&v.index, 60));
+        assert_eq!(v.index_file, Some(own.index()));
         // Reading never writes the other folder's file.
         assert!(persist::load(&other.index()).is_ok());
     }
@@ -1558,6 +1578,7 @@ mod tests {
 
         let v = slow_also_reading(&own.index(), &other.0, &no_walk).unwrap();
         assert!(searchable(&v.index, 50));
+        assert_eq!(v.index_file, Some(own.index()));
 
         // Only the other folder has one: it is used, and nothing is walked.
         let empty = Temp::new("slow-also-none");
@@ -1565,6 +1586,15 @@ mod tests {
         let v = slow_also_reading(&empty.index(), &other.0, &no_walk).unwrap();
         assert!(v.stale && searchable(&v.index, 60));
         assert!(!empty.index().exists());
+        assert_eq!(v.index_file, Some(other.index()));
+
+        // A fresh walk records the file it saved; one told not to save, none.
+        let walked_dir = Temp::new("slow-also-walk");
+        let v = slow_also_reading(&walked_dir.index(), &walked_dir.0.join("none"), &|| {
+            Ok(walked())
+        })
+        .unwrap();
+        assert_eq!(v.index_file, Some(walked_dir.index()));
     }
 
     #[test]

@@ -483,8 +483,15 @@ fn cli_sees_new_file_via_indexer_without_reindex() {
     let f = Fixture::new("ix-new");
     let _ix = f.start_indexer();
     std::fs::write(f.root.0.join("baharu-sekali.txt"), b"x").unwrap();
-    std::thread::sleep(Duration::from_secs(1));
-    let o = f.run("en", &["cari", "baharu-sekali"]);
+    // The indexer picks the change up within moments; give it 5 s.
+    let started = Instant::now();
+    let o = loop {
+        let o = f.run("en", &["cari", "baharu-sekali"]);
+        if o.status.code() == Some(0) || started.elapsed() > Duration::from_secs(5) {
+            break o;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(
         stdout(&o).trim_end(),
@@ -492,6 +499,46 @@ fn cli_sees_new_file_via_indexer_without_reindex() {
     );
     // Kept current: no stale note.
     assert!(!stderr(&o).contains("may be stale"), "{}", stderr(&o));
+}
+
+#[test]
+fn closed_stdout_on_the_indexer_path_does_not_panic() {
+    let f = Fixture::new("ix-pipe");
+    let many = f.root.0.join("banyak");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..3000 {
+        std::fs::write(
+            many.join(format!("fail-yang-agak-panjang-namanya-{i:05}.txt")),
+            b"",
+        )
+        .unwrap();
+    }
+    let _ix = f.start_indexer();
+    let mut child = f
+        .command("en", &["cari", "fail-yang", "--limit", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Read one byte, then hang up, like `| head -c 1`.
+    let mut out = child.stdout.take().unwrap();
+    let mut byte = [0u8; 1];
+    out.read_exact(&mut byte).unwrap();
+    drop(out);
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(status.code(), Some(0), "{err}");
+    // Answered by the indexer, which is current: loaded here, from the
+    // index file it saved, the results would carry the stale note.
+    assert!(err.contains("of 3000 results"), "{err}");
+    assert!(!err.contains("stale"), "{err}");
 }
 
 #[test]

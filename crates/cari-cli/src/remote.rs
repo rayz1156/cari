@@ -5,13 +5,17 @@
 //! §7.11-3); it only looks for one, for [`CONNECT_TIMEOUT`]. Each answer
 //! must arrive within [`REPLY_TIMEOUT`]: an indexer that hangs has its
 //! connection shut ([`PipeConn::shutdown`]), and the caller loads the
-//! volumes itself, as it does when no indexer runs.
+//! volumes itself, as it does when no indexer runs. The `Hello` gets
+//! only [`HELLO_TIMEOUT`]: an indexer still loading its volumes is not
+//! worth waiting for when the command line can load them itself.
 //!
 //! Results are paged by `next_offset` (positions the client may not see
 //! are skipped, so the number of rows says nothing about where a page
 //! ended). An `Error` with an empty message means the search was replaced
-//! or its volumes changed: the search starts again, quietly, and rows
-//! already handed out are not handed out again.
+//! or its volumes changed: the search starts again, quietly, and its rows
+//! are handed out from the start; the caller skips those it already
+//! printed, by path ([`crate::output::Printed`]), since rows can move
+//! between the two snapshots.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,9 +31,11 @@ use cari_ipc::proto::{
 
 /// How long to look for a running indexer.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
-/// Longest wait for one answer. The first answer can wait for the indexer
-/// to finish loading its volumes; a search over millions of entries can
-/// take seconds.
+/// Longest wait for the answer to `Hello`, which the indexer sends once
+/// its volumes are loaded.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for one answer after the `Hello`: a search over millions
+/// of entries can take seconds.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most rows asked for at once (the indexer may send fewer).
 pub const PAGE: usize = 10_000;
@@ -43,6 +49,9 @@ const RETRY_PAUSE: Duration = Duration::from_millis(25);
 pub enum Failure {
     /// No indexer, or it stopped answering properly: load locally instead.
     Indexer(io::Error),
+    /// The indexer answered the `Hello` but speaks another version of the
+    /// protocol (or refused the `Hello`): load locally instead, and say so.
+    OldIndexer,
     /// The indexer refused the request with this message (already in the
     /// request's language).
     Server(String),
@@ -73,6 +82,7 @@ pub struct Searched {
 pub struct Remote {
     conn: PipeConn,
     watchdog: Watchdog,
+    reply_timeout: Duration,
     elevated: bool,
     seq: u64,
 }
@@ -83,30 +93,41 @@ impl Remote {
     pub fn connect() -> Result<Remote, Failure> {
         let sid = cari_win::current_user_sid()?;
         let conn = PipeClient::connect(&indexer_pipe_name(&sid), CONNECT_TIMEOUT)?;
-        Remote::handshake(conn, REPLY_TIMEOUT)
+        Remote::handshake(conn, HELLO_TIMEOUT, REPLY_TIMEOUT)
     }
 
-    /// Says `Hello` on `conn`, waiting at most `reply_timeout` for each
-    /// answer from then on.
-    pub fn handshake(conn: PipeConn, reply_timeout: Duration) -> Result<Remote, Failure> {
+    /// Says `Hello` on `conn`, waiting at most `hello_timeout` for its
+    /// answer and `reply_timeout` for each answer from then on.
+    ///
+    /// An answer this version cannot use (another protocol version, a
+    /// refusal, a frame it cannot read) is [`Failure::OldIndexer`]; no
+    /// answer at all is [`Failure::Indexer`].
+    pub fn handshake(
+        conn: PipeConn,
+        hello_timeout: Duration,
+        reply_timeout: Duration,
+    ) -> Result<Remote, Failure> {
         let closer = conn.try_clone()?;
         let mut remote = Remote {
             conn,
-            watchdog: Watchdog::start(closer, reply_timeout)?,
+            watchdog: Watchdog::start(closer)?,
+            reply_timeout,
             elevated: false,
             seq: 0,
         };
-        match remote.ask(&Request::Hello {
+        let hello = Request::Hello {
             version: PROTO_VERSION,
-        })? {
-            Response::Hello {
+        };
+        match remote.ask_within(&hello, hello_timeout) {
+            Ok(Response::Hello {
                 version, elevated, ..
-            } if version == PROTO_VERSION => {
+            }) if version == PROTO_VERSION => {
                 remote.elevated = elevated;
                 Ok(remote)
             }
-            Response::Error { message, .. } if !message.is_empty() => Err(Failure::Server(message)),
-            other => Err(unexpected(&other).into()),
+            Ok(_) => Err(Failure::OldIndexer),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(Failure::OldIndexer),
+            Err(e) => Err(Failure::Indexer(e)),
         }
     }
 
@@ -116,8 +137,12 @@ impl Remote {
     }
 
     /// Runs `req` (its `seq` and `page` are set here) and hands each row,
-    /// in order, to `row`, until `limit` rows (0: all) or the end of the
-    /// results, or until `row` returns `false`.
+    /// in order, to `row`, until the end of the results or until `row`
+    /// returns `false`. `limit` (0: all) only sizes the pages: `row` says
+    /// when enough was printed.
+    ///
+    /// When the search has to start again, `row` is handed the new
+    /// results from the start, rows it already had included.
     pub fn search(
         &mut self,
         mut req: SearchReq,
@@ -125,12 +150,13 @@ impl Remote {
         row: &mut dyn FnMut(&HitRow) -> io::Result<bool>,
     ) -> Result<Searched, Failure> {
         let want = if limit == 0 { usize::MAX } else { limit };
-        // Rows handed to `row` over every attempt.
-        let mut delivered = 0usize;
         let mut retries = 0;
         'attempt: loop {
             self.seq += 1;
             req.seq = self.seq;
+            // After a restart, rows already printed come again: ask
+            // for full pages.
+            let want = if retries == 0 { want } else { want.max(PAGE) };
             req.page = page_size(want);
             let mut resp = self.ask(&Request::Search(req.clone()))?;
             let mut seen = 0usize;
@@ -156,22 +182,19 @@ impl Remote {
                         });
                         done.total = total;
                         done.stale |= stale;
-                        for r in rows.iter().take(want - seen) {
+                        for r in &rows {
                             seen += 1;
-                            if seen > delivered {
-                                delivered = seen;
-                                if !row(r).map_err(Failure::Output)? {
-                                    return Ok(done.clone());
-                                }
+                            if !row(r).map_err(Failure::Output)? {
+                                return Ok(done.clone());
                             }
                         }
-                        if seen >= want || seen as u64 >= total || next_offset <= offset {
+                        if seen as u64 >= total || next_offset <= offset {
                             return Ok(done.clone());
                         }
                         resp = self.ask(&Request::Page {
                             seq: req.seq,
                             offset: next_offset,
-                            count: page_size(want - seen),
+                            count: page_size(want.saturating_sub(seen).max(1)),
                         })?;
                     }
                     Response::Error { message, .. } if message.is_empty() => {
@@ -212,7 +235,12 @@ impl Remote {
 
     /// Sends `req` and reads its answer, within the reply timeout.
     fn ask(&mut self, req: &Request) -> io::Result<Response> {
-        self.watchdog.arm();
+        self.ask_within(req, self.reply_timeout)
+    }
+
+    /// Sends `req` and reads its answer, within `timeout`.
+    fn ask_within(&mut self, req: &Request, timeout: Duration) -> io::Result<Response> {
+        self.watchdog.arm(timeout);
         let r = write_frame(&mut self.conn, req, MAX_REQUEST)
             .and_then(|()| read_frame(&mut self.conn, MAX_RESPONSE));
         if self.watchdog.disarm() {
@@ -257,7 +285,7 @@ struct State {
 }
 
 impl Watchdog {
-    fn start(closer: PipeConn, timeout: Duration) -> io::Result<Watchdog> {
+    fn start(closer: PipeConn) -> io::Result<Watchdog> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
@@ -267,7 +295,7 @@ impl Watchdog {
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("cari-reply-watch".into())
-                .spawn(move || watch(&shared, &closer, timeout))?
+                .spawn(move || watch(&shared, &closer))?
         };
         Ok(Watchdog {
             shared,
@@ -282,9 +310,9 @@ impl Watchdog {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts the clock.
-    fn arm(&self) {
-        self.lock().deadline = Some(Instant::now());
+    /// Starts the clock: the answer must come within `timeout`.
+    fn arm(&self, timeout: Duration) {
+        self.lock().deadline = Some(Instant::now() + timeout);
         self.shared.cv.notify_all();
     }
 
@@ -305,8 +333,8 @@ impl Drop for Watchdog {
     }
 }
 
-/// The watchdog thread. `State::deadline` holds when the clock started.
-fn watch(shared: &Shared, closer: &PipeConn, timeout: Duration) {
+/// The watchdog thread. `State::deadline` holds when time runs out.
+fn watch(shared: &Shared, closer: &PipeConn) {
     let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         if state.quit {
@@ -317,8 +345,8 @@ fn watch(shared: &Shared, closer: &PipeConn, timeout: Duration) {
                 .cv
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner),
-            Some(started) => {
-                let left = timeout.saturating_sub(started.elapsed());
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     shared.fired.store(true, Ordering::SeqCst);
                     closer.shutdown();
@@ -344,6 +372,12 @@ mod tests {
     use cari_ipc::proto::{Lang, SortKey};
 
     use super::*;
+    use crate::output::{Offer, Printed};
+
+    /// [`Remote::handshake`] with the real timeouts.
+    fn shake(conn: PipeConn) -> Result<Remote, Failure> {
+        Remote::handshake(conn, HELLO_TIMEOUT, REPLY_TIMEOUT)
+    }
 
     /// A pipe server in this process that answers each request with
     /// `script` (`None`: no answer). Returns the requests it got once the
@@ -422,11 +456,18 @@ mod tests {
         }
     }
 
+    /// Searches as the command line does: each path printed once, up to
+    /// `limit` (0: all).
     fn collect(remote: &mut Remote, limit: usize) -> (Result<Searched, Failure>, Vec<String>) {
         let mut paths = Vec::new();
+        let mut printed = Printed::new(limit, true);
         let r = remote.search(req(), limit, &mut |r| {
-            paths.push(r.path.clone());
-            Ok(true)
+            match printed.offer(&r.path) {
+                Offer::Print => paths.push(r.path.clone()),
+                Offer::Skip => {}
+                Offer::Full => return Ok(false),
+            }
+            Ok(!printed.is_full())
         });
         (r, paths)
     }
@@ -455,7 +496,7 @@ mod tests {
     #[test]
     fn pages_by_next_offset_until_every_row_arrived() {
         let (conn, server) = fake(gappy(30_000, 4_000));
-        let mut remote = Remote::handshake(conn, REPLY_TIMEOUT).unwrap();
+        let mut remote = shake(conn).unwrap();
         assert!(remote.elevated());
         let (r, paths) = collect(&mut remote, 0);
         let want: Vec<String> = (0..30_000)
@@ -485,7 +526,7 @@ mod tests {
     #[test]
     fn a_limit_stops_paging() {
         let (conn, server) = fake(gappy(30_000, 4_000));
-        let mut remote = Remote::handshake(conn, REPLY_TIMEOUT).unwrap();
+        let mut remote = shake(conn).unwrap();
         let (r, paths) = collect(&mut remote, 5_000);
         assert_eq!(paths.len(), 5_000);
         assert_eq!(r.unwrap().total, 20_000);
@@ -548,11 +589,78 @@ mod tests {
             _ => None,
         };
         let (conn, _server) = fake(script);
-        let mut remote = Remote::handshake(conn, REPLY_TIMEOUT).unwrap();
+        let mut remote = shake(conn).unwrap();
         let (r, paths) = collect(&mut remote, 0);
         let want: Vec<String> = (0..4).map(|i| row(i).path).collect();
         assert_eq!(paths, want);
         assert_eq!(r.unwrap().total, 4);
+    }
+
+    /// The search starts again after printing two rows, and by then a row
+    /// was inserted before them: the second attempt's rows are shifted by
+    /// one. Nothing is printed twice and the new row is not lost.
+    #[test]
+    fn a_restart_with_shifted_rows_neither_repeats_nor_drops() {
+        let new = || HitRow {
+            path: r"C:\data\aaa-new.txt".into(),
+            ..row(0)
+        };
+        let mut searches = 0;
+        let script = move |req: &Request| match req {
+            Request::Hello { .. } => Some(hello()),
+            Request::Search(s) => {
+                searches += 1;
+                Some(if searches == 1 {
+                    results(s.seq, 0, 2, 4, vec![row(0), row(1)])
+                } else {
+                    // Five rows now; the first page covers three.
+                    results(s.seq, 0, 3, 5, vec![new(), row(0), row(1)])
+                })
+            }
+            // The first attempt's next page: the volumes were swapped.
+            Request::Page { seq: 1, .. } => Some(Response::Error {
+                seq: 1,
+                message: String::new(),
+            }),
+            Request::Page { seq, offset, .. } => {
+                Some(results(*seq, *offset, 5, 5, vec![row(2), row(3)]))
+            }
+            _ => None,
+        };
+        let (conn, _server) = fake(script);
+        let mut remote = shake(conn).unwrap();
+        let (r, paths) = collect(&mut remote, 0);
+        let mut want: Vec<String> = (0..2).map(|i| row(i).path).collect();
+        want.push(new().path);
+        want.extend((2..4).map(|i| row(i).path));
+        assert_eq!(paths, want);
+        assert_eq!(r.unwrap().total, 5);
+        // With a limit of 3 the third row printed is the new one, not a
+        // repeat of the first.
+        let mut searches = 0;
+        let script = move |req: &Request| match req {
+            Request::Hello { .. } => Some(hello()),
+            Request::Search(s) => {
+                searches += 1;
+                Some(if searches == 1 {
+                    results(s.seq, 0, 2, 4, vec![row(0), row(1)])
+                } else {
+                    results(s.seq, 0, 3, 5, vec![new(), row(0), row(1)])
+                })
+            }
+            Request::Page { seq: 1, .. } => Some(Response::Error {
+                seq: 1,
+                message: String::new(),
+            }),
+            Request::Page { seq, offset, .. } => {
+                Some(results(*seq, *offset, 5, 5, vec![row(2), row(3)]))
+            }
+            _ => None,
+        };
+        let (conn, _server) = fake(script);
+        let mut remote = shake(conn).unwrap();
+        let (_, paths) = collect(&mut remote, 3);
+        assert_eq!(paths, want[..3].to_vec());
     }
 
     #[test]
@@ -566,7 +674,7 @@ mod tests {
             _ => None,
         };
         let (conn, _server) = fake(script);
-        let mut remote = Remote::handshake(conn, REPLY_TIMEOUT).unwrap();
+        let mut remote = shake(conn).unwrap();
         match collect(&mut remote, 10).0 {
             Err(Failure::Server(m)) => assert_eq!(m, "Regex tidak sah"),
             other => panic!("{other:?}"),
@@ -574,7 +682,8 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_hello_is_a_server_error() {
+    fn an_indexer_of_another_version_is_an_old_indexer() {
+        // Refused the Hello.
         let script = |_: &Request| {
             Some(Response::Error {
                 seq: 0,
@@ -582,36 +691,62 @@ mod tests {
             })
         };
         let (conn, _server) = fake(script);
-        match Remote::handshake(conn, REPLY_TIMEOUT) {
-            Err(Failure::Server(m)) => assert_eq!(m, "restart Cari"),
-            other => panic!("{:?}", other.err()),
-        }
-        // Another protocol version: not this Cari's indexer.
+        assert!(matches!(shake(conn), Err(Failure::OldIndexer)));
+        // Another protocol version.
         let script = |_: &Request| {
             Some(Response::Hello {
-                version: PROTO_VERSION + 1,
+                version: PROTO_VERSION - 1,
                 elevated: false,
                 pid: 1,
             })
         };
         let (conn, _server) = fake(script);
-        assert!(matches!(
-            Remote::handshake(conn, REPLY_TIMEOUT),
-            Err(Failure::Indexer(_))
-        ));
+        assert!(matches!(shake(conn), Err(Failure::OldIndexer)));
+        // An answer that is not a Hello.
+        let (conn, _server) = fake(|_| Some(Response::Ok));
+        assert!(matches!(shake(conn), Err(Failure::OldIndexer)));
     }
 
     #[test]
     fn a_hung_indexer_times_out() {
         let (conn, server) = fake(|_| None);
         let started = Instant::now();
-        match Remote::handshake(conn, Duration::from_millis(200)) {
+        match Remote::handshake(conn, Duration::from_millis(200), REPLY_TIMEOUT) {
             Err(Failure::Indexer(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
             other => panic!("{:?}", other.err()),
         }
         assert!(started.elapsed() < Duration::from_secs(5));
         // The connection was closed: the server sees the client leave.
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_hello_and_the_requests_after_it_have_their_own_timeouts() {
+        assert_eq!(HELLO_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(REPLY_TIMEOUT, Duration::from_secs(30));
+        // A Hello answered in 300 ms is too slow for a 100 ms Hello
+        // timeout, even though the reply timeout is long...
+        let script = |req: &Request| {
+            thread::sleep(Duration::from_millis(300));
+            match req {
+                Request::Hello { .. } => Some(hello()),
+                Request::Status => Some(Response::Status {
+                    volumes: Vec::new(),
+                }),
+                _ => None,
+            }
+        };
+        let (conn, _server) = fake(script);
+        assert!(matches!(
+            Remote::handshake(conn, Duration::from_millis(100), Duration::from_secs(5)),
+            Err(Failure::Indexer(_))
+        ));
+        // ...and a request answered in 300 ms is fine with a long reply
+        // timeout after a long enough Hello timeout.
+        let (conn, _server) = fake(script);
+        let mut remote =
+            Remote::handshake(conn, Duration::from_secs(5), Duration::from_secs(5)).unwrap();
+        assert_eq!(remote.status().unwrap(), Vec::new());
     }
 
     #[test]
@@ -627,7 +762,9 @@ mod tests {
             }
         };
         let (conn, _server) = fake(script);
-        let mut remote = Remote::handshake(conn, Duration::from_millis(400)).unwrap();
+        let mut remote =
+            Remote::handshake(conn, Duration::from_millis(400), Duration::from_millis(400))
+                .unwrap();
         for _ in 0..3 {
             assert_eq!(remote.status().unwrap(), Vec::new());
         }
@@ -636,7 +773,7 @@ mod tests {
     #[test]
     fn stopping_early_asks_for_nothing_more() {
         let (conn, server) = fake(gappy(30_000, 4_000));
-        let mut remote = Remote::handshake(conn, REPLY_TIMEOUT).unwrap();
+        let mut remote = shake(conn).unwrap();
         let mut n = 0;
         let r = remote.search(req(), 0, &mut |_| {
             n += 1;

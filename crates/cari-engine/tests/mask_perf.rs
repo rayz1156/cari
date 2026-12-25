@@ -115,6 +115,7 @@ fn mask_recompute_on_2m_entries() {
             stale: false,
             save_error: None,
             warnings: Vec::new(),
+            index_file: None,
         }],
         dir.clone(),
     );
