@@ -100,7 +100,7 @@ pub const STOP_REPLY_WAIT: Duration = Duration::from_secs(2);
 const LOCAL_CONN: ConnId = ConnId(1);
 
 /// What launching the elevated indexer gave.
-pub use cari_shell::LaunchOutcome;
+pub use cari_shell::{LaunchOutcome, Launched};
 
 /// Opens a connection to the pipe `name`, waiting at most the given time.
 pub type ConnectFn = Arc<dyn Fn(&str, Duration) -> io::Result<PipeConn> + Send + Sync>;
@@ -148,6 +148,9 @@ pub struct BackendDeps {
     pub probe_fast: Duration,
     pub probe_fast_for: Duration,
     pub probe_slow: Duration,
+    /// The data folder's `cari-indexer-user.log`, where an indexer that
+    /// fails at start writes why (`None`: not read).
+    pub user_log: Option<PathBuf>,
 }
 
 /// For the tests: nobody counts as an administrator, so no UAC.
@@ -188,6 +191,9 @@ impl BackendDeps {
             probe_fast: PROBE_FAST,
             probe_fast_for: PROBE_FAST_FOR,
             probe_slow: PROBE_SLOW,
+            user_log: cari_engine::paths::data_dir()
+                .ok()
+                .map(|d| d.join(cari_engine::paths::USER_LOG_FILE)),
         }
     }
 }
@@ -201,7 +207,7 @@ impl BackendDeps {
 fn load_local_real(settings: &Settings, rescan: bool) -> io::Result<LocalParts> {
     let dir = cari_engine::paths::data_dir()?;
     load::set_exclusions(load::exclusions_of(settings));
-    let indexer_dir = dir.join(cari_engine::paths::INDEXER_DIR);
+    let indexer_dir = cari_engine::paths::indexer_dir(&dir);
     let (volumes, errors, index_dir, hold): (_, _, _, Option<Box<dyn Send>>) =
         if cari_win::is_elevated() {
             let sid = cari_win::current_user_sid()?;
@@ -249,6 +255,12 @@ pub enum LaunchProblem {
     /// It started but did not answer in time.
     NoAnswer,
     Failed(String),
+    /// It started and exited at once with this code; the reason it logged,
+    /// when it did.
+    Exited {
+        code: u32,
+        reason: Option<String>,
+    },
 }
 
 /// What the worker tells the window.
@@ -420,7 +432,14 @@ fn try_launch(deps: &BackendDeps, ports: &Ports, generation: u64) -> Option<Link
     }
     let _launching = ports.launch_guard();
     match (deps.launch_indexer_elevated)() {
-        Ok(LaunchOutcome::Started) => launched(deps, ports, generation),
+        Ok(LaunchOutcome::Started(process)) => match launched(deps, ports, generation, &process) {
+            Ok(link) => Some(link),
+            Err(p @ LaunchProblem::Exited { .. }) => {
+                ports.emit(Event::LaunchFailed(p));
+                None
+            }
+            Err(_) => None,
+        },
         Ok(LaunchOutcome::Refused) => {
             log(Level::Info, "UAC refused");
             None
@@ -469,14 +488,34 @@ fn stop_other_version(deps: &BackendDeps) -> bool {
     false
 }
 
-/// Connects to an indexer just launched. When the window closed meanwhile,
-/// the indexer is told to stop instead (see the module notes on Exit).
-fn launched(deps: &BackendDeps, ports: &Ports, generation: u64) -> Option<Link> {
-    let conn = match (deps.connect)(&deps.pipe_name, deps.launch_wait) {
-        Ok(conn) => conn,
-        Err(e) => {
-            log(Level::Warn, &format!("launched indexer not found: {e}"));
-            return None;
+/// How often a launch looks again for the new indexer's pipe, and at
+/// whether its process has exited.
+const LAUNCH_POLL: Duration = Duration::from_millis(200);
+
+/// Connects to an indexer just launched (`process`). When the process exits
+/// at once with an error, says so with the reason it logged. When the
+/// window closed meanwhile, the indexer is told to stop instead (see the
+/// module notes on Exit).
+fn launched(
+    deps: &BackendDeps,
+    ports: &Ports,
+    generation: u64,
+    process: &Launched,
+) -> Result<Link, LaunchProblem> {
+    let deadline = Instant::now() + deps.launch_wait;
+    let conn = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match (deps.connect)(&deps.pipe_name, left.min(LAUNCH_POLL)) {
+            Ok(conn) => break conn,
+            Err(e) => {
+                if let Some(p) = exited(deps, process) {
+                    return Err(p);
+                }
+                if e.kind() == io::ErrorKind::PermissionDenied || Instant::now() >= deadline {
+                    log(Level::Warn, &format!("launched indexer not found: {e}"));
+                    return Err(LaunchProblem::NoAnswer);
+                }
+            }
         }
     };
     match Link::open(conn, deps, deps.launch_hello_timeout, ports, generation) {
@@ -486,13 +525,56 @@ fn launched(deps: &BackendDeps, ports: &Ports, generation: u64) -> Option<Link> 
                 "Cari exited while the indexer started: stopping it",
             );
             link.stop_indexer(STOP_REPLY_WAIT);
-            None
+            Err(LaunchProblem::NoAnswer)
         }
-        Ok(link) => Some(link),
+        Ok(link) => Ok(link),
         Err(e) => {
             log(Level::Warn, &format!("launched indexer not usable: {e}"));
-            None
+            // It may have bound the pipe and then failed (its protected
+            // folder): give it a moment to be seen gone.
+            for _ in 0..10 {
+                if let Some(p) = exited(deps, process) {
+                    return Err(p);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(LaunchProblem::NoAnswer)
         }
+    }
+}
+
+/// `Exited` when the launched indexer has exited with an error (not 0,
+/// which is an indexer that found another one running), with the reason it
+/// appended to the user log. That file is the user's own; it is only shown.
+fn exited(deps: &BackendDeps, process: &Launched) -> Option<LaunchProblem> {
+    let code = process.exit_code().filter(|&c| c != 0)?;
+    let reason = match (&deps.user_log, process.pid()) {
+        (Some(path), Some(pid)) => std::fs::read(path)
+            .ok()
+            .and_then(|bytes| {
+                let tail = &bytes[bytes.len().saturating_sub(USER_LOG_TAIL)..];
+                cari_engine::paths::find_fatal(&String::from_utf8_lossy(tail), pid)
+            })
+            .map(|r| shown_reason(&r)),
+        _ => None,
+    };
+    log(
+        Level::Warn,
+        &format!("the launched indexer exited with {code}: {reason:?}"),
+    );
+    Some(LaunchProblem::Exited { code, reason })
+}
+
+/// How much of the end of the user log is searched for the reason.
+const USER_LOG_TAIL: usize = 64 * 1024;
+
+/// A logged reason as the notice shows it: no control characters, at most
+/// 400 characters.
+fn shown_reason(r: &str) -> String {
+    let clean: String = r.chars().filter(|c| !c.is_control()).collect();
+    match clean.char_indices().nth(400) {
+        Some((at, _)) => format!("{}…", &clean[..at]),
+        None => clean,
     }
 }
 
@@ -1251,8 +1333,8 @@ impl Worker {
             .spawn(move || {
                 let _launching = guard;
                 let r = match (deps.launch_indexer_elevated)() {
-                    Ok(LaunchOutcome::Started) => {
-                        launched(&deps, &ports, generation).ok_or(LaunchProblem::NoAnswer)
+                    Ok(LaunchOutcome::Started(process)) => {
+                        launched(&deps, &ports, generation, &process)
                     }
                     Ok(LaunchOutcome::Refused) => Err(LaunchProblem::Refused),
                     Err(e) => Err(LaunchProblem::Failed(e.to_string())),
@@ -1409,6 +1491,7 @@ mod tests {
             probe_fast: Duration::from_millis(100),
             probe_fast_for: Duration::from_secs(1),
             probe_slow: Duration::from_millis(300),
+            user_log: None,
         }
     }
 
@@ -1659,8 +1742,61 @@ mod tests {
         b.stop();
     }
 
+    /// The user log the failing launch below writes to.
+    static FAILING_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    /// A "launch" whose process exits at once with 3, after logging why as
+    /// the indexer does.
+    fn launch_that_fails() -> io::Result<LaunchOutcome> {
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 2 127.0.0.1 >nul & exit 3"])
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        if let Some(path) = lock(&FAILING_LOG).as_ref() {
+            let line = cari_engine::paths::fatal_line(child.id(), "cannot create the pipe x");
+            std::fs::write(path, format!("older line\r\n{line}\r\n"))?;
+        }
+        Ok(LaunchOutcome::Started(Launched::from_child(child)))
+    }
+
+    #[test]
+    fn a_launched_indexer_that_exits_at_once_says_why() {
+        let (root, data) = tree("exits");
+        let log_file = data.0.join(cari_engine::paths::USER_LOG_FILE);
+        *lock(&FAILING_LOG) = Some(log_file.clone());
+        let mut d = deps(
+            &pipe_name("exits"),
+            local_loader(&root.0, &data.0, Arc::new(AtomicU32::new(0))),
+        );
+        d.is_admin_member = admin;
+        d.launch_indexer_elevated = launch_that_fails;
+        d.launch_wait = Duration::from_secs(20);
+        d.user_log = Some(log_file);
+        let (ports, events, _jobs) = ports();
+        let started = Instant::now();
+        let b = Backend::connect_or_start(&Settings::default(), &d, &ports, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited the whole launch wait: {:?}",
+            started.elapsed()
+        );
+        let problem = events.try_iter().find_map(|e| match e {
+            Event::LaunchFailed(p) => Some(p),
+            _ => None,
+        });
+        assert_eq!(
+            problem,
+            Some(LaunchProblem::Exited {
+                code: 3,
+                reason: Some("cannot create the pipe x".into()),
+            })
+        );
+        assert_eq!(b.mode(), Mode::Local);
+        b.stop();
+    }
+
     fn launch_started() -> io::Result<LaunchOutcome> {
-        Ok(LaunchOutcome::Started)
+        Ok(LaunchOutcome::Started(Launched::untracked()))
     }
 
     #[test]

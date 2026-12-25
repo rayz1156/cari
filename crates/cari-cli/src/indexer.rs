@@ -3,13 +3,17 @@
 //! answers the UI and the command line.
 //!
 //! **Files.** Elevated, the indexer keeps its log (`cari.log`, rotated) and
-//! its index files in `<data>\indexer`. The elevated indexer (and the
+//! its index files in `<data>\indexer` (under `%LOCALAPPDATA%\Cari` when
+//! the data folder's volume keeps no access control lists, see
+//! [`cari_engine::paths::indexer_dir`]). The elevated indexer (and the
 //! elevated command line, which shares these index files) creates that folder protected (only SYSTEM and
 //! Administrators may change it, the user may read; see
 //! [`cari_win::secure_dir`]) and holds it open for its whole run, so a
 //! junction or link the user plants cannot steer its writes. Not elevated,
 //! the index files stay in the data folder, shared with the command line,
-//! and the log is `cari-indexer-user.log` there.
+//! and the log is `cari-indexer-user.log` there. An indexer that cannot
+//! start (elevated or not) exits with [`EXIT_SETUP`] and appends why to
+//! that file, for the window that launched it.
 //! The settings are always read from the data folder.
 //!
 //! **Start.** The pipe is bound first, so a second indexer finds it taken
@@ -85,8 +89,13 @@ use crate::hooks;
 /// Exit code of a normal stop, or of an indexer that found another one
 /// already running.
 pub const EXIT_OK: i32 = 0;
-/// Exit code of a setup error, or of a stop that could not save (logged).
+/// Exit code of a stop that could not save (logged).
 pub const EXIT_FATAL: i32 = 2;
+/// Exit code of an indexer that could not start: the reason is on stderr
+/// and, when the data folder is known, in its [`USER_LOG_FILE`] (see
+/// [`cari_engine::paths::fatal_line`]), where the window that launched it
+/// reads it.
+pub const EXIT_SETUP: i32 = 3;
 
 /// Most connections served at once.
 pub const MAX_CONNECTIONS: usize = 32;
@@ -96,9 +105,7 @@ pub const QUEUE: usize = 8;
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 /// Debug builds only: replaces [`IDLE`], in milliseconds, for tests.
 pub const IDLE_ENV: &str = "CARI_TEST_IDLE_MS";
-/// Log of an indexer that is not elevated, in the data folder (the
-/// protected folder is for the elevated one).
-pub const USER_LOG_FILE: &str = "cari-indexer-user.log";
+pub use cari_engine::paths::USER_LOG_FILE;
 /// A response that cannot be written for this long (the client stopped
 /// reading) ends the connection.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -121,11 +128,11 @@ pub fn run_indexer() -> i32 {
     let ignored = unsafe { hooks::drop_test_hooks(elevated) };
     let dir = match paths::data_dir() {
         Ok(dir) => dir,
-        Err(e) => return fatal_unlogged(&format!("data folder: {e}")),
+        Err(e) => return fatal_setup(None, &format!("data folder: {e}")),
     };
     let sid = match cari_win::current_user_sid() {
         Ok(sid) => sid,
-        Err(e) => return fatal_unlogged(&format!("current user unknown: {e}")),
+        Err(e) => return fatal_setup(Some(&dir), &format!("current user unknown: {e}")),
     };
     // The pipe first: a second indexer stops here, touching no file.
     let name = indexer_pipe_name(&sid);
@@ -138,14 +145,14 @@ pub fn run_indexer() -> i32 {
             }
             return EXIT_OK;
         }
-        Err(e) => return fatal_unlogged(&format!("cannot create the pipe {name}: {e}")),
+        Err(e) => return fatal_setup(Some(&dir), &format!("cannot create the pipe {name}: {e}")),
     };
     // Held until the end of this function.
     let protected: Option<ProtectedDir> = if elevated {
         match hooks::protected_dir(&dir, &sid) {
             Ok(p) => Some(p),
             // Its own folder cannot be trusted, so the log cannot go there.
-            Err(e) => return fatal_unlogged(&hooks::protected_dir_problem(&dir, &e)),
+            Err(e) => return fatal_setup(Some(&dir), &hooks::protected_dir_problem(&dir, &e)),
         }
     } else {
         None
@@ -268,10 +275,23 @@ fn run(dir: &Path, index_dir: &Path, server: PipeServer, name: &str, elevated: b
     code
 }
 
-/// A setup error before the log exists (or where it cannot be trusted).
-fn fatal_unlogged(msg: &str) -> i32 {
+/// A setup error before the log exists (or where it cannot be trusted):
+/// on stderr, and in the data folder's [`USER_LOG_FILE`] for the window.
+/// That file is the user's, so it is appended to without following links
+/// and never read here.
+fn fatal_setup(dir: Option<&Path>, msg: &str) -> i32 {
     eprintln!("cari --indexer: {msg}");
-    EXIT_FATAL
+    if let Some(dir) = dir {
+        let line = format!(
+            "{} {}",
+            cari_engine::log::timestamp(),
+            cari_engine::paths::fatal_line(std::process::id(), msg)
+        );
+        if let Err(e) = cari_win::userfile::append_line_no_follow(&dir.join(USER_LOG_FILE), &line) {
+            eprintln!("cari --indexer: cannot write {USER_LOG_FILE}: {e}");
+        }
+    }
+    EXIT_SETUP
 }
 
 /// `default`, or in a debug build the milliseconds in `env` when set.

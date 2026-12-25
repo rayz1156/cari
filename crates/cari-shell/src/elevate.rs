@@ -2,6 +2,7 @@
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{
@@ -11,9 +12,12 @@ use windows::Win32::Security::{
     TokenLinkedToken, WinBuiltinAdministratorsSid,
 };
 use windows::Win32::System::SystemServices::SE_GROUP_ENABLED;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessId, OpenProcessToken,
+};
 use windows::Win32::UI::Shell::{
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, SW_HIDE,
@@ -26,11 +30,51 @@ use crate::wide;
 const ERROR_CANCELLED: i32 = 1223;
 
 /// How a launch of the elevated indexer went.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum LaunchOutcome {
-    Started,
+    /// It started; the process, to see whether it exits early.
+    Started(Launched),
     /// The user said no to UAC.
     Refused,
+}
+
+/// A process just launched, held open so its exit code can be read after
+/// it exits. Closed on drop.
+#[derive(Debug)]
+pub struct Launched(Option<OwnedHandle>);
+
+/// `STILL_ACTIVE`: `GetExitCodeProcess` of a running process.
+const STILL_ACTIVE: u32 = 259;
+
+impl Launched {
+    /// A launch whose process is not known (ShellExecute gave no handle).
+    pub fn untracked() -> Launched {
+        Launched(None)
+    }
+
+    /// A process started with [`std::process::Command`].
+    pub fn from_child(child: std::process::Child) -> Launched {
+        Launched(Some(OwnedHandle::from(child)))
+    }
+
+    /// Its process id, when known.
+    pub fn pid(&self) -> Option<u32> {
+        let h = self.0.as_ref()?;
+        // SAFETY: an open process handle.
+        let pid = unsafe { GetProcessId(HANDLE(h.as_raw_handle())) };
+        (pid != 0).then_some(pid)
+    }
+
+    /// Its exit code once it has exited; `None` while it runs or when the
+    /// process is not known.
+    pub fn exit_code(&self) -> Option<u32> {
+        let h = self.0.as_ref()?;
+        let mut code = 0u32;
+        // SAFETY: an open process handle; `code` is writable.
+        unsafe { GetExitCodeProcess(HANDLE(h.as_raw_handle()), &mut code) }.ok()?;
+        // A process that exits with 259 looks as if it runs: Cari's never do.
+        (code != STILL_ACTIVE).then_some(code)
+    }
 }
 
 /// Whether the user is in the Administrators group, elevated or not: with
@@ -152,7 +196,9 @@ impl Drop for Token {
 /// Starts this `cari.exe` with `--indexer`, elevated through UAC
 /// (`ShellExecuteExW` "runas"), with its console hidden (`SW_HIDE`; the
 /// indexer also lets go of a console it has alone). Returns once UAC was
-/// answered and the process started; it does not wait for the indexer.
+/// answered and the process started, with its process
+/// (`SEE_MASK_NOCLOSEPROCESS`) so the caller can see it exit early; it does
+/// not wait for the indexer.
 pub fn launch_indexer_elevated() -> io::Result<LaunchOutcome> {
     // ShellExecuteEx may use COM (it runs on the launch helper thread).
     let _ole = crate::Ole::init()?;
@@ -165,7 +211,7 @@ pub fn launch_indexer_elevated() -> io::Result<LaunchOutcome> {
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // Errors come back to the window, not as message boxes.
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
         hwnd: own_foreground_window(),
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
@@ -176,7 +222,11 @@ pub fn launch_indexer_elevated() -> io::Result<LaunchOutcome> {
     };
     // SAFETY: `info` and the strings it points to live across the call.
     match unsafe { ShellExecuteExW(&mut info) } {
-        Ok(()) => Ok(LaunchOutcome::Started),
+        Ok(()) if info.hProcess.is_invalid() => Ok(LaunchOutcome::Started(Launched::untracked())),
+        // SAFETY: SEE_MASK_NOCLOSEPROCESS hands the process handle to us.
+        Ok(()) => Ok(LaunchOutcome::Started(Launched(Some(unsafe {
+            OwnedHandle::from_raw_handle(info.hProcess.0)
+        })))),
         Err(e) => {
             let e = io::Error::from(e);
             if e.raw_os_error() == Some(ERROR_CANCELLED) {
@@ -218,6 +268,24 @@ mod tests {
             .unwrap();
         let listed = String::from_utf8_lossy(&out.stdout).contains("S-1-5-32-544");
         assert_eq!(is_admin_member(), listed);
+    }
+
+    #[test]
+    fn a_launched_process_tells_its_exit_code() {
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "exit", "3"])
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        let p = Launched::from_child(child);
+        assert_eq!(p.pid(), Some(id));
+        let started = std::time::Instant::now();
+        while p.exit_code().is_none() {
+            assert!(started.elapsed().as_secs() < 10, "cmd did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(p.exit_code(), Some(3));
+        assert_eq!(Launched::untracked().exit_code(), None);
     }
 
     #[test]

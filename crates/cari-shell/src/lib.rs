@@ -18,7 +18,7 @@ mod tray;
 
 pub use actions::{copy_files, drop_files_bytes, open, open_folder_select, recycle};
 pub use drag::{DropResult, drag_out};
-pub use elevate::{LaunchOutcome, is_admin_member, launch_indexer_elevated};
+pub use elevate::{LaunchOutcome, Launched, is_admin_member, launch_indexer_elevated};
 pub use icons::icon_rgba;
 pub use menu::show_context_menu;
 pub use tray::{

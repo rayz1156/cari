@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cari_engine::load::ROOTS_ENV;
-use cari_engine::paths::{DATA_DIR_ENV, INDEXER_DIR};
+use cari_engine::paths::{DATA_DIR_ENV, indexer_dir};
 use cari_ipc::pipe::PIPE_ENV;
 use cari_win::secure_dir::{ProtectedDir, open_protected_dir};
 
@@ -41,14 +41,16 @@ pub unsafe fn drop_test_hooks(elevated: bool) -> Vec<&'static str> {
     ignored
 }
 
-/// The protected folder of an elevated process inside `data_dir`.
+/// The protected folder of an elevated process for `data_dir`
+/// ([`indexer_dir`]: inside it, or under `%LOCALAPPDATA%` when its volume
+/// keeps no access control lists).
 pub fn protected_dir(data_dir: &Path, sid: &str) -> io::Result<ProtectedDir> {
-    open_protected_dir(&data_dir.join(INDEXER_DIR), sid)
+    open_protected_dir(&indexer_dir(data_dir), sid)
 }
 
 /// What to tell the user when [`protected_dir`] fails.
 pub fn protected_dir_problem(data_dir: &Path, e: &io::Error) -> String {
-    let own: PathBuf = data_dir.join(INDEXER_DIR);
+    let own: PathBuf = indexer_dir(data_dir);
     format!(
         "{e}. Delete the folder {0} (as administrator) and start Cari again. / \
          Padam folder {0} (sebagai pentadbir) dan mulakan semula Cari.",

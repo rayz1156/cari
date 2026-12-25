@@ -131,6 +131,11 @@ pub enum Msg {
     UiLaunching,
     /// The indexer's pipe is held by another program.
     UiPipeTaken,
+    /// The indexer launched from the window exited at once; `{code}` and
+    /// the `{reason}` it logged.
+    UiIndexerExited,
+    /// As [`Msg::UiIndexerExited`], with no reason logged.
+    UiIndexerExitedNoReason,
     /// An indexer of another version of Cari was running; it was asked to
     /// stop and did.
     UiOldIndexerStopped,
@@ -363,6 +368,18 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::En, Msg::UiPipeTaken) => {
             "Another program holds the indexer's pipe; Cari runs in slow mode"
+        }
+        (Lang::Ms, Msg::UiIndexerExited) => {
+            "Pengindeks berhenti sebaik dimulakan (kod {code}): {reason}"
+        }
+        (Lang::En, Msg::UiIndexerExited) => {
+            "The indexer stopped as soon as it started (code {code}): {reason}"
+        }
+        (Lang::Ms, Msg::UiIndexerExitedNoReason) => {
+            "Pengindeks berhenti sebaik dimulakan (kod {code}). Lihat cari-indexer-user.log dalam folder data Cari"
+        }
+        (Lang::En, Msg::UiIndexerExitedNoReason) => {
+            "The indexer stopped as soon as it started (code {code}). See cari-indexer-user.log in Cari's data folder"
         }
         (Lang::Ms, Msg::UiOldIndexerStopped) => {
             "Pengindeks daripada versi Cari yang lain sedang berjalan; ia telah dihentikan"

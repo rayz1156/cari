@@ -60,6 +60,60 @@ pub fn index_path(serial: u32) -> io::Result<PathBuf> {
 /// elevated, protected) its index files.
 pub const INDEXER_DIR: &str = "indexer";
 
+/// The indexer's own folder for a data folder: `<data>\indexer`, unless
+/// the data folder's volume keeps no access control lists (FAT or exFAT,
+/// say a portable copy on a USB stick), where a protected folder cannot
+/// exist; then `%LOCALAPPDATA%\Cari\indexer`. With the test override
+/// ([`DATA_DIR_ENV`]) set, always inside the data folder, so tests never
+/// touch the real one.
+pub fn indexer_dir(data_dir: &Path) -> PathBuf {
+    let keeps_acls = cari_win::userfile::has_persistent_acls(data_dir).unwrap_or(true);
+    let overridden = std::env::var_os(DATA_DIR_ENV).is_some_and(|d| !d.is_empty());
+    choose_indexer_dir(
+        data_dir,
+        keeps_acls || overridden,
+        std::env::var_os("LOCALAPPDATA"),
+    )
+}
+
+/// [`indexer_dir`]'s choice, from its inputs.
+fn choose_indexer_dir(
+    data_dir: &Path,
+    keeps_acls: bool,
+    local_app_data: Option<OsString>,
+) -> PathBuf {
+    match local_app_data.filter(|d| !d.is_empty()) {
+        Some(base) if !keeps_acls => PathBuf::from(base).join("Cari").join(INDEXER_DIR),
+        _ => data_dir.join(INDEXER_DIR),
+    }
+}
+
+/// Log of an indexer that is not elevated, in the data folder; an indexer
+/// that fails at start (elevated or not) also writes why here, for the
+/// window to show. Anyone running as the user can write it, so nothing
+/// elevated ever reads it.
+pub const USER_LOG_FILE: &str = "cari-indexer-user.log";
+
+/// What marks an indexer's reason for failing at start in
+/// [`USER_LOG_FILE`].
+const FATAL_MARK: &str = "FATAL";
+
+/// The line an indexer (process `pid`) that fails at start writes to
+/// [`USER_LOG_FILE`].
+pub fn fatal_line(pid: u32, reason: &str) -> String {
+    format!("{FATAL_MARK} pid {pid}: {reason}")
+}
+
+/// The reason the indexer `pid` logged with [`fatal_line`], the last one
+/// when several, in the text of [`USER_LOG_FILE`].
+pub fn find_fatal(log: &str, pid: u32) -> Option<String> {
+    let mark = format!("{FATAL_MARK} pid {pid}: ");
+    log.lines().rev().find_map(|l| {
+        l.find(&mark)
+            .map(|at| l[at + mark.len()..].trim().to_string())
+    })
+}
+
 /// [`index_path`] inside a given folder.
 pub fn index_path_in(dir: &Path, serial: u32) -> PathBuf {
     dir.join(format!("index-{serial:08X}.bin"))
@@ -129,6 +183,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, Path::new(r"C:\Users\X\AppData\Local\Cari"));
+    }
+
+    #[test]
+    fn the_indexer_folder_leaves_a_volume_without_acls() {
+        let local = Some(OsString::from(r"C:\Users\X\AppData\Local"));
+        assert_eq!(
+            choose_indexer_dir(Path::new(r"E:\Cari"), true, local.clone()),
+            Path::new(r"E:\Cari\indexer")
+        );
+        assert_eq!(
+            choose_indexer_dir(Path::new(r"E:\Cari"), false, local),
+            Path::new(r"C:\Users\X\AppData\Local\Cari\indexer")
+        );
+        assert_eq!(
+            choose_indexer_dir(Path::new(r"E:\Cari"), false, None),
+            Path::new(r"E:\Cari\indexer"),
+            "nowhere else to go"
+        );
+    }
+
+    #[test]
+    fn the_fatal_reason_of_one_indexer_is_found() {
+        let log = format!(
+            "{}\r\nsomething else\r\n{}\r\n{}\r\n",
+            fatal_line(7, "old"),
+            fatal_line(8, "other process"),
+            fatal_line(7, "cannot create the pipe"),
+        );
+        assert_eq!(
+            find_fatal(&log, 7).as_deref(),
+            Some("cannot create the pipe")
+        );
+        assert_eq!(find_fatal(&log, 8).as_deref(), Some("other process"));
+        assert_eq!(find_fatal(&log, 9), None);
     }
 
     #[test]

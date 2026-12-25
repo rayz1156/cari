@@ -6,6 +6,8 @@ pub mod secure_dir;
 pub mod session;
 #[cfg(windows)]
 pub mod ui;
+#[cfg(windows)]
+pub mod userfile;
 
 use std::collections::HashMap;
 use std::path::Path;

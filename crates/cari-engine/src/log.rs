@@ -79,12 +79,7 @@ impl Logger {
     /// so one call is one line.
     pub fn write(&mut self, level: Level, msg: &str) -> io::Result<()> {
         let msg = msg.replace(['\r', '\n'], " ");
-        let line = format!(
-            "{} [{}] {} {msg}\r\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
-            self.tag,
-            level.label()
-        );
+        let line = format!("{} [{}] {} {msg}\r\n", timestamp(), self.tag, level.label());
         if !self.still_at_path() {
             self.file = None;
         }
@@ -154,6 +149,13 @@ impl Logger {
 }
 
 static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
+
+/// The local time as the log writes it.
+pub fn timestamp() -> String {
+    chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string()
+}
 
 /// Starts logging to `file_path` for role `role`; replaces an earlier
 /// start.

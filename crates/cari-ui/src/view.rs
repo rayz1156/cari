@@ -328,6 +328,15 @@ impl View {
                     LaunchProblem::Failed(d) => {
                         t(lang, Msg::UiLaunchFailed).replace("{detail}", &d)
                     }
+                    LaunchProblem::Exited {
+                        code,
+                        reason: Some(r),
+                    } => t(lang, Msg::UiIndexerExited)
+                        .replace("{code}", &code.to_string())
+                        .replace("{reason}", &r),
+                    LaunchProblem::Exited { code, reason: None } => {
+                        t(lang, Msg::UiIndexerExitedNoReason).replace("{code}", &code.to_string())
+                    }
                 });
             }
         }
@@ -1282,6 +1291,24 @@ mod window_tests {
         assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiOldIndexerStopped)));
         view.on_event(Event::Problem(Problem::OldIndexer { stopped: false }));
         assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiOldIndexerRunning)));
+    }
+
+    #[test]
+    fn an_indexer_that_exits_at_once_says_why() {
+        let mut view = View::new(Lang::En);
+        view.on_event(Event::LaunchFailed(LaunchProblem::Exited {
+            code: 3,
+            reason: Some("cannot create the pipe".into()),
+        }));
+        assert_eq!(
+            view.notice(),
+            Some("The indexer stopped as soon as it started (code 3): cannot create the pipe")
+        );
+        view.on_event(Event::LaunchFailed(LaunchProblem::Exited {
+            code: 101,
+            reason: None,
+        }));
+        assert!(view.notice().unwrap().contains("(code 101)"));
     }
 
     #[test]

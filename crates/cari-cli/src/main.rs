@@ -668,7 +668,7 @@ mod app {
             let never = std::sync::atomic::AtomicBool::new(false);
             load::load_all_at(protected.path(), rescan, &never, true)
         } else {
-            let indexer_dir = dir.join(paths::INDEXER_DIR);
+            let indexer_dir = paths::indexer_dir(&dir);
             load::load_all_also_reading(&dir, &indexer_dir, rescan)
         };
         for line in output::load_problems(lang, &volumes, &errors) {

@@ -349,6 +349,22 @@ fn second_indexer_exits_0_immediately() {
 }
 
 #[test]
+fn an_indexer_that_cannot_start_says_why_in_the_user_log() {
+    let f = Fixture::new("fatal");
+    // Longer than a pipe name may be (256 characters).
+    let bad = format!(r"\\.\pipe\{}", "x".repeat(300));
+    let mut ix = f.start_with("CARI_PIPE", &bad);
+    let pid = ix.0.id();
+    let status = ix
+        .wait(Duration::from_secs(10))
+        .expect("the indexer kept running");
+    assert_eq!(status.code(), Some(cari_cli::indexer::EXIT_SETUP));
+    let reason = cari_engine::paths::find_fatal(&f.log(), pid)
+        .unwrap_or_else(|| panic!("no reason logged for {pid}: {}", f.log()));
+    assert!(reason.contains("cannot create the pipe"), "{reason}");
+}
+
+#[test]
 fn shutdown_saves_and_exits() {
     let f = Fixture::new("shutdown");
     let mut ix = f.start();

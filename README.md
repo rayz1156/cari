@@ -118,7 +118,15 @@ Pengindeks menyimpan indeks dahulu, kemudian keluar (biasanya dalam masa
 kurang 3 saat untuk indeks bersaiz biasa; indeks yang sangat besar, atau
 indeks-semula yang sedang berjalan dan perlu dibatalkan dahulu, boleh
 mengambil masa lebih lama, dan `cari henti` menunggu sehingga 60 saat). Kod keluar: `0` dihentikan, `1` tiada pengindeks berjalan,
-`2` ralat. Menu dulang **Keluar** melakukan perkara yang sama.
+`2` ralat. Menu dulang **Keluar** melakukan perkara yang sama. Pengindeks
+daripada versi Cari yang lain juga dihentikan (tetingkap kemudian
+melancarkan pengindeks baharu).
+
+Jika pengindeks gagal semasa bermula, ia keluar dengan kod `3` dan menulis
+sebabnya (baris `FATAL pid <nombor>: …`) dalam `cari-indexer-user.log` di
+folder data. Tetingkap yang melancarkannya memaparkan sebab itu. Fail ini
+boleh ditulis oleh pengguna, jadi pengindeks pentadbir tidak pernah
+membacanya.
 
 ### Folder data
 
@@ -130,7 +138,10 @@ Fail indeks bernama `index-<nombor siri volum, 8 digit hex>.bin`, dalam:
 
 Folder yang sama menyimpan `settings.toml` dan log tempatan (`cari-ui.log`,
 diputar pada 1 MB × 3). Pengindeks pentadbir menyimpan fail indeks dan
-`cari.log` dalam subfolder dilindungi `indexer\`.
+`cari.log` dalam subfolder dilindungi `indexer\`. Jika volum folder data
+tidak menyimpan ACL (FAT atau exFAT, contohnya salinan portable pada pemacu
+USB), folder dilindungi itu tidak boleh wujud di sana, jadi ia diletakkan
+di `%LOCALAPPDATA%\Cari\indexer\`.
 
 ### Ujian hujung ke hujung
 
@@ -304,7 +315,13 @@ for an index of ordinary size; a very large index, or a running reindex
 that must be cancelled first, can take longer, and `cari henti` waits up
 to 60 seconds).
 Exit codes: `0` stopped, `1` no indexer running, `2` error. The tray menu's
-**Exit** does the same.
+**Exit** does the same. An indexer from another version of Cari is stopped
+too (the window then launches the new one).
+
+When the indexer fails at start it exits with code `3` and writes why (a
+line `FATAL pid <number>: …`) to `cari-indexer-user.log` in the data folder.
+The window that launched it shows that reason. The user can write this
+file, so the elevated indexer never reads it.
 
 ### Data folder
 
@@ -316,7 +333,10 @@ Index files are named `index-<volume serial, 8 hex digits>.bin`, in:
 
 The same folder holds `settings.toml` and the local logs (`cari-ui.log`,
 rotated at 1 MB × 3). The elevated indexer keeps its index files and
-`cari.log` in the protected `indexer\` subfolder.
+`cari.log` in the protected `indexer\` subfolder. When the data folder's
+volume keeps no ACLs (FAT or exFAT, say a portable copy on a USB stick), a
+protected folder cannot exist there, so it goes to
+`%LOCALAPPDATA%\Cari\indexer\` instead.
 
 ### End-to-end test
 
