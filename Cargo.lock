@@ -213,8 +213,11 @@ version = "0.1.0"
 dependencies = [
  "cari-core",
  "cari-fallback",
+ "cari-ipc",
  "cari-ntfs",
  "cari-win",
+ "chrono",
+ "fixedbitset",
  "rayon",
  "thiserror 2.0.24",
 ]

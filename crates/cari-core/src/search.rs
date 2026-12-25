@@ -34,6 +34,8 @@ pub struct SearchOptions<'a> {
     /// Include SYSTEM entries and root-level names starting with `$`.
     pub show_system: bool,
     /// `hidden[i]` belongs to `indexes[i]`; a missing entry hides nothing.
+    /// Slots at or beyond a set's length count as hidden, so a set computed
+    /// before entries were added hides them until it is recomputed.
     pub hidden: Vec<Option<&'a FixedBitSet>>,
     pub cancel: Option<&'a AtomicBool>,
 }
@@ -202,7 +204,8 @@ pub(crate) fn root_slot(ix: &VolumeIndex) -> Option<u32> {
     ix.find(ix.info().root_frn).first().copied()
 }
 
-/// Whether entry `idx` may be shown: it is searchable, not in `hidden` and,
+/// Whether entry `idx` may be shown: it is searchable, not in `hidden` (nor
+/// beyond its length) and,
 /// unless `show_system`, neither SYSTEM nor a root-level `$` name.
 #[inline]
 pub(crate) fn is_visible(
@@ -212,7 +215,8 @@ pub(crate) fn is_visible(
     hidden: Option<&FixedBitSet>,
     show_system: bool,
 ) -> bool {
-    if !ix.is_searchable(idx) || hidden.is_some_and(|b| b.contains(idx as usize)) {
+    let masked = |b: &FixedBitSet| idx as usize >= b.len() || b.contains(idx as usize);
+    if !ix.is_searchable(idx) || hidden.is_some_and(masked) {
         return false;
     }
     if show_system {
@@ -601,6 +605,19 @@ mod tests {
         let r = run_with(&ix, "lnpt", |o| o.hidden = vec![Some(&b)]);
         assert_eq!(r.total, 0);
         assert_eq!(run_with(&ix, "lnpt", |_| {}).total, 1);
+    }
+    #[test] fn slots_beyond_hidden_bitset_are_hidden() {
+        // A mask computed before an insert is shorter than the index: the
+        // new slot is hidden until the mask is recomputed (fail closed).
+        let mut ix = fixture();
+        let b = FixedBitSet::with_capacity(ix.slots() as usize);
+        ix.insert(raw(60, 5, "baharu.txt", false, 1, 0));
+        assert_eq!(run_with(&ix, "baharu", |o| o.hidden = vec![Some(&b)]).total, 0);
+        assert_eq!(run_with(&ix, "kecil", |o| o.hidden = vec![Some(&b)]).total, 1);
+        // No mask for the volume still hides nothing.
+        assert_eq!(run_with(&ix, "baharu", |_| {}).total, 1);
+        let fresh = FixedBitSet::with_capacity(ix.slots() as usize);
+        assert_eq!(run_with(&ix, "baharu", |o| o.hidden = vec![Some(&fresh)]).total, 1);
     }
     #[test] fn system_hidden_by_default() {
         let ix = fixture();

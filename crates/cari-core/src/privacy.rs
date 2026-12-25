@@ -87,6 +87,31 @@ impl PrefixTrie {
     }
 }
 
+/// The rules of [`hidden_subtrees`], applied to one full path: whether a
+/// path is hidden by `hide` and not shown again by `allow`. For checking a
+/// single path when the index may have changed since its set was computed
+/// (a folder moved into a hidden one keeps its slots).
+pub struct PathRules {
+    trie: PrefixTrie,
+}
+
+impl PathRules {
+    pub fn new(hide: &[String], allow: &[String]) -> Self {
+        PathRules { trie: PrefixTrie::new(hide, allow) }
+    }
+
+    /// Whether `path` (a full path, any case, trailing backslash ignored)
+    /// is hidden.
+    pub fn hides(&self, path: &str) -> bool {
+        let lower = path.to_lowercase();
+        let state = lower
+            .trim_end_matches('\\')
+            .split('\\')
+            .fold(self.trie.state(0, false), |s, part| self.trie.step(s, part));
+        is_hidden(state)
+    }
+}
+
 /// The slots of `ix` to hide, as a set of `ix.slots()` bits for
 /// `SearchOptions::hidden`: those whose full path equals one of `prefixes` or
 /// lies below it, except at or below a path in `allow`. Where both lists
@@ -266,6 +291,37 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn path_rules_agree_with_hidden_subtrees() {
+        let ix = users();
+        let cases: [(&[&str], &[&str]); 4] = [
+            (&[r"c:\users\ali"], &[]),
+            (&[r"c:\users"], &[r"C:\Users\Ali\"]),
+            (&[r"c:\users", r"c:\users\ali\doc"], &[r"c:\users\ali"]),
+            (&[r"C:\USERS\ÉLISE"], &[]),
+        ];
+        for (hide, allow) in cases {
+            let owned = |l: &[&str]| l.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            let (hide, allow) = (owned(hide), owned(allow));
+            let set = hidden_subtrees(&ix, &hide, &allow);
+            let rules = PathRules::new(&hide, &allow);
+            for slot in ix.iter_live() {
+                let path = ix.full_path(slot);
+                assert_eq!(rules.hides(&path), set.contains(slot as usize), "{path} {hide:?} {allow:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_rules_ignore_case_and_trailing_backslash() {
+        let rules = PathRules::new(&[r"c:\users\ali".into()], &[]);
+        assert!(rules.hides(r"C:\USERS\ALI\"));
+        assert!(rules.hides(r"C:\Users\Ali\x\y.txt"));
+        assert!(!rules.hides(r"C:\Users\Alia\y.txt"));
+        assert!(!rules.hides(r"C:\"));
+        assert!(!PathRules::new(&[], &[]).hides(r"C:\Users\Ali"));
     }
 
     #[test]
