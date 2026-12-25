@@ -1,0 +1,13 @@
+[package]
+name = "cari-ui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cari-core = { path = "../cari-core" }
+# No accesskit, clipboard or system font provider: they add size and Cari
+# loads its own fonts (see fonts.rs).
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }

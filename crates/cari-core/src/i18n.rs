@@ -54,6 +54,8 @@ pub enum Msg {
     WarnProfilesIncomplete,
     /// The current account's SID is unknown, so every user folder is hidden.
     WarnUnknownUser,
+    /// Placeholder text of the search window's search box.
+    UiSearchHint,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -135,5 +137,7 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::WarnUnknownUser) => {
             "Warning: the current account could not be identified; every user folder is hidden"
         }
+        (Lang::Ms, Msg::UiSearchHint) => "Cari fail dan folder",
+        (Lang::En, Msg::UiSearchHint) => "Search files and folders",
     }
 }

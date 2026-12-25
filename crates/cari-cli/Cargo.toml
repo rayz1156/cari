@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 cari-core = { path = "../cari-core" }
 cari-engine = { path = "../cari-engine" }
+cari-ui = { path = "../cari-ui" }
 chrono = { version = "=0.4.39", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 fixedbitset = "0.5"
@@ -18,3 +19,4 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 cari-win = { path = "../cari-win" }
 rayon = "1"
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }

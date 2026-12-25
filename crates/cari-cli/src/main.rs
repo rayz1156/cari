@@ -1,4 +1,5 @@
-//! `cari.exe`: search every volume, show the index status, or rebuild it.
+//! `cari.exe`: with no arguments, the search window; with a subcommand,
+//! search every volume, show the index status, or rebuild it.
 //!
 //! Exit codes: 0 = results (or the command succeeded), 1 = no results,
 //! 2 = error. A volume that fails to load is reported on stderr but is not an
@@ -66,14 +67,55 @@ enum Sort {
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
     let lang = cari_win::ui_lang();
+    if std::env::args_os().len() == 1 {
+        return ui(lang);
+    }
+    let cli = Cli::parse();
     let code = match cli.command {
         Command::Cari(args) => app::search(lang, &args),
         Command::Status => app::status(lang, false),
         Command::IndeksSemula => app::status(lang, true),
     };
     std::process::ExitCode::from(code)
+}
+
+/// The search window. A double-clicked `cari.exe` owns a console of its own;
+/// that console is closed so no empty console window stays open. Started
+/// from a terminal, the terminal keeps its console.
+#[cfg(windows)]
+fn ui(lang: cari_core::i18n::Lang) -> std::process::ExitCode {
+    // Failing to detach only leaves a console window open.
+    let _ = console::detach_if_sole_process();
+    match cari_ui::run_ui(cari_ui::UiOptions { lang }) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cari: {e}");
+            std::process::ExitCode::from(app::ERROR)
+        }
+    }
+}
+
+#[cfg(windows)]
+mod console {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
+    /// Detaches from the console when this process is the only one attached
+    /// to it. `Ok(true)` when it detached, `Ok(false)` when there is no
+    /// console or other processes share it.
+    pub fn detach_if_sole_process() -> std::io::Result<bool> {
+        let mut pids = [0u32; 2];
+        // SAFETY: `pids` holds `pids.len()` u32 values.
+        let n = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        if n != 1 {
+            return Ok(false);
+        }
+        // SAFETY: no arguments; only detaches this process from its console.
+        if unsafe { FreeConsole() } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(not(windows))]
