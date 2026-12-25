@@ -81,9 +81,11 @@ pub fn install(target: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
     install_with(target, bytes, &move_file)
 }
 
-/// Removes the old exes beside `target`, and a `.new.exe` an interrupted
-/// install left. Never `target` itself; files in use stay for next time, and
-/// nothing goes while an install holds the lock. Returns how many went.
+/// Removes the old exes beside `target`, a `.new.exe` an interrupted
+/// install left, and a temporary file an interrupted
+/// [`write_installed_version`] left ([`is_record_tmp_name`]). Never
+/// `target` itself; files in use stay for next time, and nothing goes
+/// while an install holds the lock. Returns how many went.
 pub fn cleanup(target: &Path) -> usize {
     let Ok(entries) = fs::read_dir(folder(target)) else {
         return 0;
@@ -92,7 +94,11 @@ pub fn cleanup(target: &Path) -> usize {
     let leftovers: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.file_name())
-        .filter(|name| is_old_name(target, name) || new.file_name().is_some_and(|n| same(n, name)))
+        .filter(|name| {
+            is_old_name(target, name)
+                || is_record_tmp_name(name)
+                || new.file_name().is_some_and(|n| same(n, name))
+        })
         .map(|name| target.with_file_name(name))
         .collect();
     if leftovers.is_empty() {
@@ -118,6 +124,18 @@ pub fn dir_writable(dir: &Path) -> bool {
         .open(&probe)
         .is_ok();
     created && fs::remove_file(&probe).is_ok()
+}
+
+/// Whether `name` is exactly the temporary name [`write_installed_version`]
+/// uses: `cari.installed-version.<digits>.tmp`, in any case.
+pub fn is_record_tmp_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.to_lowercase()
+        .strip_prefix(&format!("{INSTALLED_VERSION_FILE}."))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether `name` is exactly a name [`install`] gives the exe it replaces at
@@ -494,6 +512,32 @@ pub(crate) mod tests {
         expected.push("cari.exe");
         expected.sort();
         assert_eq!(dir.names(), expected);
+    }
+
+    #[test]
+    fn cleanup_removes_a_leftover_record_tmp_file_only() {
+        let dir = TempDir::new("cleanup-record");
+        let target = dir.file("cari.exe", b"v");
+        dir.file(INSTALLED_VERSION_FILE, b"1.2.0");
+        dir.file("cari.installed-version.4242.tmp", b"1.3.0");
+        let kept = [
+            "cari.installed-version.tmp",
+            "cari.installed-version.42a.tmp",
+            "cari.installed-version.42.tmp.bak",
+            "other.installed-version.42.tmp",
+        ];
+        for name in kept {
+            dir.file(name, b"x");
+        }
+        assert_eq!(cleanup(&target), 1);
+        let mut expected: Vec<&str> = kept.to_vec();
+        expected.extend(["cari.exe", INSTALLED_VERSION_FILE]);
+        expected.sort();
+        assert_eq!(dir.names(), expected);
+        assert_eq!(
+            read_installed_version(&dir.0).unwrap(),
+            Version::parse("1.2.0").unwrap()
+        );
     }
 
     #[test]

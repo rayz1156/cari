@@ -350,7 +350,8 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
     };
     let settings = match &data_dir {
         Some(dir) => {
-            let (s, warning) = Settings::load(dir);
+            // Safely when elevated: the data folder is the user's.
+            let (s, warning) = Settings::load_for(dir, cari_win::is_elevated());
             if let Some(w) = &warning {
                 log(Level::Warn, w);
             }
