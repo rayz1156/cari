@@ -76,6 +76,8 @@ pub enum Msg {
     /// Status line of the search window: `{shown}` rows loaded of `{total}`
     /// hits, `{indexed}` entries searched, `{ms}` milliseconds.
     UiStatus,
+    /// The indexer kept dropping the search, so the window stopped asking.
+    UiSearchInterrupted,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -183,5 +185,7 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::UiStatus) => {
             "{shown} of {total} results · {indexed} files indexed · {ms} ms"
         }
+        (Lang::Ms, Msg::UiSearchInterrupted) => "Carian terganggu, cuba lagi",
+        (Lang::En, Msg::UiSearchInterrupted) => "Search interrupted, try again",
     }
 }

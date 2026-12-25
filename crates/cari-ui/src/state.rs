@@ -24,10 +24,20 @@
 //! An `Error` with an empty message is not for display: the indexer has
 //! dropped this search's kept results (a newer search on the connection, a
 //! volume rescan or a drive plugged in or out). The search is sent again
-//! under a new `seq`. The rows on screen stay until the new first page
-//! replaces them, and the rows that were selected are selected again by
-//! path, so the restart is not seen. A restart never mixes rows of two
-//! attempts, so no row can appear twice.
+//! under a new `seq` ([`UiState::restart`] does the same on demand, for a
+//! lost pipe or a new backend). The rows on screen stay until the new first
+//! page replaces them; a restart never mixes rows of two attempts, so no row
+//! can appear twice.
+//!
+//! If the rows on screen belong to the search being restarted, the
+//! selection is carried over by path: the selected rows, the anchor and the
+//! cursor are read when the new first page replaces the old rows (so a click
+//! made while the restart is in flight is what is carried), and each path is
+//! selected again in the new rows. Paths not in the first page are looked
+//! for in each page appended later, until the user changes the selection or
+//! a new search starts. Paths that are no longer among the results are
+//! dropped. After [`MAX_RESTARTS`] restarts in a row with no results, the
+//! search is abandoned with a "try again" status line.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -142,8 +152,18 @@ pub struct UiState {
     page_pending: bool,
     /// No more pages will come for `rows_seq`.
     exhausted: bool,
-    /// Paths to select again when a restarted search's first page arrives.
-    reselect: Option<Vec<String>>,
+    /// The next first page replaces rows of the same search (a restart):
+    /// carry the selection over by path.
+    keep_selection: bool,
+    /// Selection paths carried over by a restart and not found yet; looked
+    /// for in appended pages until the user changes the selection.
+    unfound: Option<Carry>,
+    /// Milliseconds the search of `rows_seq` took (its first page).
+    first_ms: u32,
+    /// Entries searched, from the latest page.
+    indexed: u64,
+    /// Some page of `rows_seq` was marked stale.
+    stale: bool,
     /// Silent restarts since the last results.
     restarts: u32,
 }
@@ -156,6 +176,20 @@ struct Sent {
     descending: bool,
     show_all: bool,
     show_system: bool,
+}
+
+/// A selection carried over a restart, by path.
+#[derive(Debug, Default)]
+struct Carry {
+    selected: BTreeSet<String>,
+    anchor: Option<String>,
+    cursor: Option<String>,
+}
+
+impl Carry {
+    fn is_empty(&self) -> bool {
+        self.selected.is_empty() && self.anchor.is_none() && self.cursor.is_none()
+    }
 }
 
 impl UiState {
@@ -183,7 +217,11 @@ impl UiState {
             next_offset: 0,
             page_pending: false,
             exhausted: true,
-            reselect: None,
+            keep_selection: false,
+            unfound: None,
+            first_ms: 0,
+            indexed: 0,
+            stale: false,
             restarts: 0,
         }
     }
@@ -226,7 +264,8 @@ impl UiState {
     pub fn search_now(&mut self) -> Command {
         self.due = None;
         self.restarts = 0;
-        self.reselect = None;
+        self.keep_selection = false;
+        self.unfound = None;
         let sent = self.wanted();
         self.send(sent)
     }
@@ -255,18 +294,27 @@ impl UiState {
                     self.replace_rows(rows);
                     self.suggestions = suggestions;
                     self.restarts = 0;
+                    self.first_ms = elapsed_ms;
+                    self.stale = stale;
                 } else if self.rows_seq == seq && self.page_pending && offset == self.next_offset {
+                    let start = self.rows.len();
                     self.rows.extend(rows);
+                    self.apply_carry(start);
                     self.page_pending = false;
+                    self.stale |= stale;
                 } else {
                     // A repeat, or a page of a first page that never came.
                     return None;
                 }
-                // A page that covered no position means there are no more.
-                self.exhausted = u64::from(next_offset) >= total || next_offset <= offset;
+                self.indexed = indexed;
                 self.next_offset = next_offset;
                 self.total = total;
-                self.status_line = self.status(indexed, elapsed_ms, stale);
+                // `total` counts the hits this user may see (it shrinks as
+                // pages drop rows); positions are never renumbered, so they
+                // cannot be compared with it. A page that covered no
+                // position also means there are no more.
+                self.exhausted = self.rows.len() as u64 >= total || next_offset <= offset;
+                self.status_line = self.status();
                 None
             }
             Response::Error { seq, message } => {
@@ -274,7 +322,7 @@ impl UiState {
                     return None;
                 }
                 if message.is_empty() {
-                    return self.restart();
+                    return self.dropped();
                 }
                 self.status_line = message;
                 if self.rows_seq == seq {
@@ -335,6 +383,7 @@ impl UiState {
             Key::Delete => selected().map(Command::Recycle),
             Key::Esc => Some(Command::Hide),
             Key::CtrlA => {
+                self.unfound = None;
                 self.selected = (0..self.rows.len()).collect();
                 None
             }
@@ -355,6 +404,7 @@ impl UiState {
         if row >= self.rows.len() {
             return;
         }
+        self.unfound = None;
         self.cursor = Some(row);
         match (ctrl, shift) {
             (false, false) => {
@@ -446,38 +496,99 @@ impl UiState {
         Command::Search(req)
     }
 
-    /// The indexer dropped search `seq`: sends exactly what was searched
-    /// again, even if the box has changed since (a pending debounce then
-    /// searches the new text as usual), and keeps the selection by path if
-    /// the search's rows are on screen.
-    fn restart(&mut self) -> Option<Command> {
-        if self.restarts >= MAX_RESTARTS {
-            return None;
-        }
+    /// Sends the current search again under a new `seq`, exactly as it was
+    /// sent (even if the box has changed since; a pending debounce then
+    /// searches the new text as usual), carrying the selection over as an
+    /// empty `Error` does. For a lost pipe or a switch of backend. Clears a
+    /// page that will never be answered. `None` when nothing is being
+    /// searched.
+    #[must_use]
+    pub fn restart(&mut self) -> Option<Command> {
+        self.page_pending = false;
         let sent = self.sent.clone()?;
-        self.restarts += 1;
         if self.rows_seq == self.seq {
-            self.reselect = Some(self.selected_paths());
+            self.keep_selection = true;
         }
         Some(self.send(sent))
     }
 
+    /// The indexer dropped search `seq` (an empty `Error`): restarts it,
+    /// or gives up after [`MAX_RESTARTS`] in a row.
+    fn dropped(&mut self) -> Option<Command> {
+        if self.restarts >= MAX_RESTARTS {
+            self.give_up();
+            return None;
+        }
+        self.restarts += 1;
+        self.restart()
+    }
+
+    /// Abandons search `seq` and says so. The same query typed again is
+    /// searched again.
+    fn give_up(&mut self) {
+        self.sent = None;
+        self.keep_selection = false;
+        self.unfound = None;
+        self.page_pending = false;
+        if self.rows_seq != self.seq {
+            // The rows are of an older search, not of this query.
+            self.replace_rows(Vec::new());
+            self.total = 0;
+            self.suggestions.clear();
+        }
+        self.exhausted = true;
+        self.status_line = t(self.lang, Msg::UiSearchInterrupted).to_string();
+    }
+
     /// Puts the first page of search `seq` on screen, dropping the old
-    /// rows and their selection (or selecting again what a restart kept).
+    /// rows and their selection, or, after a restart, carrying the
+    /// selection over by path.
     fn replace_rows(&mut self, rows: Vec<HitRow>) {
+        let carry = std::mem::take(&mut self.keep_selection).then(|| {
+            // Paths still unfound from an earlier restart, then the
+            // selection as it is now on the old rows.
+            let mut c = self.unfound.take().unwrap_or_default();
+            c.selected.extend(self.selected_paths());
+            let path = |i: Option<usize>| i.and_then(|i| self.rows.get(i)).map(|r| r.path.clone());
+            if let Some(p) = path(self.anchor) {
+                c.anchor = Some(p);
+            }
+            if let Some(p) = path(self.cursor) {
+                c.cursor = Some(p);
+            }
+            c
+        });
         self.rows = rows;
         self.rows_seq = self.seq;
         self.page_pending = false;
         self.selected.clear();
         self.anchor = None;
         self.cursor = None;
-        if let Some(keep) = self.reselect.take() {
-            let keep: BTreeSet<&str> = keep.iter().map(String::as_str).collect();
-            self.selected = (0..self.rows.len())
-                .filter(|&i| keep.contains(self.rows[i].path.as_str()))
-                .collect();
-            self.anchor = self.selected.first().copied();
-            self.cursor = self.anchor;
+        self.unfound = carry;
+        self.apply_carry(0);
+    }
+
+    /// Selects again the carried paths found in `rows[start..]`.
+    fn apply_carry(&mut self, start: usize) {
+        let Some(c) = self.unfound.as_mut() else {
+            return;
+        };
+        for (i, row) in self.rows.iter().enumerate().skip(start) {
+            let p = row.path.as_str();
+            if c.selected.remove(p) {
+                self.selected.insert(i);
+            }
+            if c.anchor.as_deref() == Some(p) {
+                self.anchor = Some(i);
+                c.anchor = None;
+            }
+            if c.cursor.as_deref() == Some(p) {
+                self.cursor = Some(i);
+                c.cursor = None;
+            }
+        }
+        if c.is_empty() {
+            self.unfound = None;
         }
     }
 
@@ -487,9 +598,11 @@ impl UiState {
     fn move_cursor(&mut self, by: isize, extend: bool) -> Option<Command> {
         let last = self.rows.len().checked_sub(1)?;
         let to = match self.cursor {
+            None if by == isize::MAX => last,
             None => 0,
             Some(c) => c.saturating_add_signed(by).min(last),
         };
+        self.unfound = None;
         self.cursor = Some(to);
         if extend {
             let anchor = *self.anchor.get_or_insert(to);
@@ -501,17 +614,31 @@ impl UiState {
         None
     }
 
-    fn status(&self, indexed: u64, ms: u32, stale: bool) -> String {
+    fn status(&self) -> String {
         let mut line = t(self.lang, Msg::UiStatus)
-            .replace("{shown}", &self.rows.len().to_string())
-            .replace("{total}", &self.total.to_string())
-            .replace("{indexed}", &indexed.to_string())
-            .replace("{ms}", &ms.to_string());
-        if stale {
+            .replace("{shown}", &grouped(self.rows.len() as u64))
+            .replace("{total}", &grouped(self.total))
+            .replace("{indexed}", &grouped(self.indexed))
+            .replace("{ms}", &grouped(u64::from(self.first_ms)));
+        if self.stale {
             line.push_str(t(self.lang, Msg::SummaryStaleGeneric));
         }
         line
     }
+}
+
+/// `n` with its thousands grouped by commas ("2,341"), as in both the BM
+/// and the English status line of the spec.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -562,10 +689,15 @@ mod tests {
 
     /// A state showing `n` rows of one search.
     fn with_rows(n: usize) -> (UiState, Vec<String>) {
+        with_rows_total(n, n as u64)
+    }
+
+    /// A state showing the first `n` rows of a search with `total` hits.
+    fn with_rows_total(n: usize, total: u64) -> (UiState, Vec<String>) {
         let mut s = UiState::new(Lang::En);
         let seq = search(&mut s, "f");
         let p = paths("d", n);
-        assert_eq!(s.on_results(results(seq, 0, n as u32, n as u64, &p)), None);
+        assert_eq!(s.on_results(results(seq, 0, n as u32, total, &p)), None);
         (s, p)
     }
 
@@ -693,9 +825,10 @@ mod tests {
     fn no_page_after_the_last() {
         let mut s = UiState::new(Lang::En);
         let seq = search(&mut s, "a");
-        // Positions 0..10, two of them hidden: every position is covered.
+        // Ten hits, two hidden from this user: the indexer counts 8 and
+        // covers positions 0..10.
         let p = paths("a", 8);
-        assert_eq!(s.on_results(results(seq, 0, 10, 10, &p)), None);
+        assert_eq!(s.on_results(results(seq, 0, 10, 8, &p)), None);
         assert_eq!(s.need_rows(0..8), None);
 
         // A page that makes no progress ends the paging too.
@@ -885,6 +1018,23 @@ mod tests {
         assert_eq!(s.rows.len(), 1000);
         assert!(s.rows.capacity() < 2000);
         assert!(s.rows.iter().zip(&last).all(|(r, p)| &r.path == p));
+
+        // Appended pages are dropped too when the next search arrives.
+        let seq = s.seq;
+        for k in 1..5u32 {
+            assert!(s.need_rows(0..s.rows.len()).is_some());
+            let more = paths(&format!("more{k}"), 1000);
+            assert_eq!(
+                s.on_results(results(seq, k * 1000, (k + 1) * 1000, 9000, &more)),
+                None
+            );
+        }
+        assert_eq!(s.rows.len(), 5000);
+        let seq = search(&mut s, "final");
+        let fin = paths("final", 10);
+        assert_eq!(s.on_results(results(seq, 0, 10, 10, &fin)), None);
+        assert_eq!(s.rows.len(), 10);
+        assert!(s.rows.capacity() < 20);
     }
 
     #[test]
@@ -955,13 +1105,302 @@ mod tests {
             message: String::new(),
         };
         assert_eq!(s.on_results(empty), None);
+        // The search is abandoned and the user is told.
+        assert_eq!(s.status_line, "Search interrupted, try again");
+        assert!(s.rows.is_empty(), "the old query's rows are cleared");
+        assert!(s.selected.is_empty());
+        assert_eq!(s.total, 0);
+        assert!(s.suggestions.is_empty());
+        assert_eq!(s.need_rows(0..10), None);
+        assert_eq!(s.restart(), None, "nothing is being searched");
+        // Typing the same query again searches it again.
+        let now = Instant::now();
+        assert_eq!(s.set_query("a".into(), now), None);
+        let Some(Command::Search(req)) = s.tick(now + DEBOUNCE) else {
+            panic!("the same query should be searched again");
+        };
         // A new search starts counting again.
-        let seq = search(&mut s, "b");
         let empty = Response::Error {
-            seq,
+            seq: req.seq,
             message: String::new(),
         };
         assert!(s.on_results(empty).is_some());
+    }
+
+    #[test]
+    fn giving_up_drops_carried_selection_and_pending_page() {
+        let mut s = UiState::new(Lang::Ms);
+        let seq = search(&mut s, "a");
+        let p = paths("a", 1000);
+        assert_eq!(s.on_results(results(seq, 0, 1000, 3000, &p)), None);
+        s.click(4, false, false);
+        assert!(s.need_rows(900..1000).is_some());
+        let mut seq = seq;
+        for _ in 0..=MAX_RESTARTS {
+            let empty = Response::Error {
+                seq,
+                message: String::new(),
+            };
+            match s.on_results(empty) {
+                Some(Command::Search(req)) => seq = req.seq,
+                None => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(s.status_line, "Carian terganggu, cuba lagi");
+        assert!(s.rows.is_empty());
+        assert_eq!(s.need_rows(0..10), None);
+        // A late first page of an abandoned attempt is dropped.
+        assert_eq!(s.on_results(results(seq, 0, 1000, 3000, &p)), None);
+        assert!(s.rows.is_empty());
+        assert!(s.selected.is_empty());
+    }
+
+    #[test]
+    fn public_restart_keeps_selection_and_clears_a_stuck_page() {
+        let (mut s, p) = with_rows_total(1000, 3000);
+        s.click(7, false, false);
+        let Some(Command::Page { seq, .. }) = s.need_rows(900..1000) else {
+            panic!("expected a page");
+        };
+        // The pipe broke: that page will never be answered.
+        let Some(Command::Search(req)) = s.restart() else {
+            panic!("restart should search again");
+        };
+        assert_eq!(req.seq, seq + 1);
+        assert_eq!(s.on_results(results(req.seq, 0, 1000, 3000, &p)), None);
+        assert_eq!(s.selected, BTreeSet::from([7]));
+        assert_eq!((s.anchor, s.cursor()), (Some(7), Some(7)));
+        assert!(matches!(
+            s.need_rows(900..1000),
+            Some(Command::Page { seq, offset: 1000, .. }) if seq == req.seq
+        ));
+        // With nothing searched yet there is nothing to restart.
+        assert_eq!(UiState::new(Lang::En).restart(), None);
+    }
+
+    #[test]
+    fn paging_continues_when_the_indexer_drops_rows() {
+        let mut s = UiState::new(Lang::En);
+        let seq = search(&mut s, "a");
+        // 1,200 hits; 300 of the first 1,000 positions were dropped.
+        let p = paths("a", 700);
+        assert_eq!(s.on_results(results(seq, 0, 1000, 900, &p)), None);
+        let Some(Command::Page { offset, .. }) = s.need_rows(600..700) else {
+            panic!("paging must continue: 700 of 900 rows");
+        };
+        assert_eq!(offset, 1000);
+        let p2 = paths("b", 200);
+        assert_eq!(s.on_results(results(seq, 1000, 1200, 900, &p2)), None);
+        assert_eq!(s.rows.len(), 900);
+        assert_eq!(s.need_rows(800..900), None);
+    }
+
+    #[test]
+    fn total_shrinking_across_pages_ends_paging() {
+        let mut s = UiState::new(Lang::En);
+        let seq = search(&mut s, "a");
+        let p = paths("a", 1000);
+        assert_eq!(s.on_results(results(seq, 0, 1000, 3000, &p)), None);
+        assert!(s.need_rows(900..1000).is_some());
+        // Page 2 dropped many rows: the count falls to what has been seen.
+        let p2 = paths("b", 500);
+        assert_eq!(s.on_results(results(seq, 1000, 3000, 1500, &p2)), None);
+        assert_eq!(s.total, 1500);
+        assert_eq!(s.need_rows(1400..1500), None);
+        assert!(s.status_line.starts_with("1,500 of 1,500 results"));
+    }
+
+    #[test]
+    fn error_message_on_a_later_page_keeps_the_rows() {
+        let (mut s, _) = with_rows_total(1000, 3000);
+        s.click(2, false, false);
+        let Some(Command::Page { seq, .. }) = s.need_rows(900..1000) else {
+            panic!("expected a page");
+        };
+        let msg = "Something went wrong".to_string();
+        assert_eq!(
+            s.on_results(Response::Error {
+                seq,
+                message: msg.clone()
+            }),
+            None
+        );
+        assert_eq!(s.status_line, msg);
+        assert_eq!(s.rows.len(), 1000);
+        assert_eq!(s.selected, BTreeSet::from([2]));
+        assert_eq!(s.need_rows(900..1000), None);
+    }
+
+    #[test]
+    fn restart_before_the_first_page_of_a_new_query_carries_nothing() {
+        let (mut s, _) = with_rows(5);
+        s.click(3, false, false);
+        let seq = search(&mut s, "other");
+        let Some(Command::Search(req)) = s.on_results(Response::Error {
+            seq,
+            message: String::new(),
+        }) else {
+            panic!("expected a restart");
+        };
+        assert_eq!(req.query, "other");
+        // The old query's rows stay meanwhile.
+        assert_eq!(s.selected, BTreeSet::from([3]));
+        // The old rows' paths are in the new results too, but the selection
+        // was of another query.
+        let p = paths("d", 5);
+        assert_eq!(s.on_results(results(req.seq, 0, 5, 5, &p)), None);
+        assert!(s.selected.is_empty());
+        assert_eq!((s.anchor, s.cursor()), (None, None));
+    }
+
+    #[test]
+    fn two_restarts_in_a_row_keep_the_selection() {
+        let (mut s, p) = with_rows(10);
+        s.click(2, false, false);
+        s.click(6, false, true);
+        assert_eq!(s.on_key(Key::ShiftUp), None);
+        let want = s.selected.clone();
+        let (anchor, cursor) = (s.anchor, s.cursor());
+        let mut seq = s.seq;
+        for _ in 0..2 {
+            let Some(Command::Search(req)) = s.on_results(Response::Error {
+                seq,
+                message: String::new(),
+            }) else {
+                panic!("expected a restart");
+            };
+            seq = req.seq;
+        }
+        assert_eq!(s.on_results(results(seq, 0, 10, 10, &p)), None);
+        assert_eq!(s.selected, want);
+        assert_eq!((s.anchor, s.cursor()), (anchor, cursor));
+        assert_eq!((anchor, cursor), (Some(2), Some(5)));
+    }
+
+    #[test]
+    fn restart_finds_selected_rows_beyond_the_first_page() {
+        let (mut s, p) = with_rows_total(1000, 3000);
+        let seq = s.seq;
+        assert!(s.need_rows(900..1000).is_some());
+        let p2 = paths("b", 1000);
+        assert_eq!(s.on_results(results(seq, 1000, 2000, 3000, &p2)), None);
+        s.click(10, false, false);
+        s.click(1500, false, true);
+        s.click(1600, true, false);
+        let Some(Command::Search(req)) = s.on_results(Response::Error {
+            seq,
+            message: String::new(),
+        }) else {
+            panic!("expected a restart");
+        };
+        assert_eq!(s.on_results(results(req.seq, 0, 1000, 3000, &p)), None);
+        // Only the rows of the first page are back so far.
+        assert_eq!(s.selected, (10..1000).collect());
+        // The Ctrl click moved the anchor and the cursor to row 1600.
+        assert_eq!(
+            (s.anchor, s.cursor()),
+            (None, None),
+            "row 1600 is not loaded yet"
+        );
+        assert!(s.need_rows(900..1000).is_some());
+        assert_eq!(s.on_results(results(req.seq, 1000, 2000, 3000, &p2)), None);
+        let mut want: BTreeSet<usize> = (10..=1500).collect();
+        want.insert(1600);
+        assert_eq!(s.selected, want);
+        assert_eq!((s.anchor, s.cursor()), (Some(1600), Some(1600)));
+    }
+
+    #[test]
+    fn a_click_during_a_restart_wins() {
+        let (mut s, p) = with_rows_total(1000, 3000);
+        let seq = s.seq;
+        assert!(s.need_rows(900..1000).is_some());
+        let p2 = paths("b", 1000);
+        assert_eq!(s.on_results(results(seq, 1000, 2000, 3000, &p2)), None);
+        s.click(1500, false, false);
+        let Some(Command::Search(req)) = s.on_results(Response::Error {
+            seq,
+            message: String::new(),
+        }) else {
+            panic!("expected a restart");
+        };
+        // While the restart is in flight the user picks another row.
+        s.click(3, false, false);
+        assert_eq!(s.on_results(results(req.seq, 0, 1000, 3000, &p)), None);
+        assert_eq!(s.selected, BTreeSet::from([3]));
+        assert!(s.need_rows(900..1000).is_some());
+        assert_eq!(s.on_results(results(req.seq, 1000, 2000, 3000, &p2)), None);
+        assert_eq!(
+            s.selected,
+            BTreeSet::from([3]),
+            "row 1500 is not brought back"
+        );
+
+        // Unfound paths are also forgotten once the user changes the
+        // selection after the restart.
+        s.click(1500, false, false);
+        let seq = s.seq;
+        let Some(Command::Search(req)) = s.on_results(Response::Error {
+            seq,
+            message: String::new(),
+        }) else {
+            panic!("expected a restart");
+        };
+        assert_eq!(s.on_results(results(req.seq, 0, 1000, 3000, &p)), None);
+        assert!(s.selected.is_empty());
+        assert_eq!(s.on_key(Key::Down), None);
+        assert!(s.need_rows(900..1000).is_some());
+        assert_eq!(s.on_results(results(req.seq, 1000, 2000, 3000, &p2)), None);
+        assert_eq!(s.selected, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn end_with_no_cursor_goes_to_the_last_row() {
+        let (mut s, _) = with_rows(30);
+        assert_eq!(s.on_key(Key::End), None);
+        assert_eq!(s.cursor(), Some(29));
+        assert_eq!(s.selected, BTreeSet::from([29]));
+        let (mut s, _) = with_rows(30);
+        assert_eq!(s.on_key(Key::PageDown), None);
+        assert_eq!(s.cursor(), Some(0));
+    }
+
+    #[test]
+    fn first_page_time_kept_and_stale_sticks_across_pages() {
+        let mut s = UiState::new(Lang::En);
+        let seq = search(&mut s, "a");
+        let page = |offset: u32, ms: u32, stale: bool, prefix: &str| Response::Results {
+            seq,
+            offset,
+            next_offset: offset + 1000,
+            total: 5000,
+            rows: paths(prefix, 1000).iter().map(|p| row(p)).collect(),
+            suggestions: Vec::new(),
+            elapsed_ms: ms,
+            indexed: 2_100_000,
+            stale,
+        };
+        assert_eq!(s.on_results(page(0, 12, false, "a")), None);
+        assert!(s.need_rows(900..1000).is_some());
+        assert_eq!(s.on_results(page(1000, 1, true, "b")), None);
+        assert!(s.need_rows(1900..2000).is_some());
+        assert_eq!(s.on_results(page(2000, 2, false, "c")), None);
+        assert_eq!(
+            s.status_line,
+            "3,000 of 5,000 results · 2,100,000 files indexed · 12 ms · results may be stale"
+        );
+    }
+
+    #[test]
+    fn grouped_puts_commas_every_three_digits() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1000), "1,000");
+        assert_eq!(grouped(2341), "2,341");
+        assert_eq!(grouped(123_456), "123,456");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(grouped(u64::MAX), "18,446,744,073,709,551,615");
     }
 
     #[test]
@@ -992,13 +1431,13 @@ mod tests {
         assert_eq!(s.on_results(results(seq, 0, 1000, 2500, &p)), None);
         assert_eq!(
             s.status_line,
-            "1000 daripada 2500 hasil · 123456 fail diindeks · 7 ms"
+            "1,000 daripada 2,500 hasil · 123,456 fail diindeks · 7 ms"
         );
         // The shown count follows the loaded pages.
         let _ = s.need_rows(900..1000);
         let p2 = paths("b", 500);
         assert_eq!(s.on_results(results(seq, 1000, 1500, 2500, &p2)), None);
-        assert!(s.status_line.starts_with("1500 daripada 2500 hasil"));
+        assert!(s.status_line.starts_with("1,500 daripada 2,500 hasil"));
 
         let mut e = UiState::new(Lang::En);
         let seq = search(&mut e, "a");
