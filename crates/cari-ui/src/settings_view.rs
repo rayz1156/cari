@@ -140,6 +140,10 @@ impl SettingsDraft {
                 ui.heading(t(lang, Msg::UiSettings));
                 ui.add_space(6.0);
                 ui.label(text);
+                if let Some(e) = &self.error {
+                    ui.add_space(6.0);
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button(t(lang, Msg::UiOpenFolder)).clicked() {

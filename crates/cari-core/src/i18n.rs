@@ -264,7 +264,7 @@ pub enum Msg {
     UiOpenFolder,
     /// An elevated helper exited with `{code}` and logged no reason.
     UiHelperExitCode,
-    /// An elevated helper did not finish in time.
+    /// An elevated helper did not finish in `{secs}` seconds.
     UiHelperTimedOut,
 }
 
@@ -704,8 +704,8 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::UiHelperExitCode) => {
             "exit code {code}; see cari-indexer-user.log in Cari's data folder"
         }
-        (Lang::Ms, Msg::UiHelperTimedOut) => "tiada jawapan dalam 120 saat",
-        (Lang::En, Msg::UiHelperTimedOut) => "no answer within 120 seconds",
+        (Lang::Ms, Msg::UiHelperTimedOut) => "tiada jawapan dalam {secs} saat",
+        (Lang::En, Msg::UiHelperTimedOut) => "no answer within {secs} seconds",
     }
 }
 
@@ -804,7 +804,7 @@ mod tests {
             (Msg::UiUninstalled, &["{dir}"][..]),
             (Msg::UiOpenFolder, &[][..]),
             (Msg::UiHelperExitCode, &["{code}"][..]),
-            (Msg::UiHelperTimedOut, &[][..]),
+            (Msg::UiHelperTimedOut, &["{secs}"][..]),
         ] {
             let (ms, en) = (t(Lang::Ms, m), t(Lang::En, m));
             assert!(!ms.is_empty() && !en.is_empty(), "{m:?}");

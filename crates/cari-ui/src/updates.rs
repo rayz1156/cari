@@ -216,7 +216,7 @@ mod tests {
         wait_for(|| !seen.lock().unwrap().is_empty());
         // At least two more ticks, which are not due (24 h).
         std::thread::sleep(TICK * 4);
-        drop(thread);
+        thread.stop().expect("the update loop did not panic");
         assert_eq!(*seen.lock().unwrap(), [v("1.2.0")]);
         assert_eq!(fetch.calls(), 3, "JSON, signature and exe, once");
         assert_eq!(
@@ -240,7 +240,7 @@ mod tests {
             TICK,
         );
         std::thread::sleep(TICK * 4);
-        drop(thread);
+        thread.stop().expect("the update loop did not panic");
         assert_eq!(fetch.calls(), 0);
         assert!(seen.lock().unwrap().is_empty());
         assert!(!dir.0.join(STATE_FILE).exists(), "no check recorded");
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(fetch.calls(), 0);
         enabled.store(true, Ordering::SeqCst);
         wait_for(|| !seen.lock().unwrap().is_empty());
-        drop(thread);
+        thread.stop().expect("the update loop did not panic");
         assert_eq!(fetch.calls(), 3);
     }
 
@@ -317,49 +317,92 @@ mod tests {
         );
         wait_for(|| !seen.lock().unwrap().is_empty());
         std::thread::sleep(TICK * 3);
-        drop(thread);
+        thread.stop().expect("the update loop did not panic");
         assert_eq!(*seen.lock().unwrap(), [v("9.9.9")], "once");
         assert_eq!(fetch.calls(), 0);
     }
 
-    #[test]
-    fn installed_copy_ignores_a_pending_version_not_newer_or_of_another_exe() {
-        let dir = Temp::new("installed-old");
-        let exe = dir.0.join("app").join("cari.exe");
-        fs::write(&exe, b"installed exe").unwrap();
-        let state_file = dir.0.join(STATE_FILE);
-        // The running version itself.
-        fs::write(&state_file, indexer_state(&exe, "1.1.0")).unwrap();
+    /// Runs the installed copy's loop on `state_file` for `exe` at
+    /// version `current` for a few ticks, and returns what `notify` got.
+    /// A panic on the loop thread fails the test. Each test pairs a case
+    /// that is ignored with one that is noticed in the same time.
+    fn installed_notices(state_file: &Path, exe: &Path, current: &str) -> Vec<Version> {
+        let fetch = Arc::new(FakeFetch::release_1_2_0());
         let (seen, notify) = recorder();
         let thread = start(
             UpdateSource::InstalledByIndexer {
-                state_file: state_file.clone(),
-                exe: dir.0.join("other.exe"),
+                state_file: state_file.to_path_buf(),
+                exe: exe.to_path_buf(),
             },
             Arc::new(AtomicBool::new(true)),
-            v("1.1.0"),
-            Box::new(FakeFetch::default()),
+            v(current),
+            Box::new(Shared(Arc::clone(&fetch))),
             notify,
             Duration::ZERO,
             TICK,
         );
-        std::thread::sleep(TICK * 3);
-        drop(thread);
-        assert!(seen.lock().unwrap().is_empty());
-        let thread = start(
-            UpdateSource::InstalledByIndexer {
-                state_file,
-                exe: exe.clone(),
-            },
-            Arc::new(AtomicBool::new(true)),
-            v("1.1.0"),
-            Box::new(FakeFetch::default()),
-            Box::new(|_| panic!("not newer")),
-            Duration::ZERO,
-            TICK,
+        std::thread::sleep(TICK * 4);
+        thread.stop().expect("the update loop did not panic");
+        assert_eq!(fetch.calls(), 0);
+        seen.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn installed_copy_ignores_a_pending_version_of_another_exe() {
+        let dir = Temp::new("installed-other");
+        let exe = dir.0.join("app").join("cari.exe");
+        fs::write(&exe, b"installed exe").unwrap();
+        let other = dir.0.join("other.exe");
+        fs::write(&other, b"installed exe").unwrap();
+        let state_file = dir.0.join(STATE_FILE);
+        fs::write(&state_file, indexer_state(&exe, "9.9.9")).unwrap();
+        // Newer, and readable for the exe it names: only the exe differs.
+        assert_eq!(
+            UpdateState::load(&state_file).pending_version(&exe),
+            Some(v("9.9.9"))
         );
-        std::thread::sleep(TICK * 3);
-        drop(thread);
+        assert_eq!(installed_notices(&state_file, &exe, "1.1.0"), [v("9.9.9")]);
+        assert_eq!(installed_notices(&state_file, &other, "1.1.0"), []);
+    }
+
+    #[test]
+    fn installed_copy_ignores_a_pending_version_not_newer() {
+        let dir = Temp::new("installed-old");
+        let exe = dir.0.join("app").join("cari.exe");
+        fs::write(&exe, b"installed exe").unwrap();
+        let state_file = dir.0.join(STATE_FILE);
+        fs::write(&state_file, indexer_state(&exe, "1.1.0")).unwrap();
+        // The same exe, readable: only the version is not newer.
+        assert_eq!(
+            UpdateState::load(&state_file).pending_version(&exe),
+            Some(v("1.1.0"))
+        );
+        assert_eq!(installed_notices(&state_file, &exe, "1.0.0"), [v("1.1.0")]);
+        assert_eq!(installed_notices(&state_file, &exe, "1.1.0"), []);
+    }
+
+    /// The installed copy's branch: only the path is compared, so nothing
+    /// is read or written in Program Files.
+    #[test]
+    fn update_source_of_the_installed_copy_reads_the_indexer_state() {
+        let Ok(exe) = cari_win::install::installed_exe() else {
+            return;
+        };
+        let data = Path::new(r"C:\nowhere\Cari");
+        match update_source(&exe, data) {
+            Some(UpdateSource::InstalledByIndexer {
+                state_file,
+                exe: got,
+            }) => {
+                assert_eq!(state_file, indexer_dir(data).join(STATE_FILE));
+                assert_eq!(got, exe);
+            }
+            _ => panic!("the installed exe is not read as the installed copy"),
+        }
+        assert_eq!(
+            describe(update_source(&exe, data).as_ref()),
+            "update: by the indexer (installed copy, no network here)"
+        );
     }
 
     #[test]

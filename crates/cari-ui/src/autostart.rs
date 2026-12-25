@@ -210,7 +210,9 @@ pub fn run_job(
             log(Level::Info, &format!("{}: UAC refused", job.args()));
             AutostartDone::Refused(job)
         }
-        Ok(ElevatedRun::TimedOut) => failed(t(lang, Msg::UiHelperTimedOut).to_string()),
+        Ok(ElevatedRun::TimedOut) => failed(
+            t(lang, Msg::UiHelperTimedOut).replace("{secs}", &HELPER_TIMEOUT.as_secs().to_string()),
+        ),
         Err(e) => failed(e.to_string()),
     }
 }
@@ -256,9 +258,12 @@ pub fn apply_done(
         AutostartDone::Ok(job @ (AutostartJob::On | AutostartJob::Off)) => {
             let on = *job == AutostartJob::On;
             settings.start_with_windows = on;
+            let mut not_saved = None;
             if let Some(dir) = data_dir {
                 if let Err(e) = settings.save(dir) {
                     log(Level::Warn, &format!("settings not saved: {e}"));
+                    not_saved =
+                        Some(t(lang, Msg::UiSaveFailed).replace("{detail}", &e.to_string()));
                 }
                 if on && let Some(to) = installed_data {
                     match Settings::copy_if_absent(dir, to) {
@@ -273,11 +278,17 @@ pub fn apply_done(
                     }
                 }
             }
-            notice(if on {
+            let mut applied = notice(if on {
                 Msg::UiAutostartOn
             } else {
                 Msg::UiAutostartOff
-            })
+            });
+            // The change itself worked; the next start's reconcile puts the
+            // stored value right.
+            if let Some(why) = not_saved {
+                applied.notice = format!("{} · {why}", applied.notice);
+            }
+            applied
         }
         // Not saved: nothing of Cari is to be written after it was removed.
         AutostartDone::Ok(AutostartJob::Uninstall) => {
@@ -542,7 +553,10 @@ mod tests {
         let applied = apply_done(&done, &mut settings, None, None, Lang::En);
         assert_eq!(
             applied.notice,
-            "Cari could not be removed: no answer within 120 seconds"
+            format!(
+                "Cari could not be removed: no answer within {} seconds",
+                HELPER_TIMEOUT.as_secs()
+            )
         );
 
         reset(Some(Err(io::Error::other("no shell"))));
@@ -598,6 +612,25 @@ mod tests {
         );
         assert_eq!(applied.notice, "Cari no longer starts with Windows");
         assert!(!Settings::load(&data).0.start_with_windows);
+
+        // The change worked but the settings could not be written: both
+        // are said.
+        let blocked = dir.0.join("a-file");
+        fs::write(&blocked, b"not a folder").unwrap();
+        let applied = apply_done(
+            &AutostartDone::Ok(AutostartJob::On),
+            &mut settings,
+            Some(&blocked),
+            None,
+            Lang::En,
+        );
+        assert!(
+            applied
+                .notice
+                .starts_with("Cari now starts with Windows · The settings could not be saved: "),
+            "{}",
+            applied.notice
+        );
     }
 
     #[test]

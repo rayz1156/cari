@@ -182,6 +182,17 @@ pub fn spawn_loop(
     }
 }
 
+impl UpdateThread {
+    /// Stops the thread and waits for it however long it takes, giving
+    /// back its panic if it had one. `drop` waits at most 1 s and ignores
+    /// a panic; tests stop the thread this way so a panic in a tick fails
+    /// them.
+    pub fn stop(mut self) -> thread::Result<()> {
+        self.stop = None;
+        self.thread.take().map_or(Ok(()), |t| t.join())
+    }
+}
+
 impl Drop for UpdateThread {
     /// Waits at most 1 s; a longer download is left to end by itself or with
     /// the process.
@@ -463,5 +474,19 @@ mod tests {
         drop(thread);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn stop_gives_back_a_panic_in_a_tick() {
+        let (ticked, ran) = mpsc::channel();
+        let thread = spawn_loop(Duration::ZERO, Duration::from_millis(10), move |_| {
+            let _ = ticked.send(());
+            panic!("tick failed")
+        });
+        ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(thread.stop().is_err());
+        let fine = spawn_loop(Duration::ZERO, Duration::from_millis(10), |_| {});
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(fine.stop().is_ok());
     }
 }

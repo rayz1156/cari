@@ -67,7 +67,8 @@ const SMOKE_QUERY_ENV: &str = "CARI_UI_SMOKE_QUERY";
 const SMOKE_STAY_ENV: &str = "CARI_UI_SMOKE_STAY";
 /// How long the smoke test waits for its results.
 const SMOKE_DEADLINE: Duration = Duration::from_secs(20);
-/// With `CARI_UI_SMOKE=1` and `--hidden` (without `CARI_UI_SMOKE_STAY`):
+/// In a debug build, with `CARI_UI_SMOKE=1` and `--hidden` (without
+/// `CARI_UI_SMOKE_STAY`):
 /// how long after start the window says on stderr whether it is visible
 /// (`cari-ui smoke: visible=false`) and exits.
 const SMOKE_HIDDEN_AFTER: Duration = Duration::from_secs(1);
@@ -486,7 +487,9 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 }
                 _ => None,
             };
-            let smoke_hidden_at = (opts.start_hidden
+            // Debug builds only, as the brief has it.
+            let smoke_hidden_at = (cfg!(debug_assertions)
+                && opts.start_hidden
                 && smoke.as_ref().is_some_and(|s| s.stay.is_none()))
             .then(|| Instant::now() + SMOKE_HIDDEN_AFTER);
             let mut app = CariApp {
@@ -754,7 +757,11 @@ impl eframe::App for CariApp {
                     {
                         log(Level::Warn, &format!("open {}: {e}", dir.display()));
                         let text = cari_shell::error_text(self.view.state.lang, &e);
-                        self.view.action_failed(&text);
+                        // The uninstall view is the one on screen.
+                        match &mut self.editing {
+                            Some(d) => d.error = Some(text),
+                            None => self.view.action_failed(&text),
+                        }
                     }
                 }
                 Outcome::Exit => self.quit(&ctx, true),
