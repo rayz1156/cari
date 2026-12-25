@@ -93,24 +93,26 @@ fn names(ev: Event, seq: u64) -> Vec<String> {
 fn local_over(root: &Path, data: &Path) -> cari_ui::backend::LoadLocalFn {
     let root = root.to_path_buf();
     let data = data.to_path_buf();
-    Arc::new(move |_s: &Settings, _rescan: bool| {
-        let (volumes, errors) = load::load_roots_in(&data, std::slice::from_ref(&root), false);
-        assert!(errors.is_empty(), "{errors:?}");
-        let roots: Vec<String> = volumes
-            .iter()
-            .map(|v| v.index.info().root.clone())
-            .collect();
-        Ok(LocalParts {
-            volumes,
-            index_dir: data.clone(),
-            live: LiveConfig {
-                volumes_fn: Some(Arc::new(move || roots.clone())),
-                ..LiveConfig::default()
-            },
-            masks: PrivacyMasks::with_paths(|_, _| cari_win::HiddenPaths::default()),
-            hold: None,
-        })
-    })
+    Arc::new(
+        move |_s: &Settings, _rescan: bool, _cancel: &std::sync::atomic::AtomicBool| {
+            let (volumes, errors) = load::load_roots_in(&data, std::slice::from_ref(&root), false);
+            assert!(errors.is_empty(), "{errors:?}");
+            let roots: Vec<String> = volumes
+                .iter()
+                .map(|v| v.index.info().root.clone())
+                .collect();
+            Ok(LocalParts {
+                volumes,
+                index_dir: data.clone(),
+                live: LiveConfig {
+                    volumes_fn: Some(Arc::new(move || roots.clone())),
+                    ..LiveConfig::default()
+                },
+                masks: PrivacyMasks::with_paths(|_, _| cari_win::HiddenPaths::default()),
+                hold: None,
+            })
+        },
+    )
 }
 
 /// Starts `cari --indexer` over `roots` (with `env` added) and waits for

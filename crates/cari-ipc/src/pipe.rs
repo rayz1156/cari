@@ -41,9 +41,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
@@ -311,15 +311,11 @@ fn wait_for_client(instance: &OwnedHandle, stop: &Stop) -> io::Result<Waited> {
     }
 }
 
-/// The user SID of the process at the other end of a server connection.
+/// The user SID of the client at the other end of a server connection,
+/// from the client's own token (impersonated for a moment), not looked up
+/// by its process id.
 fn client_sid(conn: &PipeConn) -> io::Result<String> {
-    let mut pid = 0u32;
-    // SAFETY: the handle is a connected server end; `pid` is a valid out
-    // pointer.
-    if unsafe { GetNamedPipeClientProcessId(raw(&conn.handle), &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    cari_win::process_user_sid(pid)
+    cari_win::pipe_client_sid(raw(&conn.handle))
 }
 
 /// Whether a pipe called `name` exists, asked without connecting to it

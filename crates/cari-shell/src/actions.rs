@@ -4,6 +4,8 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
+use cari_core::i18n::{Lang, Msg, t};
+
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -127,7 +129,7 @@ pub fn recycle(paths: &[String]) -> io::Result<()> {
         // Plain Win32 errors (file not found, access denied, …).
         1..0x71 => Err(io::Error::from_raw_os_error(code)),
         // The shell's own DE_* codes.
-        _ => Err(io::Error::other(format!("SHFileOperation error {code:#x}"))),
+        _ => Err(io::Error::other(ShellOpError(code))),
     }
 }
 
@@ -140,34 +142,115 @@ const MAX_RECYCLE_PATH: usize = 259;
 /// part, no NUL (it would end the list early) and no `*` or `?` (the
 /// shell would take them as wildcards and recycle other files).
 fn recyclable(path: &str) -> io::Result<()> {
-    let refuse = |why: &str| {
+    let refuse = |why: RecycleRefusal| {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("Cari will not recycle {path:?}: {why}"),
+            RecycleRefused {
+                path: path.to_string(),
+                why,
+            },
         ))
     };
     if path.contains('\0') {
-        return refuse("it holds a NUL character");
+        return refuse(RecycleRefusal::Nul);
     }
     if path.contains(['*', '?']) {
-        return refuse("it holds * or ?, which the shell reads as wildcards");
+        return refuse(RecycleRefusal::Wildcard);
     }
     if !Path::new(path).is_absolute() {
-        return refuse("it is not a full path");
+        return refuse(RecycleRefusal::NotFull);
     }
     if path
         .split(['\\', '/'])
         .any(|part| part == "." || part == "..")
     {
-        return refuse("it holds a . or .. part");
+        return refuse(RecycleRefusal::DotPart);
     }
     if Path::new(path).file_name().is_none() {
-        return refuse("it is a drive or share root");
+        return refuse(RecycleRefusal::Root);
     }
     if path.encode_utf16().count() > MAX_RECYCLE_PATH {
-        return refuse("it is longer than 259 characters");
+        return refuse(RecycleRefusal::TooLong);
     }
     Ok(())
+}
+
+/// Why a path is not handed to the shell for recycling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecycleRefusal {
+    Nul,
+    Wildcard,
+    NotFull,
+    DotPart,
+    Root,
+    TooLong,
+}
+
+/// A path refused for recycling; inside the `io::Error` that
+/// [`recycle`] returns, for [`error_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycleRefused {
+    pub path: String,
+    pub why: RecycleRefusal,
+}
+
+impl RecycleRefused {
+    pub fn text(&self, lang: Lang) -> String {
+        let why = t(
+            lang,
+            match self.why {
+                RecycleRefusal::Nul => Msg::RecycleWhyNul,
+                RecycleRefusal::Wildcard => Msg::RecycleWhyWildcard,
+                RecycleRefusal::NotFull => Msg::RecycleWhyNotFull,
+                RecycleRefusal::DotPart => Msg::RecycleWhyDotPart,
+                RecycleRefusal::Root => Msg::RecycleWhyRoot,
+                RecycleRefusal::TooLong => Msg::RecycleWhyTooLong,
+            },
+        );
+        t(lang, Msg::RecycleRefused)
+            .replace("{path}", &format!("{:?}", self.path))
+            .replace("{why}", why)
+    }
+}
+
+impl std::fmt::Display for RecycleRefused {
+    /// In English, for the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(Lang::En))
+    }
+}
+
+impl std::error::Error for RecycleRefused {}
+
+/// One of the shell's own `DE_*` codes from `SHFileOperationW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellOpError(pub i32);
+
+impl ShellOpError {
+    pub fn text(&self, lang: Lang) -> String {
+        t(lang, Msg::ShellOpError).replace("{code}", &format!("{:#x}", self.0))
+    }
+}
+
+impl std::fmt::Display for ShellOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(Lang::En))
+    }
+}
+
+impl std::error::Error for ShellOpError {}
+
+/// The text of an error from these actions in `lang`: Cari's own reasons
+/// translated, anything else (Windows' messages) as it is.
+pub fn error_text(lang: Lang, e: &io::Error) -> String {
+    let inner = e.get_ref();
+    if let Some(r) = inner.and_then(|i| i.downcast_ref::<RecycleRefused>()) {
+        return r.text(lang);
+    }
+    if let Some(r) = inner.and_then(|i| i.downcast_ref::<ShellOpError>()) {
+        return r.text(lang);
+    }
+    e.to_string()
 }
 
 /// Recycle Bin, ask before deleting for good, no folder questions. Under
@@ -367,6 +450,21 @@ mod tests {
     }
 
     #[test]
+    fn shell_codes_are_named_in_each_language() {
+        let e = io::Error::other(ShellOpError(0x78));
+        assert_eq!(
+            error_text(Lang::En, &e),
+            "Windows Explorer refused (code 0x78)"
+        );
+        assert_eq!(
+            error_text(Lang::Ms, &e),
+            "Windows Explorer menolak (kod 0x78)"
+        );
+        let plain = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(error_text(Lang::Ms, &plain), plain.to_string());
+    }
+
+    #[test]
     fn recycle_moves_temp_file_away() {
         let started = std::time::SystemTime::now();
         let stamp = started
@@ -440,6 +538,11 @@ mod tests {
             let e = recyclable(bad).unwrap_err();
             assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
             assert!(e.to_string().starts_with("Cari will not recycle"), "{e}");
+            assert!(
+                error_text(Lang::Ms, &e).starts_with("Cari tidak akan memindahkan"),
+                "{}",
+                error_text(Lang::Ms, &e)
+            );
         }
     }
 }

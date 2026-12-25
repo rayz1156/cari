@@ -361,16 +361,18 @@ pub fn load_all_at(
 /// saved index as it is (slow mode), the newer of the two files is used.
 /// The unelevated command line passes the elevated indexer's folder, whose
 /// files it may read, while that indexer is not running.
+/// `cancel` stops it as [`load_all_at`]'s does.
 pub fn load_all_also_reading(
     data_dir: &Path,
     also_read: &Path,
     force_rescan: bool,
+    cancel: &AtomicBool,
 ) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
     load_all_ctl(
         data_dir,
         force_rescan,
         Ctl {
-            cancel: &NEVER,
+            cancel,
             save: true,
             also_read: Some(also_read),
         },

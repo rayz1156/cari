@@ -116,25 +116,63 @@ pub enum TrayEvent {
     Exit,
 }
 
+/// Why a hotkey written in the settings was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyError {
+    Empty,
+    /// An empty part in the text (`"Ctrl+"`).
+    EmptyPart(String),
+    /// A modifier written twice.
+    Repeated(String),
+    /// More than one key in the text.
+    TwoKeys(String),
+    /// A key with no known name.
+    UnknownKey(String),
+    /// Only modifiers.
+    NoKey,
+    /// A key used for typing, with no modifier but Shift.
+    TypingKey,
+}
+
+impl HotkeyError {
+    /// The reason in `lang`.
+    pub fn text(&self, lang: Lang) -> String {
+        match self {
+            HotkeyError::Empty => t(lang, Msg::HotkeyEmpty).to_string(),
+            HotkeyError::EmptyPart(s) => t(lang, Msg::HotkeyEmptyPart).replace("{text}", s),
+            HotkeyError::Repeated(p) => t(lang, Msg::HotkeyRepeated).replace("{part}", p),
+            HotkeyError::TwoKeys(s) => t(lang, Msg::HotkeyTwoKeys).replace("{text}", s),
+            HotkeyError::UnknownKey(p) => t(lang, Msg::HotkeyUnknownKey).replace("{part}", p),
+            HotkeyError::NoKey => t(lang, Msg::HotkeyNoKey).to_string(),
+            HotkeyError::TypingKey => t(lang, Msg::HotkeyTypingKey).to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for HotkeyError {
+    /// In English, for the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text(Lang::En))
+    }
+}
+
 /// Parses a hotkey as written in the settings ("Ctrl+Alt+Space",
 /// "Win+Shift+F") into `RegisterHotKey`'s modifiers (with `MOD_NOREPEAT`)
 /// and virtual key. Case and spaces around the parts do not matter.
 ///
-/// Refused, with the reason in both languages: no key, an unknown or
-/// repeated part, two keys, and a key that would stop ordinary typing (no
-/// modifier, or only Shift, except on F1–F24). Whether Windows lets Cari
-/// have it is only known when it is registered ([`Tray::set_hotkey`]).
-pub fn parse_hotkey(s: &str) -> Result<(u32, u32), String> {
+/// Refused ([`HotkeyError`]): no key, an unknown or repeated part, two
+/// keys, and a key that would stop ordinary typing (no modifier, or only
+/// Shift, except on F1–F24). Whether Windows lets Cari have it is only
+/// known when it is registered ([`Tray::set_hotkey`]).
+pub fn parse_hotkey(s: &str) -> Result<(u32, u32), HotkeyError> {
     if s.trim().is_empty() {
-        return Err("kosong / empty".to_string());
+        return Err(HotkeyError::Empty);
     }
     let mut mods = 0u32;
     let mut key = None;
     for part in s.split('+').map(str::trim) {
         if part.is_empty() {
-            return Err(format!(
-                "bahagian kosong dalam \"{s}\" / empty part in \"{s}\""
-            ));
+            return Err(HotkeyError::EmptyPart(s.to_string()));
         }
         let lower = part.to_ascii_lowercase();
         let m = match lower.as_str() {
@@ -146,30 +184,20 @@ pub fn parse_hotkey(s: &str) -> Result<(u32, u32), String> {
         };
         if m != 0 {
             if mods & m != 0 {
-                return Err(format!("\"{part}\" berulang / \"{part}\" repeated"));
+                return Err(HotkeyError::Repeated(part.to_string()));
             }
             mods |= m;
             continue;
         }
         if key.is_some() {
-            return Err(format!(
-                "lebih daripada satu kekunci dalam \"{s}\" / more than one key in \"{s}\""
-            ));
+            return Err(HotkeyError::TwoKeys(s.to_string()));
         }
-        key = Some(virtual_key(&lower).ok_or_else(|| {
-            format!("kekunci tidak dikenali \"{part}\" / unknown key \"{part}\"")
-        })?);
+        key = Some(virtual_key(&lower).ok_or_else(|| HotkeyError::UnknownKey(part.to_string()))?);
     }
-    let vk = key.ok_or_else(|| {
-        "tiada kekunci selain Ctrl/Alt/Shift/Win / no key besides Ctrl/Alt/Shift/Win".to_string()
-    })?;
+    let vk = key.ok_or(HotkeyError::NoKey)?;
     let function_key = (VK_F1..=VK_F1 + 23).contains(&vk);
     if !function_key && (mods == 0 || mods == MOD_SHIFT.0) {
-        return Err(
-            "perlu Ctrl, Alt atau Win (kekunci ini digunakan untuk menaip) / \
-             needs Ctrl, Alt or Win (this key is used for typing)"
-                .to_string(),
-        );
+        return Err(HotkeyError::TypingKey);
     }
     Ok((mods | MOD_NOREPEAT.0, vk))
 }
@@ -1117,9 +1145,15 @@ mod tests {
         ] {
             let e = parse_hotkey(bad);
             assert!(e.is_err(), "{bad:?} gave {e:?}");
+            let e = e.unwrap_err();
+            assert_ne!(
+                e.text(Lang::Ms),
+                e.text(Lang::En),
+                "{bad:?}: in each language"
+            );
             assert!(
-                e.unwrap_err().contains(" / "),
-                "{bad:?}: reason in both languages"
+                !e.text(Lang::Ms).contains(" / "),
+                "{bad:?}: one language at a time"
             );
         }
     }

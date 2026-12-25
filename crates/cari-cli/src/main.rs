@@ -94,7 +94,7 @@ fn main() -> std::process::ExitCode {
     for name in unsafe { cari_cli::hooks::drop_test_hooks(cari_win::is_elevated()) } {
         eprintln!("cari: {name} ignored (elevated) / {name} diabaikan (dinaikkan)");
     }
-    let lang = cari_win::ui_lang();
+    let lang = cli_lang();
     let cli = Cli::parse();
     let code = match cli.command {
         Command::Cari(args) => app::search(lang, &args),
@@ -103,6 +103,17 @@ fn main() -> std::process::ExitCode {
         Command::Henti => app::stop(lang),
     };
     std::process::ExitCode::from(code)
+}
+
+/// The command line's language: the settings' when they name one (as the
+/// window does), else Windows'.
+#[cfg(windows)]
+fn cli_lang() -> cari_core::i18n::Lang {
+    let os = cari_win::ui_lang();
+    match cari_engine::paths::data_dir() {
+        Ok(dir) => cari_ui::lang_of(&cari_engine::settings::Settings::load(&dir).0, os),
+        Err(_) => os,
+    }
 }
 
 /// The search window. A double-clicked `cari.exe` owns a console of its own;
@@ -469,7 +480,30 @@ mod app {
                 return ERROR;
             }
         };
-        stop_connected(lang, Remote::connect(), &name)
+        stop_connected(lang, connect_for_stop(&name, BUSY_WAIT), &name)
+    }
+
+    /// How long `henti` keeps trying a pipe whose every instance is taken.
+    const BUSY_WAIT: Duration = Duration::from_secs(10);
+
+    /// Connects to the indexer on pipe `name` for `henti`. While the pipe
+    /// exists but every instance is taken (the indexer serving its limit of
+    /// clients), it tries again for up to `busy_wait`: busy is not gone.
+    fn connect_for_stop(name: &str, busy_wait: Duration) -> Result<Remote, Failure> {
+        use cari_cli::remote::{CONNECT_TIMEOUT, HELLO_TIMEOUT, REPLY_TIMEOUT};
+        let started = Instant::now();
+        loop {
+            match cari_ipc::pipe::PipeClient::connect(name, CONNECT_TIMEOUT) {
+                Ok(conn) => return Remote::handshake(conn, HELLO_TIMEOUT, REPLY_TIMEOUT),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        && started.elapsed() < busy_wait =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(Failure::Indexer(e)),
+            }
+        }
     }
 
     /// The rest of `henti`, once connecting to the indexer on pipe `name`
@@ -480,6 +514,15 @@ mod app {
             // The pipe belongs to a program that is not Cari's indexer.
             Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 err_line(&format!("cari: {e}"));
+                return ERROR;
+            }
+            // Still busy after the wait: it runs, but would not take us.
+            Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                err_line(&msg(
+                    lang,
+                    Msg::IndexerStopBusy,
+                    &[("secs", &BUSY_WAIT.as_secs().to_string())],
+                ));
                 return ERROR;
             }
             Err(Failure::Indexer(_)) => {
@@ -669,7 +712,12 @@ mod app {
             load::load_all_at(protected.path(), rescan, &never, true)
         } else {
             let indexer_dir = paths::indexer_dir(&dir);
-            load::load_all_also_reading(&dir, &indexer_dir, rescan)
+            load::load_all_also_reading(
+                &dir,
+                &indexer_dir,
+                rescan,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
         };
         for line in output::load_problems(lang, &volumes, &errors) {
             err_line(&line);
@@ -789,6 +837,60 @@ mod app {
                 ERROR
             );
             t.join().unwrap();
+        }
+
+        fn busy_pipe_name() -> String {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            format!(
+                r"\\.\pipe\cari-henti-busy-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            )
+        }
+
+        #[test]
+        fn henti_waits_for_a_busy_indexer() {
+            let name = busy_pipe_name();
+            let sid = cari_win::current_user_sid().unwrap();
+            let server = cari_ipc::pipe::PipeServer::bind(&name, &sid).unwrap();
+            // The one listening instance taken: busy until it is accepted.
+            let held = cari_ipc::pipe::PipeClient::connect_unchecked(&name, Duration::from_secs(1))
+                .unwrap();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(server.accept().unwrap());
+                let (mut conn, _) = server.accept().unwrap();
+                let _: Request = read_frame(&mut conn, MAX_REQUEST).unwrap();
+                let hello = Response::Hello {
+                    version: cari_ipc::proto::PROTO_VERSION,
+                    elevated: false,
+                    pid: 1,
+                };
+                write_frame(&mut conn, &hello, MAX_RESPONSE).unwrap();
+                let _ = read_frame::<_, Request>(&mut conn, MAX_REQUEST);
+            });
+            let connected = connect_for_stop(&name, Duration::from_secs(10));
+            assert!(connected.is_ok(), "busy was taken for gone");
+            drop(connected);
+            drop(held);
+            t.join().unwrap();
+        }
+
+        #[test]
+        fn henti_exits_2_when_the_indexer_stays_busy() {
+            let name = busy_pipe_name();
+            let sid = cari_win::current_user_sid().unwrap();
+            let _server = cari_ipc::pipe::PipeServer::bind(&name, &sid).unwrap();
+            let _held =
+                cari_ipc::pipe::PipeClient::connect_unchecked(&name, Duration::from_secs(1))
+                    .unwrap();
+            let connected = connect_for_stop(&name, Duration::from_millis(300));
+            assert!(
+                matches!(&connected, Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+                "busy, not gone"
+            );
+            assert_eq!(stop_connected(Lang::En, connected, &name), ERROR);
         }
 
         #[test]

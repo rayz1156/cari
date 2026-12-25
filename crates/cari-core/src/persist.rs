@@ -61,12 +61,21 @@ fn path_lock(path: &Path) -> Arc<Mutex<()>> {
 fn write_payload(payload: &[u8], path: &Path) -> io::Result<()> {
     let lock = path_lock(path);
     let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let tmp = path.with_extension("tmp");
+    let tmp = tmp_path(path);
     let done = write_synced(payload, &tmp).and_then(|()| fs::rename(&tmp, path));
     if done.is_err() {
         let _ = fs::remove_file(&tmp); // best effort; report the first error
     }
     done
+}
+
+/// The temporary file a save of `path` writes before renaming it into
+/// place: named after this process and a counter, so two processes (the
+/// indexer and the command line) or two saves never share one.
+fn tmp_path(path: &Path) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("{}-{n}.tmp", std::process::id()))
 }
 
 /// Creates `path` as a new file. A file, link or junction left at `path` is
@@ -290,6 +299,20 @@ fn validate(snap: &Snapshot) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use crate::model::{FsKind, NO_PARENT, RawEntry, flags};
+
+    #[test]
+    fn each_save_has_a_temporary_file_of_its_own() {
+        let path = Path::new(r"C:\data\index-0000ABCD.bin");
+        let (a, b) = (tmp_path(path), tmp_path(path));
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(&format!("index-0000ABCD.{}-", std::process::id())),
+            "{name}"
+        );
+        assert!(name.ends_with(".tmp"), "{name}");
+        assert_eq!(a.parent(), path.parent());
+    }
     use crate::query::parse;
     use crate::search::{SearchOptions, search};
 

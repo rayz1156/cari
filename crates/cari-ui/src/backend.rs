@@ -106,8 +106,10 @@ pub use cari_shell::{LaunchOutcome, Launched};
 pub type ConnectFn = Arc<dyn Fn(&str, Duration) -> io::Result<PipeConn> + Send + Sync>;
 /// Loads the volumes for local mode with these settings' exclusions.
 /// With `rescan`, every volume is walked again (the saved indexes hold the
-/// old exclusions); without, the saved indexes are read as they are.
-pub type LoadLocalFn = Arc<dyn Fn(&Settings, bool) -> io::Result<LocalParts> + Send + Sync>;
+/// old exclusions); without, the saved indexes are read as they are. Set,
+/// the flag asks it to give up as soon as it can (and save nothing).
+pub type LoadLocalFn =
+    Arc<dyn Fn(&Settings, bool, &AtomicBool) -> io::Result<LocalParts> + Send + Sync>;
 /// Asks the window to draw again (from any thread).
 pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 
@@ -204,7 +206,11 @@ impl BackendDeps {
 /// Elevated (which the window should not be), they are the protected
 /// folder's, held while local mode runs. With `rescan`, every volume is
 /// walked again. Fails when nothing loaded and something went wrong.
-fn load_local_real(settings: &Settings, rescan: bool) -> io::Result<LocalParts> {
+fn load_local_real(
+    settings: &Settings,
+    rescan: bool,
+    cancel: &AtomicBool,
+) -> io::Result<LocalParts> {
     let dir = cari_engine::paths::data_dir()?;
     load::set_exclusions(load::exclusions_of(settings));
     let indexer_dir = cari_engine::paths::indexer_dir(&dir);
@@ -213,11 +219,10 @@ fn load_local_real(settings: &Settings, rescan: bool) -> io::Result<LocalParts> 
             let sid = cari_win::current_user_sid()?;
             let protected = cari_win::secure_dir::open_protected_dir(&indexer_dir, &sid)?;
             let path = protected.path().to_path_buf();
-            let never = AtomicBool::new(false);
-            let (v, e) = load::load_all_at(&path, rescan, &never, true);
+            let (v, e) = load::load_all_at(&path, rescan, cancel, true);
             (v, e, path, Some(Box::new(protected)))
         } else {
-            let (v, e) = load::load_all_also_reading(&dir, &indexer_dir, rescan);
+            let (v, e) = load::load_all_also_reading(&dir, &indexer_dir, rescan, cancel);
             (v, e, dir, None)
         };
     for (root, e) in &errors {
@@ -290,6 +295,9 @@ pub enum Problem {
     PipeTaken,
     /// Local mode could not load the index.
     LocalLoadFailed(String),
+    /// The same search was answered too late twice running (over
+    /// [`REPLY_TIMEOUT`] each): it is not sent again.
+    SearchTooSlow,
     /// An indexer of another version held the pipe. `stopped`: it was
     /// asked to stop (`Request::Shutdown` without a Hello) and did.
     OldIndexer { stopped: bool },
@@ -350,8 +358,9 @@ enum Job {
     /// A launch from the banner finished, for the connection of this
     /// generation.
     Launched(Result<Link, LaunchProblem>, u64),
-    /// The connection of this generation broke with a request unanswered.
-    Lost(u64),
+    /// The connection of this generation broke with a request unanswered;
+    /// `true`: it was shut because an answer came too late.
+    Lost(u64, bool),
     /// The indexer closed the connection of this generation while nothing
     /// was asked (its idle limit): reconnect at the next request.
     Idle(u64),
@@ -394,12 +403,16 @@ impl Backend {
                 log(Level::Error, &format!("indexer pipe taken: {e}"));
                 ports.emit(Event::Problem(Problem::PipeTaken));
             }
-            Err(e) => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 log(Level::Info, &format!("no indexer: {e}"));
                 if let Some(link) = try_launch(deps, ports, generation) {
                     return Backend::Pipe(link);
                 }
             }
+            // The pipe exists but every instance is taken (an indexer busy
+            // with clients): launching another would only find it there.
+            // Local mode looks for it again soon.
+            Err(e) => log(Level::Info, &format!("indexer busy: {e}")),
         }
         if ports.quitting() {
             // The window closed meanwhile: nothing to load for.
@@ -620,9 +633,12 @@ impl Link {
         let timing = writer.try_clone()?;
         let sent = Arc::new(Mutex::new(VecDeque::<Instant>::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        // Set by the timer when it shuts the connection for a late answer.
+        let late = Arc::new(AtomicBool::new(false));
         let reader = {
             let sent = Arc::clone(&sent);
             let alive = Arc::clone(&alive);
+            let late = Arc::clone(&late);
             let ports = ports.clone();
             thread::Builder::new()
                 .name("cari-ui-read".into())
@@ -645,7 +661,7 @@ impl Link {
                                         Job::Idle(generation)
                                     } else {
                                         log(Level::Warn, &format!("indexer connection lost: {e}"));
-                                        Job::Lost(generation)
+                                        Job::Lost(generation, late.load(Ordering::SeqCst))
                                     };
                                     let _ = ports.jobs.send(job);
                                 }
@@ -659,6 +675,7 @@ impl Link {
         let timer = {
             let sent = Arc::clone(&sent);
             let alive = Arc::clone(&alive);
+            let late = Arc::clone(&late);
             let limit = deps.reply_timeout;
             let tick = (limit / 4).clamp(Duration::from_millis(10), Duration::from_millis(250));
             thread::Builder::new()
@@ -666,9 +683,10 @@ impl Link {
                 .spawn(move || {
                     while alive.load(Ordering::SeqCst) {
                         thread::sleep(tick);
-                        let late = lock(&sent).front().is_some_and(|t| t.elapsed() > limit);
-                        if late {
+                        let overdue = lock(&sent).front().is_some_and(|t| t.elapsed() > limit);
+                        if overdue {
                             log(Level::Warn, "the indexer did not answer in time");
+                            late.store(true, Ordering::SeqCst);
                             timing.shutdown();
                             return;
                         }
@@ -765,6 +783,8 @@ pub struct LocalIndex {
     load: LoadLocalFn,
     ports: Ports,
     reloading: Option<JoinHandle<()>>,
+    /// Set to make the running reload give up (stop).
+    reload_cancel: Arc<AtomicBool>,
     /// Settings that came while a reload ran: the latest is loaded next.
     pending: Option<Settings>,
     _hold: Option<Box<dyn Send>>,
@@ -781,6 +801,7 @@ impl LocalIndex {
             load: Arc::clone(&deps.load_local),
             ports: ports.clone(),
             reloading: None,
+            reload_cancel: Arc::new(AtomicBool::new(false)),
             pending: None,
             _hold: None,
         }
@@ -789,7 +810,7 @@ impl LocalIndex {
     /// Loads the saved indexes (`rescan` false: the volumes are walked again
     /// only where there is none).
     fn start(settings: &Settings, deps: &BackendDeps, ports: &Ports) -> LocalIndex {
-        let (svc, live, hold) = match (deps.load_local)(settings, false) {
+        let (svc, live, hold) = match (deps.load_local)(settings, false, &AtomicBool::new(false)) {
             Ok(p) => {
                 log(
                     Level::Info,
@@ -817,6 +838,7 @@ impl LocalIndex {
             load: Arc::clone(&deps.load_local),
             ports: ports.clone(),
             reloading: None,
+            reload_cancel: Arc::new(AtomicBool::new(false)),
             pending: None,
             _hold: hold,
         }
@@ -854,10 +876,18 @@ impl LocalIndex {
         let svc = Arc::clone(&self.svc);
         let load = Arc::clone(&self.load);
         let ports = self.ports.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.reload_cancel = Arc::clone(&cancel);
         let spawned = thread::Builder::new()
             .name("cari-ui-reindex".into())
             .spawn(move || {
-                match load(&settings, true) {
+                let loaded = load(&settings, true, &cancel);
+                if cancel.load(Ordering::SeqCst) {
+                    // Local mode stopped meanwhile: nothing to replace.
+                    log(Level::Info, "local reindex cancelled");
+                    return;
+                }
+                match loaded {
                     Ok(p) => {
                         svc.set_volumes(p.volumes);
                         log(Level::Info, "local mode: volumes loaded again");
@@ -885,10 +915,12 @@ impl LocalIndex {
         }
     }
 
+    /// Stops local mode. A reload under way is told to give up, not
+    /// waited for (a walk of a large volume takes long); it saves nothing
+    /// once told, and its result is dropped.
     fn stop(mut self) {
-        if let Some(h) = self.reloading.take() {
-            let _ = h.join();
-        }
+        self.reload_cancel.store(true, Ordering::SeqCst);
+        drop(self.reloading.take());
         if let Some(live) = self.live.take() {
             live.stop();
         }
@@ -1039,6 +1071,11 @@ struct Worker {
     /// `Shutdown` was sent to the indexer (Exit): its answer is waited for
     /// before the connection closes.
     stop_sent: bool,
+    /// The query of the newest search sent.
+    last_query: Option<String>,
+    /// The query whose answer came too late once already: when it is late
+    /// again, it is not sent again.
+    slow_query: Option<String>,
     /// The window closed.
     quit: bool,
 }
@@ -1059,6 +1096,8 @@ impl Worker {
             probe_logged: false,
             launching: false,
             stop_sent: false,
+            last_query: None,
+            slow_query: None,
             quit: false,
         }
     }
@@ -1082,9 +1121,9 @@ impl Worker {
                 Job::Reindex(s) => self.reindex(s),
                 Job::Launch => self.launch(),
                 Job::Launched(r, generation) => self.launched(r, generation),
-                Job::Lost(generation) if self.is_current(generation) => self.reconnect(),
+                Job::Lost(generation, late) if self.is_current(generation) => self.lost(late),
                 Job::Idle(generation) if self.is_current(generation) => self.sleep(),
-                Job::Lost(_) | Job::Idle(_) => {}
+                Job::Lost(..) | Job::Idle(_) => {}
                 Job::Reloaded => {
                     if let Some(Backend::Local(local)) = &mut self.backend {
                         local.reloaded();
@@ -1198,6 +1237,9 @@ impl Worker {
     }
 
     fn request(&mut self, req: Request, cancel: &AtomicBool) {
+        if let Request::Search(r) = &req {
+            self.last_query = Some(r.query.clone());
+        }
         if self.backend.is_none() && self.asleep.is_some() {
             self.wake_up(req);
             return;
@@ -1250,7 +1292,7 @@ impl Worker {
             }
             Err(e) => {
                 log(Level::Warn, &format!("indexer gone while idle: {e}"));
-                self.reconnect();
+                self.reconnect(true);
             }
         }
     }
@@ -1267,8 +1309,31 @@ impl Worker {
         }
     }
 
-    /// The pipe broke: connects again, or switches to local mode.
-    fn reconnect(&mut self) {
+    /// The connection broke (`late`: shut for a late answer). Connects
+    /// again and has the window send its search again, except when the
+    /// same search was late twice running: then the window is told, and
+    /// the search is not sent again (it would only be late again, for
+    /// ever).
+    fn lost(&mut self, late: bool) {
+        let again = late && self.last_query.is_some() && self.slow_query == self.last_query;
+        if again {
+            log(
+                Level::Warn,
+                "the same search was too slow twice: not sent again",
+            );
+            self.slow_query = None;
+            self.ports.emit(Event::Problem(Problem::SearchTooSlow));
+        } else if late {
+            self.slow_query = self.last_query.clone();
+        } else {
+            self.slow_query = None;
+        }
+        self.reconnect(!again);
+    }
+
+    /// The pipe broke: connects again, or switches to local mode. With
+    /// `restart`, the window sends its search again.
+    fn reconnect(&mut self, restart: bool) {
         self.ports.emit(Event::Lost);
         self.asleep = None;
         if let Some(b) = self.backend.take() {
@@ -1283,7 +1348,7 @@ impl Worker {
             match reach(&self.deps, &self.ports, generation) {
                 Ok(link) => {
                     self.link_gen = generation;
-                    self.ready(Backend::Pipe(link), true);
+                    self.ready(Backend::Pipe(link), restart);
                     return;
                 }
                 Err(e) => log(
@@ -1293,7 +1358,7 @@ impl Worker {
             }
         }
         let local = LocalIndex::start(&self.settings, &self.deps, &self.ports);
-        self.ready(Backend::Local(local), true);
+        self.ready(Backend::Local(local), restart);
     }
 
     /// Waits `d`, dropping requests (the search is sent again once a
@@ -1425,7 +1490,7 @@ mod tests {
     fn local_loader(root: &Path, data: &Path, loads: Arc<AtomicU32>) -> LoadLocalFn {
         let root = root.to_path_buf();
         let data = data.to_path_buf();
-        Arc::new(move |_s: &Settings, _rescan: bool| {
+        Arc::new(move |_s: &Settings, _rescan: bool, _: &AtomicBool| {
             loads.fetch_add(1, Ordering::SeqCst);
             let (volumes, errors) = load::load_roots_in(&data, std::slice::from_ref(&root), false);
             assert!(errors.is_empty(), "{errors:?}");
@@ -1592,6 +1657,118 @@ mod tests {
         b.stop();
     }
 
+    #[test]
+    fn a_busy_indexer_is_not_launched_again() {
+        let (root, data) = tree("busy");
+        let pipe = pipe_name("busy");
+        let sid = cari_win::current_user_sid().unwrap();
+        let server = PipeServer::bind(&pipe, &sid).unwrap();
+        // Its one listening instance taken and not accepted: busy.
+        let _held = PipeClient::connect_unchecked(&pipe, Duration::from_secs(1)).unwrap();
+        let mut d = deps(
+            &pipe,
+            local_loader(&root.0, &data.0, Arc::new(AtomicU32::new(0))),
+        );
+        d.is_admin_member = admin;
+        d.launch_indexer_elevated = count_launch_refused;
+        let (ports, _events, _jobs) = ports();
+        let before = launches();
+        let b = Backend::connect_or_start(&Settings::default(), &d, &ports, 1);
+        assert_eq!(b.mode(), Mode::Local);
+        assert_eq!(launches(), before, "busy is not gone: no UAC");
+        b.stop();
+        drop(server);
+    }
+
+    #[test]
+    fn stopping_local_mode_cancels_a_reload_instead_of_waiting() {
+        let (root, data) = tree("cancel");
+        let seen_cancel = Arc::new(AtomicBool::new(false));
+        let plain = local_loader(&root.0, &data.0, Arc::new(AtomicU32::new(0)));
+        let load: LoadLocalFn = {
+            let seen_cancel = Arc::clone(&seen_cancel);
+            Arc::new(move |s: &Settings, rescan: bool, cancel: &AtomicBool| {
+                if rescan {
+                    // A walk that only ends when told to.
+                    let started = Instant::now();
+                    while !cancel.load(Ordering::SeqCst) {
+                        assert!(started.elapsed() < Duration::from_secs(20));
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    seen_cancel.store(true, Ordering::SeqCst);
+                    return Err(io::Error::other("cancelled"));
+                }
+                plain(s, rescan, cancel)
+            })
+        };
+        let d = deps(&pipe_name("none"), load);
+        let (ports, _events, _jobs) = ports();
+        let Backend::Local(mut local) =
+            Backend::connect_or_start(&Settings::default(), &d, &ports, 1)
+        else {
+            panic!("local mode expected");
+        };
+        local.reindex(Settings::default());
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        local.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop waited for the reload: {:?}",
+            started.elapsed()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !seen_cancel.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the reload was never told to stop"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_search_late_twice_is_not_sent_again() {
+        let pipe = pipe_name("slow");
+        let connections = Arc::new(AtomicU32::new(0));
+        let server = {
+            let connections = Arc::clone(&connections);
+            fake(&pipe, 3, move |_, conn| {
+                connections.fetch_add(1, Ordering::SeqCst);
+                // Hello is answered; a search never is.
+                while let Ok(req) = read_frame::<_, Request>(conn, MAX_REQUEST) {
+                    if let Request::Hello { .. } = req
+                        && write_frame(conn, &hello(true), MAX_RESPONSE).is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        };
+        let mut d = deps(
+            &pipe,
+            Arc::new(|_: &Settings, _, _: &AtomicBool| panic!("no local mode")),
+        );
+        d.reply_timeout = Duration::from_millis(300);
+        let mut h = BackendHandle::start(Settings::default(), d, Arc::new(|| {})).unwrap();
+        let ready = |restart: bool| move |e: &Event| matches!(e, Event::Ready { restart: r, .. } if *r == restart);
+        until(&h, Duration::from_secs(10), ready(false));
+        h.send(search(1, "lambat"));
+        until(&h, Duration::from_secs(10), ready(true));
+        // The window sends its search again, as UiState::restart does.
+        h.send(search(2, "lambat"));
+        let seen = until(&h, Duration::from_secs(10), ready(false));
+        assert!(
+            seen.contains(&Event::Problem(Problem::SearchTooSlow)),
+            "{seen:?}"
+        );
+        // Nothing more: no third try.
+        assert!(h.wait(Duration::from_millis(800)).is_none());
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        drop(h);
+        server.join().unwrap();
+    }
+
     /// A pipe server in this process. Each connection is handed to
     /// `serve`; the server stops after `connections` of them.
     fn fake(
@@ -1653,7 +1830,10 @@ mod tests {
                 }
             }
         });
-        let d = deps(&pipe, Arc::new(|_: &Settings, _| panic!("no local mode")));
+        let d = deps(
+            &pipe,
+            Arc::new(|_: &Settings, _, _: &AtomicBool| panic!("no local mode")),
+        );
         let mut h = BackendHandle::start(Settings::default(), d, Arc::new(|| {})).unwrap();
         until(&h, Duration::from_secs(10), |e| {
             matches!(
@@ -1817,7 +1997,10 @@ mod tests {
                 let _ = got_tx.send(req);
             }
         });
-        let mut d = deps(&pipe, Arc::new(|_: &Settings, _| panic!("no local mode")));
+        let mut d = deps(
+            &pipe,
+            Arc::new(|_: &Settings, _, _: &AtomicBool| panic!("no local mode")),
+        );
         d.is_admin_member = admin;
         d.launch_indexer_elevated = launch_started;
         // No indexer at first; the launched one opens the pipe.
@@ -2176,7 +2359,7 @@ mod tests {
                 Arc::clone(&rescans),
                 Arc::clone(&finished),
             );
-            Arc::new(move |s: &Settings, rescan: bool| {
+            Arc::new(move |s: &Settings, rescan: bool, _: &AtomicBool| {
                 lock(&rescans).push(rescan);
                 if rescan {
                     let mut p = lock(&gate.permits);
@@ -2324,7 +2507,7 @@ mod tests {
     fn a_failed_local_load_is_reported() {
         let d = deps(
             &pipe_name("none"),
-            Arc::new(|_: &Settings, _: bool| Err(io::Error::other("disk on fire"))),
+            Arc::new(|_: &Settings, _: bool, _: &AtomicBool| Err(io::Error::other("disk on fire"))),
         );
         let (ports, events, _jobs) = ports();
         let b = Backend::connect_or_start(&Settings::default(), &d, &ports, 1);

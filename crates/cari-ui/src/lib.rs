@@ -262,10 +262,24 @@ pub fn startup_hotkey(lang: Lang, text: &str) -> ((u32, u32), Option<String>) {
             let fallback = Settings::default().hotkey;
             let hk = cari_shell::parse_hotkey(&fallback).unwrap_or((0, 0));
             let notice = cari_core::i18n::t(lang, cari_core::i18n::Msg::UiHotkeyInvalid)
-                .replace("{detail}", &format!("{e} → {fallback}"));
+                .replace("{detail}", &format!("{} → {fallback}", e.text(lang)));
             (hk, Some(notice))
         }
     }
+}
+
+/// The notice to show at start. An elevated window (which Cari never asks
+/// for, and does not relaunch) is said first: drag-out fails and whatever
+/// it opens runs elevated. `other` (a hotkey notice) follows it.
+pub fn startup_notice(lang: Lang, elevated: bool, other: Option<String>) -> Option<String> {
+    if !elevated {
+        return other;
+    }
+    let first = cari_core::i18n::t(lang, cari_core::i18n::Msg::UiElevatedWindow).to_string();
+    Some(match other {
+        Some(o) => format!("{first}. {o}"),
+        None => first,
+    })
 }
 
 /// The text shown when Windows refuses the hotkey `key`.
@@ -397,7 +411,13 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 exiting: false,
                 resync_at: None,
             };
-            if let Some(n) = notice {
+            if cari_win::is_elevated() {
+                log(
+                    Level::Warn,
+                    "the window runs elevated; drag-out will not work",
+                );
+            }
+            if let Some(n) = startup_notice(lang, cari_win::is_elevated(), notice) {
                 app.view.set_notice(n);
             }
             app.view.set_icons(app.shell.icon);
@@ -668,7 +688,8 @@ impl CariApp {
             Action::Shell(c) => {
                 if let Err(e) = self.shell_action(c, ctx, now) {
                     log(Level::Warn, &format!("shell action failed: {e}"));
-                    self.view.action_failed(&e.to_string());
+                    self.view
+                        .action_failed(&cari_shell::error_text(self.view.state.lang, &e));
                 }
             }
             // Blocks until the drop: DoDragDrop runs its own loop.
@@ -737,7 +758,7 @@ impl CariApp {
                         d.error = Some(match e {
                             HotkeyRefused::Invalid(why) => {
                                 cari_core::i18n::t(lang, cari_core::i18n::Msg::UiHotkeyInvalid)
-                                    .replace("{detail}", &why)
+                                    .replace("{detail}", &why.text(lang))
                             }
                             HotkeyRefused::Taken(e) => hotkey_taken(lang, &new.hotkey, &e),
                         });
@@ -819,8 +840,8 @@ impl CariApp {
 /// Why a new hotkey was not taken.
 #[derive(Debug)]
 pub enum HotkeyRefused {
-    /// The text does not parse (the reason, in both languages).
-    Invalid(String),
+    /// The text does not parse.
+    Invalid(cari_shell::HotkeyError),
     /// Windows refused it (another program has it).
     Taken(io::Error),
 }
@@ -947,6 +968,20 @@ mod tests {
         assert_eq!(a, instance_names(Some(r"\\.\pipe\cari-test-a")), "stable");
         assert!(a.0.starts_with("CariTrayWnd-") && a.1.starts_with(r"Local\Cari-UI-"));
         assert!(!a.1[6..].contains('\\'), "one namespace prefix only");
+    }
+
+    #[test]
+    fn an_elevated_window_says_so_at_start() {
+        assert_eq!(startup_notice(Lang::En, false, None), None);
+        assert_eq!(
+            startup_notice(Lang::En, false, Some("x".into())),
+            Some("x".into())
+        );
+        let ms = startup_notice(Lang::Ms, true, None).unwrap();
+        assert!(ms.contains("pentadbir") && ms.contains("menyeret"), "{ms}");
+        let en = startup_notice(Lang::En, true, Some("Invalid hotkey: y".into())).unwrap();
+        assert!(en.starts_with("This window runs as administrator"), "{en}");
+        assert!(en.ends_with(". Invalid hotkey: y"), "{en}");
     }
 
     #[test]

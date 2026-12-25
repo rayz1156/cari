@@ -308,6 +308,7 @@ impl View {
                 let lang = self.state.lang;
                 self.notice = Some(match p {
                     Problem::PipeTaken => t(lang, Msg::UiPipeTaken).to_string(),
+                    Problem::SearchTooSlow => t(lang, Msg::UiSearchTooSlow).to_string(),
                     Problem::OldIndexer { stopped: true } => {
                         t(lang, Msg::UiOldIndexerStopped).to_string()
                     }
@@ -1291,6 +1292,8 @@ mod window_tests {
         assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiOldIndexerStopped)));
         view.on_event(Event::Problem(Problem::OldIndexer { stopped: false }));
         assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiOldIndexerRunning)));
+        view.on_event(Event::Problem(Problem::SearchTooSlow));
+        assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiSearchTooSlow)));
     }
 
     #[test]

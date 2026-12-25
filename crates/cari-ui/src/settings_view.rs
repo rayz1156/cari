@@ -8,12 +8,15 @@ use eframe::egui;
 /// Checks a hotkey's text; `Err` holds why it is not valid. Whether
 /// Windows lets Cari have it is checked when the settings are saved (the
 /// tray registers it).
-pub type HotkeyCheck = fn(&str) -> Result<(), String>;
+/// The reason is in the language given.
+pub type HotkeyCheck = fn(&str, Lang) -> Result<(), String>;
 
 /// The real check: the text parses as a hotkey ([`cari_shell::parse_hotkey`]).
 #[cfg(windows)]
-pub fn hotkey_parses(text: &str) -> Result<(), String> {
-    cari_shell::parse_hotkey(text).map(|_| ())
+pub fn hotkey_parses(text: &str, lang: Lang) -> Result<(), String> {
+    cari_shell::parse_hotkey(text)
+        .map(|_| ())
+        .map_err(|e| e.text(lang))
 }
 
 /// The language choice.
@@ -74,7 +77,7 @@ impl SettingsDraft {
     /// The settings this draft describes, or why they are not valid.
     pub fn to_settings(&self, lang: Lang, check: HotkeyCheck) -> Result<Settings, String> {
         let hotkey = self.hotkey.trim();
-        check(hotkey).map_err(|e| t(lang, Msg::UiHotkeyInvalid).replace("{detail}", &e))?;
+        check(hotkey, lang).map_err(|e| t(lang, Msg::UiHotkeyInvalid).replace("{detail}", &e))?;
         Ok(Settings {
             lang: match self.lang {
                 LangChoice::Auto => None,
@@ -224,19 +227,19 @@ mod tests {
         d.hotkey = "  ".into();
         assert_eq!(
             d.to_settings(Lang::Ms, hotkey_parses),
-            Err("Kekunci pantas tidak sah: kosong / empty".to_string())
+            Err("Kekunci pantas tidak sah: kosong".to_string())
         );
         d.hotkey = "Ctrl+Foo".into();
         assert_eq!(
             d.to_settings(Lang::En, hotkey_parses),
-            Err("Invalid hotkey: kekunci tidak dikenali \"Foo\" / unknown key \"Foo\"".to_string())
+            Err("Invalid hotkey: unknown key \"Foo\"".to_string())
         );
         d.hotkey = " win + shift + f ".into();
         assert_eq!(
             d.to_settings(Lang::En, hotkey_parses).map(|s| s.hotkey),
             Ok("win + shift + f".to_string())
         );
-        fn strict(_: &str) -> Result<(), String> {
+        fn strict(_: &str, _: Lang) -> Result<(), String> {
             Err("no modifier".into())
         }
         d.hotkey = "F".into();

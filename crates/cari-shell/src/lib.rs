@@ -16,14 +16,17 @@ mod icons;
 mod menu;
 mod tray;
 
-pub use actions::{copy_files, drop_files_bytes, open, open_folder_select, recycle};
+pub use actions::{
+    RecycleRefusal, RecycleRefused, ShellOpError, copy_files, drop_files_bytes, error_text, open,
+    open_folder_select, recycle,
+};
 pub use drag::{DropResult, drag_out};
 pub use elevate::{LaunchOutcome, Launched, is_admin_member, launch_indexer_elevated};
 pub use icons::icon_rgba;
 pub use menu::show_context_menu;
 pub use tray::{
-    InstanceLock, TRAY_CLASS, Tray, TrayEvent, WM_CARI_SHOW, claim_instance, parse_hotkey,
-    signal_existing_instance, signal_instance, window_visible,
+    HotkeyError, InstanceLock, TRAY_CLASS, Tray, TrayEvent, WM_CARI_SHOW, claim_instance,
+    parse_hotkey, signal_existing_instance, signal_instance, window_visible,
 };
 
 #[doc(hidden)]

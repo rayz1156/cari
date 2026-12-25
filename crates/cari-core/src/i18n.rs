@@ -81,6 +81,29 @@ pub enum Msg {
     IndexerStopped,
     /// `henti` with no indexer running.
     IndexerStopNotRunning,
+    /// `henti`: the indexer's pipe stayed busy for `{secs}` seconds.
+    IndexerStopBusy,
+    /// Hotkey refusals (settings).
+    HotkeyEmpty,
+    /// `{text}`: the hotkey as written.
+    HotkeyEmptyPart,
+    /// `{part}`: the modifier written twice.
+    HotkeyRepeated,
+    HotkeyTwoKeys,
+    /// `{part}`: the unknown key.
+    HotkeyUnknownKey,
+    HotkeyNoKey,
+    HotkeyTypingKey,
+    /// `{path}` will not be recycled: `{why}` (one of the `RecycleWhy*`).
+    RecycleRefused,
+    RecycleWhyNul,
+    RecycleWhyWildcard,
+    RecycleWhyNotFull,
+    RecycleWhyDotPart,
+    RecycleWhyRoot,
+    RecycleWhyTooLong,
+    /// The shell's own error `{code}` from moving files.
+    ShellOpError,
     /// `henti`: the indexer agreed to stop but still runs after `{secs}` s.
     ErrIndexerStillRunning,
     /// Appended to [`Msg::Summary`] when the results may be out of date but
@@ -136,6 +159,8 @@ pub enum Msg {
     UiIndexerExited,
     /// As [`Msg::UiIndexerExited`], with no reason logged.
     UiIndexerExitedNoReason,
+    /// The same search was answered too late twice running.
+    UiSearchTooSlow,
     /// An indexer of another version of Cari was running; it was asked to
     /// stop and did.
     UiOldIndexerStopped,
@@ -164,6 +189,7 @@ pub enum Msg {
     UiSaveFailed,
     /// The hotkey text is not valid: `{detail}`.
     UiHotkeyInvalid,
+    UiElevatedWindow,
     /// Another program holds the hotkey `{key}`: `{detail}`.
     UiHotkeyTaken,
     /// The tray menu's item that shows the window.
@@ -293,6 +319,50 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::IndexerStopped) => "Indexer stopped.",
         (Lang::Ms, Msg::IndexerStopNotRunning) => "Pengindeks tidak berjalan.",
         (Lang::En, Msg::IndexerStopNotRunning) => "The indexer is not running.",
+        (Lang::Ms, Msg::HotkeyEmpty) => "kosong",
+        (Lang::En, Msg::HotkeyEmpty) => "empty",
+        (Lang::Ms, Msg::HotkeyEmptyPart) => "bahagian kosong dalam \"{text}\"",
+        (Lang::En, Msg::HotkeyEmptyPart) => "empty part in \"{text}\"",
+        (Lang::Ms, Msg::HotkeyRepeated) => "\"{part}\" berulang",
+        (Lang::En, Msg::HotkeyRepeated) => "\"{part}\" repeated",
+        (Lang::Ms, Msg::HotkeyTwoKeys) => "lebih daripada satu kekunci dalam \"{text}\"",
+        (Lang::En, Msg::HotkeyTwoKeys) => "more than one key in \"{text}\"",
+        (Lang::Ms, Msg::HotkeyUnknownKey) => "kekunci tidak dikenali \"{part}\"",
+        (Lang::En, Msg::HotkeyUnknownKey) => "unknown key \"{part}\"",
+        (Lang::Ms, Msg::HotkeyNoKey) => "tiada kekunci selain Ctrl/Alt/Shift/Win",
+        (Lang::En, Msg::HotkeyNoKey) => "no key besides Ctrl/Alt/Shift/Win",
+        (Lang::Ms, Msg::HotkeyTypingKey) => {
+            "perlu Ctrl, Alt atau Win (kekunci ini digunakan untuk menaip)"
+        }
+        (Lang::En, Msg::HotkeyTypingKey) => "needs Ctrl, Alt or Win (this key is used for typing)",
+        (Lang::Ms, Msg::RecycleRefused) => {
+            "Cari tidak akan memindahkan {path} ke Tong Kitar Semula: {why}"
+        }
+        (Lang::En, Msg::RecycleRefused) => "Cari will not recycle {path}: {why}",
+        (Lang::Ms, Msg::RecycleWhyNul) => "ia mengandungi aksara NUL",
+        (Lang::En, Msg::RecycleWhyNul) => "it holds a NUL character",
+        (Lang::Ms, Msg::RecycleWhyWildcard) => {
+            "ia mengandungi * atau ?, yang dibaca oleh shell sebagai kad liar"
+        }
+        (Lang::En, Msg::RecycleWhyWildcard) => {
+            "it holds * or ?, which the shell reads as wildcards"
+        }
+        (Lang::Ms, Msg::RecycleWhyNotFull) => "ia bukan laluan penuh",
+        (Lang::En, Msg::RecycleWhyNotFull) => "it is not a full path",
+        (Lang::Ms, Msg::RecycleWhyDotPart) => "ia mengandungi bahagian . atau ..",
+        (Lang::En, Msg::RecycleWhyDotPart) => "it holds a . or .. part",
+        (Lang::Ms, Msg::RecycleWhyRoot) => "ia akar pemacu atau perkongsian",
+        (Lang::En, Msg::RecycleWhyRoot) => "it is a drive or share root",
+        (Lang::Ms, Msg::RecycleWhyTooLong) => "ia lebih panjang daripada 259 aksara",
+        (Lang::En, Msg::RecycleWhyTooLong) => "it is longer than 259 characters",
+        (Lang::Ms, Msg::ShellOpError) => "Windows Explorer menolak (kod {code})",
+        (Lang::En, Msg::ShellOpError) => "Windows Explorer refused (code {code})",
+        (Lang::Ms, Msg::IndexerStopBusy) => {
+            "Pengindeks sibuk dan tidak menerima sambungan dalam masa {secs} s"
+        }
+        (Lang::En, Msg::IndexerStopBusy) => {
+            "The indexer is busy and took no connection within {secs} s"
+        }
         (Lang::Ms, Msg::ErrIndexerStillRunning) => {
             "Pengindeks bersetuju berhenti tetapi masih berjalan selepas {secs} s"
         }
@@ -381,6 +451,12 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::UiIndexerExitedNoReason) => {
             "The indexer stopped as soon as it started (code {code}). See cari-indexer-user.log in Cari's data folder"
         }
+        (Lang::Ms, Msg::UiSearchTooSlow) => {
+            "Carian ini terlalu lama (lebih 30 saat) dan dihentikan. Cuba perkataan yang lebih khusus"
+        }
+        (Lang::En, Msg::UiSearchTooSlow) => {
+            "This search took too long (over 30 seconds) and was stopped. Try more specific words"
+        }
         (Lang::Ms, Msg::UiOldIndexerStopped) => {
             "Pengindeks daripada versi Cari yang lain sedang berjalan; ia telah dihentikan"
         }
@@ -427,6 +503,12 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::UiSaveFailed) => "The settings could not be saved: {detail}",
         (Lang::Ms, Msg::UiHotkeyInvalid) => "Kekunci pantas tidak sah: {detail}",
         (Lang::En, Msg::UiHotkeyInvalid) => "Invalid hotkey: {detail}",
+        (Lang::Ms, Msg::UiElevatedWindow) => {
+            "Tetingkap ini berjalan sebagai pentadbir: menyeret fail keluar tidak berfungsi, dan fail yang dibuka juga berjalan sebagai pentadbir"
+        }
+        (Lang::En, Msg::UiElevatedWindow) => {
+            "This window runs as administrator: dragging files out does not work, and files you open run as administrator too"
+        }
         (Lang::Ms, Msg::UiHotkeyTaken) => {
             "Kekunci pantas {key} sudah digunakan oleh program lain; pilih yang lain dalam Tetapan ({detail})"
         }

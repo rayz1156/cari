@@ -635,6 +635,18 @@ fn limit_pages_through_results() {
     assert_eq!(names, want);
 }
 
+#[test]
+fn the_settings_language_wins_over_windows() {
+    let f = Fixture::new("lang-settings");
+    std::fs::write(f.data.0.join("settings.toml"), "lang = \"ms\"\n").unwrap();
+    // CARI_LANG stands for the Windows language here.
+    let o = f.run("en", &["henti"]);
+    assert_eq!(stderr(&o).trim_end(), "Pengindeks tidak berjalan.");
+    std::fs::write(f.data.0.join("settings.toml"), "lang = \"en\"\n").unwrap();
+    let o = f.run("ms", &["henti"]);
+    assert_eq!(stderr(&o).trim_end(), "The indexer is not running.");
+}
+
 // ------------------------------------------------------------ henti / stop
 
 #[test]

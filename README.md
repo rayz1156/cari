@@ -128,6 +128,18 @@ folder data. Tetingkap yang melancarkannya memaparkan sebab itu. Fail ini
 boleh ditulis oleh pengguna, jadi pengindeks pentadbir tidak pernah
 membacanya.
 
+**Letak `cari.exe` dalam folder yang anda tidak boleh tulis** (contohnya
+`C:\Program Files\Cari\`) untuk mod laju. Pengindeks berjalan sebagai
+pentadbir, dan Windows memuatkan sesetengah DLL dari folder exe dahulu:
+DLL yang diletakkan oleh program biasa di sebelah `cari.exe` (contohnya
+dalam folder Muat Turun) akan berjalan sebagai pentadbir. Mod perlahan
+(tanpa UAC) tidak terjejas.
+
+Tetingkap tidak sepatutnya berjalan sebagai pentadbir. Jika ia bermula
+begitu, ia memaparkan notis: menyeret fail keluar tidak berfungsi, dan
+fail yang dibuka juga berjalan sebagai pentadbir. Ia tidak melancarkan
+dirinya semula.
+
 ### Folder data
 
 Fail indeks bernama `index-<nombor siri volum, 8 digit hex>.bin`, dalam:
@@ -322,6 +334,16 @@ When the indexer fails at start it exits with code `3` and writes why (a
 line `FATAL pid <number>: …`) to `cari-indexer-user.log` in the data folder.
 The window that launched it shows that reason. The user can write this
 file, so the elevated indexer never reads it.
+
+**Keep `cari.exe` in a folder you cannot write** (for example
+`C:\Program Files\Cari\`) for fast mode. The indexer runs elevated, and
+Windows loads some DLLs from the exe's folder first: a DLL that an ordinary
+program drops beside `cari.exe` (say, in Downloads) would run elevated.
+Slow mode (no UAC) is not affected.
+
+The window should not run elevated. When it starts that way it shows a
+notice: dragging files out does not work, and files you open run
+elevated too. It does not relaunch itself.
 
 ### Data folder
 

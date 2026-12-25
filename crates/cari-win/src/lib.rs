@@ -57,6 +57,17 @@ pub fn process_user_sid(_pid: u32) -> std::io::Result<String> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// The user SID of the client at the other end of the server end `pipe`
+/// of a named pipe, from its own token: the server thread impersonates the
+/// client (`ImpersonateNamedPipeClient`), reads the thread's token and
+/// reverts. Unlike asking for the client's process id, this names the
+/// account that opened the pipe even when the process is gone or its id
+/// was reused.
+#[cfg(windows)]
+pub fn pipe_client_sid(pipe: std::os::windows::io::RawHandle) -> std::io::Result<String> {
+    sys::pipe_client_sid(pipe as _)
+}
+
 /// The full Win32 path of the executable of process `pid`.
 #[cfg(windows)]
 pub fn process_image_path(pid: u32) -> std::io::Result<std::path::PathBuf> {
@@ -674,6 +685,31 @@ mod sys {
 
     pub(crate) fn token_user_sid() -> io::Result<String> {
         token_sid(&Token::current()?)
+    }
+
+    pub(crate) fn pipe_client_sid(pipe: HANDLE) -> io::Result<String> {
+        use windows_sys::Win32::Security::RevertToSelf;
+        use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        // SAFETY: `pipe` is a connected server end of a named pipe.
+        if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut h: HANDLE = std::ptr::null_mut();
+        // SAFETY: the current thread's pseudo-handle; `h` is writable. Open
+        // as this process (OpenAsSelf), not as the client.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut h) };
+        let open_error = io::Error::last_os_error();
+        // SAFETY: no arguments. A thread that cannot stop impersonating
+        // must not go on: it would act as the client.
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+        if opened == 0 {
+            return Err(open_error);
+        }
+        token_sid(&Token(h))
     }
 
     /// The user SID of `token`.
