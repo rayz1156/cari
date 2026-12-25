@@ -200,6 +200,16 @@ impl Remote {
         }
     }
 
+    /// Asks the indexer to stop. It answers `Ok`, then stops its live
+    /// threads (saving every changed index), drops its pipe and exits.
+    pub fn shutdown(&mut self) -> Result<(), Failure> {
+        match self.ask(&Request::Shutdown)? {
+            Response::Ok => Ok(()),
+            Response::Error { message, .. } if !message.is_empty() => Err(Failure::Server(message)),
+            other => Err(unexpected(&other).into()),
+        }
+    }
+
     /// Sends `req` and reads its answer, within the reply timeout.
     fn ask(&mut self, req: &Request) -> io::Result<Response> {
         self.session.ask(req)

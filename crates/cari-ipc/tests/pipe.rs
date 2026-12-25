@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cari_ipc::pipe::{PipeClient, PipeServer, pipe_name};
+use cari_ipc::pipe::{PipeClient, PipeServer, pipe_exists, pipe_name};
 use cari_ipc::proto::{
     MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
 };
@@ -115,6 +115,26 @@ fn bind_again_after_drop() {
     let name = unique_name();
     drop(PipeServer::bind(&name, &me()).unwrap());
     PipeServer::bind(&name, &me()).unwrap();
+}
+
+#[test]
+fn pipe_exists_while_bound_and_connects_nothing() {
+    let name = unique_name();
+    assert!(!pipe_exists(&name).unwrap());
+    let server = PipeServer::bind(&name, &me()).unwrap();
+    assert!(pipe_exists(&name).unwrap());
+    // Asking made no connection: the instance is still free.
+    assert!(pipe_exists(&name).unwrap());
+    let t = thread::spawn(move || {
+        let r = server.accept().map(|(_, sid)| sid);
+        (server, r)
+    });
+    let conn = PipeClient::connect_unchecked(&name, TIMEOUT).unwrap();
+    let (server, r) = t.join().unwrap();
+    assert_eq!(r.unwrap(), me());
+    drop(conn);
+    drop(server);
+    assert!(!pipe_exists(&name).unwrap());
 }
 
 #[test]

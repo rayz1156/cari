@@ -8,3 +8,13 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Optimised like release but with debug assertions on, so an elevated run
+# still honours the test hooks (CARI_PIPE, CARI_DATA_DIR, CARI_ROOTS), which
+# an elevated release build ignores. Used by scripts/e2e-indexer.ps1, whose
+# 1 s checks need release speed: `cargo build --profile e2e`.
+[profile.e2e]
+inherits = "release"
+debug-assertions = true
+lto = "thin"
+codegen-units = 16

@@ -35,6 +35,9 @@ enum Command {
     /// Bina semula indeks setiap volum / Rebuild every volume's index.
     #[command(name = "indeks-semula", visible_alias = "reindex")]
     IndeksSemula,
+    /// Hentikan pengindeks (indeks disimpan dahulu) / Stop the indexer (it saves first).
+    #[command(visible_alias = "stop")]
+    Henti,
 }
 
 #[cfg(windows)]
@@ -97,6 +100,7 @@ fn main() -> std::process::ExitCode {
         Command::Cari(args) => app::search(lang, &args),
         Command::Status => app::status(lang, false),
         Command::IndeksSemula => app::status(lang, true),
+        Command::Henti => app::stop(lang),
     };
     std::process::ExitCode::from(code)
 }
@@ -184,6 +188,9 @@ mod app {
 
     /// Most "did you mean" names shown.
     const MAX_SUGGESTIONS: usize = 5;
+    /// Longest wait for a stopping indexer: saving a large index can take
+    /// seconds.
+    const STOP_WAIT: Duration = Duration::from_secs(15);
 
     type StdoutOut = Out<std::io::StdoutLock<'static>>;
 
@@ -444,6 +451,86 @@ mod app {
             }
             Failure::Output(e) => output_error(lang, &e),
         }
+    }
+
+    /// `henti`: asks the running indexer to stop, then waits until its pipe
+    /// is gone, which it drops only after saving its indexes, just before
+    /// it exits. Exit 0 once stopped, 1 when no indexer runs, 2 when it
+    /// refused or is still running after [`STOP_WAIT`].
+    pub fn stop(lang: Lang) -> u8 {
+        let name = match cari_win::current_user_sid() {
+            Ok(sid) => cari_ipc::pipe::indexer_pipe_name(&sid),
+            Err(e) => {
+                err_line(&format!("cari: {e}"));
+                return ERROR;
+            }
+        };
+        let mut remote = match Remote::connect() {
+            Ok(remote) => remote,
+            // The pipe belongs to a program that is not Cari's indexer.
+            Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                err_line(&format!("cari: {e}"));
+                return ERROR;
+            }
+            Err(Failure::Indexer(_)) => {
+                err_line(t(lang, Msg::IndexerStopNotRunning));
+                return NO_HITS;
+            }
+            Err(Failure::OldIndexer) => {
+                err_line(t(lang, Msg::WarnOldIndexer));
+                return ERROR;
+            }
+            Err(Failure::Server(m)) => {
+                err_line(&m);
+                return ERROR;
+            }
+            Err(Failure::Output(e)) => return output_error(lang, &e),
+        };
+        match remote.shutdown() {
+            Ok(()) => {}
+            Err(Failure::Server(m)) => {
+                err_line(&m);
+                return ERROR;
+            }
+            // The answer did not come: the indexer may or may not stop.
+            Err(Failure::Indexer(e) | Failure::Output(e)) => {
+                err_line(&format!("cari: {e}"));
+                return ERROR;
+            }
+            Err(Failure::OldIndexer) => {
+                err_line(t(lang, Msg::WarnOldIndexer));
+                return ERROR;
+            }
+        }
+        drop(remote);
+        let started = Instant::now();
+        loop {
+            match cari_ipc::pipe::pipe_exists(&name) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(e) => {
+                    err_line(&format!("cari: {e}"));
+                    return ERROR;
+                }
+            }
+            if started.elapsed() >= STOP_WAIT {
+                err_line(&msg(
+                    lang,
+                    Msg::ErrIndexerStillRunning,
+                    &[("secs", &STOP_WAIT.as_secs().to_string())],
+                ));
+                return ERROR;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut out = Out::new(std::io::stdout().lock());
+        if let Err(e) = out
+            .line(t(lang, Msg::IndexerStopped))
+            .and_then(|()| out.flush())
+        {
+            return output_error(lang, &e);
+        }
+        HITS
     }
 
     /// `status` answered by the indexer; `rescan` hands it a reindex,

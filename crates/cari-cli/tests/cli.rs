@@ -120,6 +120,20 @@ impl Indexer {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+
+    /// The exit code once the indexer has exited, within `limit`.
+    fn exited_within(&mut self, limit: Duration) -> Option<Option<i32>> {
+        let started = Instant::now();
+        loop {
+            if let Some(s) = self.0.try_wait().unwrap() {
+                return Some(s.code());
+            }
+            if started.elapsed() > limit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 impl Drop for Indexer {
@@ -619,4 +633,55 @@ fn limit_pages_through_results() {
         .collect();
     let want: Vec<String> = (0..12_345).map(|i| format!("berkas-{i:05}.txt")).collect();
     assert_eq!(names, want);
+}
+
+// ------------------------------------------------------------ henti / stop
+
+#[test]
+fn henti_stops_the_indexer_within_3s_and_it_saves() {
+    let f = Fixture::new("ix-henti");
+    let mut ix = f.start_indexer();
+    // A change the indexer sees live; only its save on stop keeps it.
+    std::fs::write(f.root.0.join("simpan-henti.txt"), b"x").unwrap();
+    let started = Instant::now();
+    while f.run("en", &["cari", "simpan-henti"]).status.code() != Some(0) {
+        assert!(started.elapsed() < Duration::from_secs(10), "never seen");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let started = Instant::now();
+    let o = f.run("en", &["henti"]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o).trim_end(), "Indexer stopped.");
+    let code = ix
+        .exited_within(Duration::from_secs(3).saturating_sub(started.elapsed()))
+        .expect("the indexer still runs 3 s after `cari henti`");
+    assert_eq!(code, Some(0));
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // Loaded here from the index file the indexer saved as it stopped.
+    let o = f.run("en", &["status"]);
+    assert_eq!(stdout(&o).lines().next(), Some("indexer: not running"));
+    let o = f.run("en", &["cari", "simpan-henti"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stderr(&o).contains("may be stale"), "{}", stderr(&o));
+}
+
+#[test]
+fn stop_is_the_english_name_and_speaks_malay_too() {
+    let f = Fixture::new("ix-stop");
+    let mut ix = f.start_indexer();
+    let o = f.run("ms", &["stop"]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o).trim_end(), "Pengindeks dihentikan.");
+    assert_eq!(ix.exited_within(Duration::from_secs(3)), Some(Some(0)));
+}
+
+#[test]
+fn henti_without_an_indexer_exits_1() {
+    let f = Fixture::new("ix-henti-none");
+    let o = f.run("en", &["henti"]);
+    assert_eq!(o.status.code(), Some(1), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stderr(&o).trim_end(), "The indexer is not running.");
+    assert!(stdout(&o).is_empty());
 }

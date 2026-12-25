@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
     ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-    HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0,
+    ERROR_SEM_TIMEOUT, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -320,6 +320,24 @@ fn client_sid(conn: &PipeConn) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     cari_win::process_user_sid(pid)
+}
+
+/// Whether a pipe called `name` exists, asked without connecting to it
+/// (`WaitNamedPipeW` with the shortest wait): a server that is stopping
+/// gets no connection it would have to answer. The pipe exists until its
+/// server has dropped its last instance.
+pub fn pipe_exists(name: &str) -> io::Result<bool> {
+    let name = wide(name);
+    // SAFETY: `name` is NUL-terminated.
+    if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0 {
+        return Ok(true);
+    }
+    match last_error() {
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        // Every instance busy: it exists.
+        ERROR_SEM_TIMEOUT => Ok(true),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
 }
 
 /// Opens client connections.

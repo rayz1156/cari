@@ -77,6 +77,12 @@ pub enum Msg {
     IndexerNotRunning,
     /// `indeks-semula` handed to the running indexer.
     ReindexStarted,
+    /// `henti`: the indexer stopped (and saved its indexes).
+    IndexerStopped,
+    /// `henti` with no indexer running.
+    IndexerStopNotRunning,
+    /// `henti`: the indexer agreed to stop but still runs after `{secs}` s.
+    ErrIndexerStillRunning,
     /// Appended to [`Msg::Summary`] when the results may be out of date but
     /// which volumes is not known.
     SummaryStaleGeneric,
@@ -272,6 +278,16 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::En, Msg::ReindexStarted) => {
             "The indexer is rebuilding the index in the background; run status to follow it"
+        }
+        (Lang::Ms, Msg::IndexerStopped) => "Pengindeks dihentikan.",
+        (Lang::En, Msg::IndexerStopped) => "Indexer stopped.",
+        (Lang::Ms, Msg::IndexerStopNotRunning) => "Pengindeks tidak berjalan.",
+        (Lang::En, Msg::IndexerStopNotRunning) => "The indexer is not running.",
+        (Lang::Ms, Msg::ErrIndexerStillRunning) => {
+            "Pengindeks bersetuju berhenti tetapi masih berjalan selepas {secs} s"
+        }
+        (Lang::En, Msg::ErrIndexerStillRunning) => {
+            "The indexer agreed to stop but is still running after {secs} s"
         }
         (Lang::Ms, Msg::SummaryStaleGeneric) => " · hasil mungkin lapuk",
         (Lang::En, Msg::SummaryStaleGeneric) => " · results may be stale",
