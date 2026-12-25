@@ -20,7 +20,7 @@ pub mod testing;
 #[cfg(windows)]
 pub use http::{USER_AGENT, WinHttp, read_capped, split_https_url};
 pub use release::{MAX_EXE, Release, parse_latest};
-pub use state::{CHECK_EVERY_S, RETRY_AFTER_FAIL_S, UpdateState};
+pub use state::{CHECK_EVERY_S, RETRY_AFTER_FAIL_S, STATE_FILE, UpdateState};
 #[cfg(windows)]
 pub use updater::{
     API_BASE, MAX_JSON, MAX_SIG, Outcome, SkipReason, UpdateConfig, UpdateThread, embedded_config,

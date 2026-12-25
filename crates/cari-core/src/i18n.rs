@@ -198,6 +198,18 @@ pub enum Msg {
     TraySettings,
     /// The tray menu's item that ends Cari (window, tray and indexer).
     TrayExit,
+    /// `cari buang` without administrator rights removed only the Run
+    /// entry; the task or the protected folder remains.
+    UninstallNeedsAdmin,
+    /// `cari buang` removed everything it may; `{dir}` is the data folder
+    /// the user may delete.
+    UninstallDone,
+    /// The install folder `{dir}` exists with permissions that let others
+    /// change it.
+    AutostartUnsafeDir,
+    /// An elevated role (`--autostart-on`, ...) was started without
+    /// administrator rights.
+    AutostartNotElevated,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -521,6 +533,33 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::TraySettings) => "Settings",
         (Lang::Ms, Msg::TrayExit) => "Keluar",
         (Lang::En, Msg::TrayExit) => "Exit",
+        (Lang::Ms, Msg::UninstallNeedsAdmin) => {
+            "Entri mula bersama Windows telah dibuang, tetapi Cari menambahnya semula apabila \
+             dimulakan lagi selagi tugasnya ada. Jalankan `cari buang` dari terminal pentadbir \
+             untuk membuang tugas, salinan dalam Program Files dan folder indeks yang dilindungi."
+        }
+        (Lang::En, Msg::UninstallNeedsAdmin) => {
+            "The start-with-Windows entry was removed, but Cari adds it again at its next start \
+             while its task remains. Run `cari buang` from an administrator terminal to remove \
+             the task, the Program Files copy and the protected index folder."
+        }
+        (Lang::Ms, Msg::UninstallDone) => {
+            "Cari telah dibuang daripada komputer ini. Tetapan dan fail indeks anda kekal dalam \
+             {dir}; padam folder itu jika tidak diperlukan lagi."
+        }
+        (Lang::En, Msg::UninstallDone) => {
+            "Cari was removed from this computer. Your settings and index files stay in {dir}; \
+             delete that folder if you no longer need them."
+        }
+        (Lang::Ms, Msg::AutostartUnsafeDir) => {
+            "Folder {dir} mempunyai kebenaran yang tidak selamat; padamkannya sebagai pentadbir \
+             dan cuba lagi."
+        }
+        (Lang::En, Msg::AutostartUnsafeDir) => {
+            "The folder {dir} has unsafe permissions; delete it as administrator and try again."
+        }
+        (Lang::Ms, Msg::AutostartNotElevated) => "Hak pentadbir diperlukan untuk ini.",
+        (Lang::En, Msg::AutostartNotElevated) => "Administrator rights are needed for this.",
     }
 }
 
@@ -586,6 +625,30 @@ pub fn month_short(lang: Lang, month: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msg_bm_en() {
+        for (m, holes) in [
+            (Msg::UninstallNeedsAdmin, &[][..]),
+            (Msg::UninstallDone, &["{dir}"][..]),
+            (Msg::AutostartUnsafeDir, &["{dir}"][..]),
+            (Msg::AutostartNotElevated, &[][..]),
+        ] {
+            let (ms, en) = (t(Lang::Ms, m), t(Lang::En, m));
+            assert!(!ms.is_empty() && !en.is_empty(), "{m:?}");
+            assert_ne!(ms, en, "{m:?}");
+            for text in [ms, en] {
+                assert_eq!(text.matches('{').count(), holes.len(), "{text}");
+                for hole in holes {
+                    assert_eq!(text.matches(hole).count(), 1, "{text}");
+                }
+            }
+        }
+        assert!(t(Lang::En, Msg::UninstallNeedsAdmin).contains("cari buang"));
+        assert!(t(Lang::Ms, Msg::UninstallNeedsAdmin).contains("cari buang"));
+        // F21: the user learns the Run entry comes back until the task goes.
+        assert!(t(Lang::En, Msg::UninstallNeedsAdmin).contains("adds it again"));
+    }
 
     #[test]
     fn load_warning_messages_bm_en() {

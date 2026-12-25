@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Version;
 
+/// The state file's name, in the folder of the indexer or window that
+/// updates.
+pub const STATE_FILE: &str = "update-state.toml";
 /// The wait after a check that worked.
 pub const CHECK_EVERY_S: i64 = 86_400;
 /// The wait after a check that failed.

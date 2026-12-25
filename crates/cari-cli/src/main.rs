@@ -1,6 +1,8 @@
 //! `cari.exe`: with no arguments, the search window; with `--indexer`, the
-//! indexer (see `indexer.rs`); with a subcommand, search every volume, show
-//! the index status, or rebuild it.
+//! indexer (see `indexer.rs`); with `--autostart-on`, `--autostart-off` or
+//! `--uninstall`, an elevated role the window starts (see `autostart.rs`);
+//! with a subcommand, search every volume, show the index status, rebuild
+//! it, stop the indexer or remove Cari.
 //!
 //! The commands ask the running indexer first (`remote.rs`). When none
 //! answers, or it stops answering, they load the volumes here as Plan 1
@@ -38,6 +40,9 @@ enum Command {
     /// Hentikan pengindeks (indeks disimpan dahulu) / Stop the indexer (it saves first).
     #[command(visible_alias = "stop")]
     Henti,
+    /// Buang Cari dari komputer ini / Remove Cari from this computer.
+    #[command(visible_alias = "uninstall")]
+    Buang,
 }
 
 #[cfg(windows)]
@@ -88,6 +93,12 @@ fn main() -> std::process::ExitCode {
             let code = cari_cli::indexer::run_indexer();
             return std::process::ExitCode::from(u8::try_from(code).unwrap_or(app::ERROR));
         }
+        (Some(a), None) if let Some(run) = a.to_str().and_then(role) => {
+            // Started by the window through UAC, hidden: as the indexer.
+            let _ = console::detach_if_sole_process();
+            let code = run();
+            return std::process::ExitCode::from(u8::try_from(code).unwrap_or(app::ERROR));
+        }
         _ => {}
     }
     // SAFETY: no thread has been started yet.
@@ -101,8 +112,20 @@ fn main() -> std::process::ExitCode {
         Command::Status => app::status(lang, false),
         Command::IndeksSemula => app::status(lang, true),
         Command::Henti => app::stop(lang),
+        Command::Buang => app::uninstall(lang),
     };
     std::process::ExitCode::from(code)
+}
+
+/// The elevated role named by `arg`, matched like `--indexer`.
+#[cfg(windows)]
+fn role(arg: &str) -> Option<fn() -> i32> {
+    match arg {
+        "--autostart-on" => Some(cari_cli::autostart::run_autostart_on),
+        "--autostart-off" => Some(cari_cli::autostart::run_autostart_off),
+        "--uninstall" => Some(cari_cli::autostart::run_uninstall),
+        _ => None,
+    }
 }
 
 /// The command line's language: the settings' when they name one (as the
@@ -178,7 +201,7 @@ mod app {
     use std::time::{Duration, Instant, SystemTime};
 
     use cari_cli::output::{self, Offer, Out, Printed, err_line, msg, warning_line};
-    use cari_cli::remote::{Failure, Remote};
+    use cari_cli::remote::{BUSY_WAIT, Failure, Remote, STOP_WAIT, StopError, stop_indexer_on};
     use cari_core::VolumeIndex;
     use cari_core::fuzzy::{suggest, suggestion_term};
     use cari_core::i18n::{Lang, Msg, t};
@@ -199,13 +222,6 @@ mod app {
 
     /// Most "did you mean" names shown.
     const MAX_SUGGESTIONS: usize = 5;
-    /// Longest wait for a stopping indexer. Saving a large index can take
-    /// seconds, and a reindex running when `Shutdown` came is cancelled and
-    /// joined before the live volumes are saved: a volume part way through
-    /// its `$MFT` read or walk notices the cancel only at its next check.
-    /// The status answer does not say whether a reindex runs, so the wait
-    /// is long enough for both every time.
-    const STOP_WAIT: Duration = Duration::from_secs(60);
 
     type StdoutOut = Out<std::io::StdoutLock<'static>>;
 
@@ -480,131 +496,96 @@ mod app {
                 return ERROR;
             }
         };
-        stop_connected(lang, connect_for_stop(&name, BUSY_WAIT), &name)
+        report_stop(lang, stop_indexer_on(&name, BUSY_WAIT, STOP_WAIT))
     }
 
-    /// How long `henti` keeps trying a pipe whose every instance is taken.
-    const BUSY_WAIT: Duration = Duration::from_secs(10);
-
-    /// Connects to the indexer on pipe `name` for `henti`. While the pipe
-    /// exists but every instance is taken (the indexer serving its limit of
-    /// clients), it tries again for up to `busy_wait`: busy is not gone.
-    fn connect_for_stop(name: &str, busy_wait: Duration) -> Result<Remote, Failure> {
-        use cari_cli::remote::{CONNECT_TIMEOUT, HELLO_TIMEOUT, REPLY_TIMEOUT};
-        let started = Instant::now();
-        loop {
-            match cari_ipc::pipe::PipeClient::connect(name, CONNECT_TIMEOUT) {
-                Ok(conn) => return Remote::handshake(conn, HELLO_TIMEOUT, REPLY_TIMEOUT),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        && started.elapsed() < busy_wait =>
-                {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(e) => return Err(Failure::Indexer(e)),
-            }
-        }
-    }
-
-    /// The rest of `henti`, once connecting to the indexer on pipe `name`
-    /// gave `connected`.
-    fn stop_connected(lang: Lang, connected: Result<Remote, Failure>, name: &str) -> u8 {
-        let mut remote = match connected {
-            Ok(remote) => remote,
-            // The pipe belongs to a program that is not Cari's indexer.
-            Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+    /// `buang`. Never asks for UAC (spec §7.11-3). Without administrator
+    /// rights it removes the Run entry, and says that an administrator
+    /// terminal must finish (exit 2) while the task or a protected index
+    /// folder remains. Elevated, it removes start with Windows, the
+    /// Program Files copy and the protected index folders too, and names
+    /// the data folder the user may delete.
+    pub fn uninstall(lang: Lang) -> u8 {
+        let sid = match cari_win::current_user_sid() {
+            Ok(sid) => sid,
+            Err(e) => {
                 err_line(&format!("cari: {e}"));
                 return ERROR;
             }
-            // Still busy after the wait: it runs, but would not take us.
-            Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                err_line(&msg(
-                    lang,
-                    Msg::IndexerStopBusy,
-                    &[("secs", &BUSY_WAIT.as_secs().to_string())],
-                ));
+        };
+        let elevated = cari_win::is_elevated();
+        if elevated && let Err(e) = cari_cli::autostart::uninstall(&sid) {
+            err_line(&format!("cari: {e}"));
+            return ERROR;
+        }
+        if let Err(e) = cari_shell::autostart::remove_run_entry() {
+            err_line(&format!("cari: {e}"));
+            return ERROR;
+        }
+        if !elevated {
+            let index_left = cari_cli::autostart::data_dirs()
+                .iter()
+                .any(|d| std::fs::symlink_metadata(paths::indexer_dir(d)).is_ok());
+            if index_left || cari_shell::autostart::task_registered(&sid) {
+                err_line(t(lang, Msg::UninstallNeedsAdmin));
                 return ERROR;
             }
-            Err(Failure::Indexer(_)) => {
+        }
+        let dir = paths::data_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        let mut out = Out::new(std::io::stdout().lock());
+        match out
+            .line(&msg(lang, Msg::UninstallDone, &[("dir", &dir)]))
+            .and_then(|()| out.flush())
+        {
+            Ok(()) => HITS,
+            Err(e) => output_error(lang, &e),
+        }
+    }
+
+    /// What `henti` prints for `stopped`, and its exit code.
+    fn report_stop(lang: Lang, stopped: Result<bool, StopError>) -> u8 {
+        let e = match stopped {
+            Ok(true) => {
+                let mut out = Out::new(std::io::stdout().lock());
+                return match out
+                    .line(t(lang, Msg::IndexerStopped))
+                    .and_then(|()| out.flush())
+                {
+                    Ok(()) => HITS,
+                    Err(e) => output_error(lang, &e),
+                };
+            }
+            Ok(false) => {
                 err_line(t(lang, Msg::IndexerStopNotRunning));
                 return NO_HITS;
             }
-            // Another version: the frozen Shutdown, sent without a Hello,
-            // stops any indexer of this version or a later one.
-            Err(Failure::OldIndexer) => {
-                return match stop_other_version(name) {
-                    Ok(()) => wait_until_stopped(lang, name),
-                    Err(e) => {
-                        err_line(t(lang, Msg::WarnOldIndexer));
-                        err_line(&format!("cari: {e}"));
-                        ERROR
-                    }
-                };
-            }
-            Err(Failure::Server(m)) => {
-                err_line(&m);
-                return ERROR;
-            }
-            Err(Failure::Output(e)) => return output_error(lang, &e),
+            Err(e) => e,
         };
-        match remote.shutdown() {
-            Ok(()) => {}
-            Err(Failure::Server(m)) => {
-                err_line(&m);
-                return ERROR;
-            }
-            // The answer did not come: the indexer may or may not stop.
-            Err(Failure::Indexer(e) | Failure::Output(e)) => {
-                err_line(&format!("cari: {e}"));
-                return ERROR;
-            }
-            Err(Failure::OldIndexer) => {
+        match e {
+            StopError::Busy(wait) => err_line(&msg(
+                lang,
+                Msg::IndexerStopBusy,
+                &[("secs", &wait.as_secs().to_string())],
+            )),
+            StopError::StillRunning(wait) => err_line(&msg(
+                lang,
+                Msg::ErrIndexerStillRunning,
+                &[("secs", &wait.as_secs().to_string())],
+            )),
+            StopError::OtherVersion(detail) => {
                 err_line(t(lang, Msg::WarnOldIndexer));
-                return ERROR;
-            }
-        }
-        drop(remote);
-        wait_until_stopped(lang, name)
-    }
-
-    /// Asks the indexer on pipe `name`, whose `Hello` did not match, to stop
-    /// (`Shutdown` as the first message).
-    fn stop_other_version(name: &str) -> std::io::Result<()> {
-        let conn = cari_ipc::pipe::PipeClient::connect(name, cari_cli::remote::CONNECT_TIMEOUT)?;
-        cari_ipc::client::shutdown_first(conn, cari_cli::remote::REPLY_TIMEOUT)
-    }
-
-    /// The end of `henti` once the indexer agreed to stop: waits until its
-    /// pipe is gone (it drops it only after saving, just before it exits).
-    fn wait_until_stopped(lang: Lang, name: &str) -> u8 {
-        let started = Instant::now();
-        loop {
-            match cari_ipc::pipe::pipe_exists(name) {
-                Ok(false) => break,
-                Ok(true) => {}
-                Err(e) => {
+                if let Some(e) = detail {
                     err_line(&format!("cari: {e}"));
-                    return ERROR;
                 }
             }
-            if started.elapsed() >= STOP_WAIT {
-                err_line(&msg(
-                    lang,
-                    Msg::ErrIndexerStillRunning,
-                    &[("secs", &STOP_WAIT.as_secs().to_string())],
-                ));
-                return ERROR;
+            StopError::Refused(m) => err_line(&m),
+            StopError::NotCari(e) | StopError::NoAnswer(e) | StopError::Pipe(e) => {
+                err_line(&format!("cari: {e}"))
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        let mut out = Out::new(std::io::stdout().lock());
-        if let Err(e) = out
-            .line(t(lang, Msg::IndexerStopped))
-            .and_then(|()| out.flush())
-        {
-            return output_error(lang, &e);
-        }
-        HITS
+        ERROR
     }
 
     /// `status` answered by the indexer; `rescan` hands it a reindex,
@@ -757,151 +738,28 @@ mod app {
 
     #[cfg(test)]
     mod tests {
-        use cari_ipc::proto::{
-            MAX_REQUEST, MAX_RESPONSE, Request, Response, read_frame, write_frame,
-        };
-
         use super::*;
 
-        fn denied() -> Failure {
-            Failure::Indexer(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "not the Cari indexer: C:\\x.exe",
-            ))
+        fn io(kind: std::io::ErrorKind) -> std::io::Error {
+            std::io::Error::from(kind)
         }
 
         #[test]
-        fn henti_exits_2_for_a_pipe_owned_by_another_program() {
-            assert_eq!(stop_connected(Lang::En, Err(denied()), "unused"), ERROR);
-        }
-
-        #[test]
-        fn henti_exits_2_for_an_indexer_of_another_version_that_is_gone() {
-            assert_eq!(
-                stop_connected(Lang::En, Err(Failure::OldIndexer), "unused"),
-                ERROR
-            );
-        }
-
-        /// A pipe server in this test process standing in for an indexer
-        /// of another version: answers the first request with `answer`,
-        /// then goes away.
-        fn other_version(
-            answer: fn(&Request) -> Response,
-        ) -> (String, std::thread::JoinHandle<()>) {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static N: AtomicU32 = AtomicU32::new(0);
-            let name = format!(
-                r"\\.\pipe\cari-henti-test-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            );
-            let sid = cari_win::current_user_sid().unwrap();
-            let server = cari_ipc::pipe::PipeServer::bind(&name, &sid).unwrap();
-            let t = std::thread::spawn(move || {
-                let (mut conn, _) = server.accept().unwrap();
-                let req: Request = read_frame(&mut conn, MAX_REQUEST).unwrap();
-                write_frame(&mut conn, &answer(&req), MAX_RESPONSE).unwrap();
-                let _ = read_frame::<_, Request>(&mut conn, MAX_REQUEST);
-            });
-            (name, t)
-        }
-
-        #[test]
-        fn henti_stops_an_indexer_of_another_version_without_hello() {
-            fn stops(req: &Request) -> Response {
-                match req {
-                    Request::Shutdown => Response::Ok,
-                    other => panic!("Shutdown first expected, got {other:?}"),
-                }
+        fn henti_exit_codes() {
+            use std::io::ErrorKind::{NotFound, PermissionDenied};
+            assert_eq!(report_stop(Lang::En, Ok(false)), NO_HITS);
+            for e in [
+                StopError::NotCari(io(PermissionDenied)),
+                StopError::Busy(BUSY_WAIT),
+                StopError::OtherVersion(None),
+                StopError::OtherVersion(Some(io(NotFound))),
+                StopError::Refused("no".into()),
+                StopError::NoAnswer(io(NotFound)),
+                StopError::StillRunning(STOP_WAIT),
+                StopError::Pipe(io(NotFound)),
+            ] {
+                assert_eq!(report_stop(Lang::En, Err(e)), ERROR);
             }
-            let (name, t) = other_version(stops);
-            assert_eq!(
-                stop_connected(Lang::En, Err(Failure::OldIndexer), &name),
-                HITS
-            );
-            t.join().unwrap();
-        }
-
-        #[test]
-        fn henti_exits_2_when_an_older_indexer_refuses() {
-            fn refuses(_: &Request) -> Response {
-                Response::Error {
-                    seq: 0,
-                    message: "Hello expected first.".into(),
-                }
-            }
-            let (name, t) = other_version(refuses);
-            assert_eq!(
-                stop_connected(Lang::En, Err(Failure::OldIndexer), &name),
-                ERROR
-            );
-            t.join().unwrap();
-        }
-
-        fn busy_pipe_name() -> String {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static N: AtomicU32 = AtomicU32::new(0);
-            format!(
-                r"\\.\pipe\cari-henti-busy-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            )
-        }
-
-        #[test]
-        fn henti_waits_for_a_busy_indexer() {
-            let name = busy_pipe_name();
-            let sid = cari_win::current_user_sid().unwrap();
-            let server = cari_ipc::pipe::PipeServer::bind(&name, &sid).unwrap();
-            // The one listening instance taken: busy until it is accepted.
-            let held = cari_ipc::pipe::PipeClient::connect_unchecked(&name, Duration::from_secs(1))
-                .unwrap();
-            let t = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(400));
-                drop(server.accept().unwrap());
-                let (mut conn, _) = server.accept().unwrap();
-                let _: Request = read_frame(&mut conn, MAX_REQUEST).unwrap();
-                let hello = Response::Hello {
-                    version: cari_ipc::proto::PROTO_VERSION,
-                    elevated: false,
-                    pid: 1,
-                };
-                write_frame(&mut conn, &hello, MAX_RESPONSE).unwrap();
-                let _ = read_frame::<_, Request>(&mut conn, MAX_REQUEST);
-            });
-            let connected = connect_for_stop(&name, Duration::from_secs(10));
-            assert!(connected.is_ok(), "busy was taken for gone");
-            drop(connected);
-            drop(held);
-            t.join().unwrap();
-        }
-
-        #[test]
-        fn henti_exits_2_when_the_indexer_stays_busy() {
-            let name = busy_pipe_name();
-            let sid = cari_win::current_user_sid().unwrap();
-            let _server = cari_ipc::pipe::PipeServer::bind(&name, &sid).unwrap();
-            let _held =
-                cari_ipc::pipe::PipeClient::connect_unchecked(&name, Duration::from_secs(1))
-                    .unwrap();
-            let connected = connect_for_stop(&name, Duration::from_millis(300));
-            assert!(
-                matches!(&connected, Err(Failure::Indexer(e)) if e.kind() == std::io::ErrorKind::TimedOut),
-                "busy, not gone"
-            );
-            assert_eq!(stop_connected(Lang::En, connected, &name), ERROR);
-        }
-
-        #[test]
-        fn henti_exits_1_when_no_indexer_answers() {
-            let gone = Failure::Indexer(std::io::Error::from(std::io::ErrorKind::NotFound));
-            assert_eq!(stop_connected(Lang::En, Err(gone), "unused"), NO_HITS);
-        }
-
-        #[test]
-        fn henti_waits_long_enough_for_a_cancelled_reindex() {
-            assert!(STOP_WAIT >= Duration::from_secs(60));
         }
     }
 }

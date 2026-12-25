@@ -133,6 +133,42 @@ impl Settings {
         })
     }
 
+    /// Copies the settings file of the data folder `from` to the data folder
+    /// `to` when `to` has none, so a copy of Cari with another data folder
+    /// (the installed one, after start with Windows is turned on from a
+    /// portable copy) keeps the user's choices, `auto_update = false`
+    /// included. `Ok(true)` when it copied; a file at `to` is never
+    /// replaced.
+    pub fn copy_if_absent(from: &Path, to: &Path) -> io::Result<bool> {
+        use std::io::{Read, Write};
+        let src = from.join(SETTINGS_FILE);
+        if !src.is_file() || std::path::absolute(from)? == std::path::absolute(to)? {
+            return Ok(false);
+        }
+        let mut text = Vec::new();
+        std::fs::File::open(&src)?
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut text)?;
+        if text.len() as u64 > MAX_FILE_BYTES {
+            return Ok(false);
+        }
+        std::fs::create_dir_all(to)?;
+        let dst = to.join(SETTINGS_FILE);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        file.write_all(&text).inspect_err(|_| {
+            let _ = std::fs::remove_file(&dst);
+        })?;
+        Ok(true)
+    }
+
     /// [`Settings::excluded_folders`] as paths, without blank entries.
     pub fn excluded_folder_paths(&self) -> Vec<PathBuf> {
         self.excluded_folders
@@ -186,6 +222,28 @@ mod tests {
         let d = Settings::default();
         d.save(&dir.0).unwrap();
         assert_eq!(Settings::load(&dir.0), (d, None));
+    }
+
+    #[test]
+    fn settings_are_copied_only_where_there_are_none() {
+        let from = Temp::new("copy-from");
+        let to = Temp::new("copy-to");
+        let target = to.0.join("Cari");
+        // Nothing to copy.
+        assert!(!Settings::copy_if_absent(&from.0, &target).unwrap());
+        let mine = Settings {
+            auto_update: false,
+            ..Settings::default()
+        };
+        mine.save(&from.0).unwrap();
+        assert!(Settings::copy_if_absent(&from.0, &target).unwrap());
+        assert_eq!(Settings::load(&target).0, mine);
+        // Never over a file that is there.
+        Settings::default().save(&target).unwrap();
+        assert!(!Settings::copy_if_absent(&from.0, &target).unwrap());
+        assert_eq!(Settings::load(&target).0, Settings::default());
+        // Nor onto itself.
+        assert!(!Settings::copy_if_absent(&from.0, &from.0).unwrap());
     }
 
     #[test]

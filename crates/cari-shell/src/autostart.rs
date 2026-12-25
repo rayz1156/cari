@@ -44,6 +44,33 @@ pub const RUN_VALUE: &str = "Cari";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// What the task passes to the installed exe.
 const INDEXER_ARGS: &str = "--indexer";
+/// Debug builds only: the name of the HKCU Run value to use instead of
+/// [`RUN_VALUE`], so tests never touch the real entry.
+pub const RUN_VALUE_ENV: &str = "CARI_RUN_VALUE";
+/// Debug builds only: tasks go in `\CariTest\<value>` instead of
+/// [`TASK_FOLDER`], so tests never touch the real tasks.
+pub const TASK_FOLDER_ENV: &str = "CARI_TASK_FOLDER";
+
+/// The value of the test hook `name`, in a debug build, when set.
+fn debug_hook(name: &str) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// [`TASK_FOLDER`], or the test folder of [`TASK_FOLDER_ENV`].
+fn task_folder() -> String {
+    match debug_hook(TASK_FOLDER_ENV) {
+        Some(test) => format!(r"\CariTest\{test}"),
+        None => TASK_FOLDER.to_string(),
+    }
+}
+
+/// [`RUN_VALUE`], or the test value of [`RUN_VALUE_ENV`].
+fn run_value() -> String {
+    debug_hook(RUN_VALUE_ENV).unwrap_or_else(|| RUN_VALUE.to_string())
+}
 
 /// The task of user `sid`: `\Cari\<sid>`.
 pub fn task_path(sid: &str) -> String {
@@ -121,26 +148,26 @@ fn xml_escape(s: &str) -> String {
 /// Registers (or replaces) the task of user `sid` to start `exe --indexer`.
 /// Needs an elevated token.
 pub fn register_task(sid: &str, exe: &Path) -> io::Result<()> {
-    register_task_in(TASK_FOLDER, sid, exe, INDEXER_ARGS)
+    register_task_in(&task_folder(), sid, exe, INDEXER_ARGS)
 }
 
 /// Deletes the task of user `sid` (none is fine). `true` when `\Cari` then
 /// holds no task, and the folder was deleted too; `false` when another
 /// user's task remains. Needs an elevated token.
 pub fn delete_task(sid: &str) -> io::Result<bool> {
-    delete_task_in(TASK_FOLDER, sid)
+    delete_task_in(&task_folder(), sid)
 }
 
 /// Whether the task of user `sid` is registered (and this user may see
 /// it). Any failure counts as not registered.
 pub fn task_registered(sid: &str) -> bool {
-    task_registered_in(TASK_FOLDER, sid)
+    task_registered_in(&task_folder(), sid)
 }
 
 /// Starts the task of user `sid` now. `Ok(false)` when it is not
 /// registered.
 pub fn run_task(sid: &str) -> io::Result<bool> {
-    run_task_in(TASK_FOLDER, sid)
+    run_task_in(&task_folder(), sid)
 }
 
 /// A SID as a token gives it (`S-1-` and digits): nothing else may reach
@@ -358,17 +385,17 @@ pub fn run_command(exe: &Path) -> String {
 
 /// Sets the HKCU Run value `Cari` to [`run_command`] of `exe`.
 pub fn set_run_entry(exe: &Path) -> io::Result<()> {
-    set_run_entry_named(RUN_VALUE, exe)
+    set_run_entry_named(&run_value(), exe)
 }
 
 /// Removes the HKCU Run value `Cari`; one that is not there is fine.
 pub fn remove_run_entry() -> io::Result<()> {
-    remove_run_entry_named(RUN_VALUE)
+    remove_run_entry_named(&run_value())
 }
 
 /// The HKCU Run value `Cari`, when set.
 pub fn run_entry() -> Option<String> {
-    run_entry_named(RUN_VALUE)
+    run_entry_named(&run_value())
 }
 
 fn set_run_entry_named(name: &str, exe: &Path) -> io::Result<()> {

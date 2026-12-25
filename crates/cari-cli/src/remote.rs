@@ -18,11 +18,11 @@
 
 use std::io;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use cari_ipc::client::{CONNECT_TIMEOUT, HELLO_TIMEOUT, REPLY_TIMEOUT};
 use cari_ipc::client::{HandshakeError, Session};
-use cari_ipc::pipe::{PipeClient, PipeConn, indexer_pipe_name};
+use cari_ipc::pipe::{PipeClient, PipeConn, indexer_pipe_name, pipe_exists};
 use cari_ipc::proto::{HitRow, Request, Response, SearchReq, VolumeStatus};
 
 /// Most rows asked for at once (the indexer may send fewer).
@@ -213,6 +213,168 @@ impl Remote {
     /// Sends `req` and reads its answer, within the reply timeout.
     fn ask(&mut self, req: &Request) -> io::Result<Response> {
         self.session.ask(req)
+    }
+}
+
+/// Longest wait for a stopping indexer. Saving a large index can take
+/// seconds, and a reindex running when `Shutdown` came is cancelled and
+/// joined before the live volumes are saved: a volume part way through
+/// its `$MFT` read or walk notices the cancel only at its next check.
+/// The status answer does not say whether a reindex runs, so the wait
+/// is long enough for both every time.
+pub const STOP_WAIT: Duration = Duration::from_secs(60);
+/// How long stopping keeps trying a pipe whose every instance is taken.
+pub const BUSY_WAIT: Duration = Duration::from_secs(10);
+
+/// Why the running indexer could not be stopped.
+#[derive(Debug)]
+pub enum StopError {
+    /// The pipe belongs to a program that is not Cari's indexer.
+    NotCari(io::Error),
+    /// The pipe stayed busy (every instance taken) for the whole wait: an
+    /// indexer runs, but would not take this connection.
+    Busy(Duration),
+    /// An indexer of another version runs and would not stop; the error,
+    /// when there is one, says why.
+    OtherVersion(Option<io::Error>),
+    /// The indexer refused, with this message (in the request's language).
+    Refused(String),
+    /// The answer did not come: the indexer may or may not stop.
+    NoAnswer(io::Error),
+    /// It agreed to stop but still ran after this wait.
+    StillRunning(Duration),
+    /// Whether its pipe is gone could not be checked.
+    Pipe(io::Error),
+}
+
+impl std::fmt::Display for StopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StopError::NotCari(e) => write!(f, "{e}"),
+            StopError::Busy(wait) => write!(
+                f,
+                "the indexer stayed busy for {} s and did not take the request to stop",
+                wait.as_secs()
+            ),
+            StopError::OtherVersion(Some(e)) => {
+                write!(f, "an indexer of another version would not stop: {e}")
+            }
+            StopError::OtherVersion(None) => {
+                write!(f, "an indexer of another version would not stop")
+            }
+            StopError::Refused(m) => write!(f, "the indexer refused to stop: {m}"),
+            StopError::NoAnswer(e) => write!(f, "the indexer did not answer: {e}"),
+            StopError::StillRunning(wait) => {
+                write!(f, "the indexer still runs after {} s", wait.as_secs())
+            }
+            StopError::Pipe(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<StopError> for io::Error {
+    fn from(e: StopError) -> io::Error {
+        let kind = match &e {
+            StopError::NotCari(_) => io::ErrorKind::PermissionDenied,
+            StopError::Busy(_) | StopError::StillRunning(_) => io::ErrorKind::TimedOut,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, e.to_string())
+    }
+}
+
+/// Stops this user's running indexer (`CARI_PIPE` in tests) and waits up
+/// to `wait` for it to be gone: `Ok(true)` once it stopped, `Ok(false)`
+/// when none runs.
+pub fn stop_running_indexer(wait: Duration) -> io::Result<bool> {
+    let sid = cari_win::current_user_sid()?;
+    stop_indexer_on(&indexer_pipe_name(&sid), BUSY_WAIT, wait).map_err(io::Error::from)
+}
+
+/// Asks the indexer on pipe `name` to stop, then waits up to `wait` until
+/// its pipe is gone, which it drops only after saving its indexes, just
+/// before it exits. A pipe whose every instance is taken is tried again
+/// for up to `busy_wait`: busy is not gone. `Ok(false)` when no indexer
+/// runs.
+pub fn stop_indexer_on(name: &str, busy_wait: Duration, wait: Duration) -> Result<bool, StopError> {
+    stop_connected(connect_for_stop(name, busy_wait), name, busy_wait, wait)
+}
+
+/// Connects to the indexer on pipe `name` to stop it. While the pipe exists
+/// but every instance is taken (the indexer serving its limit of clients),
+/// it tries again for up to `busy_wait`.
+fn connect_for_stop(name: &str, busy_wait: Duration) -> Result<Remote, Failure> {
+    let started = Instant::now();
+    loop {
+        match PipeClient::connect(name, CONNECT_TIMEOUT) {
+            Ok(conn) => return Remote::handshake(conn, HELLO_TIMEOUT, REPLY_TIMEOUT),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut && started.elapsed() < busy_wait => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(Failure::Indexer(e)),
+        }
+    }
+}
+
+/// The rest of stopping, once connecting to the indexer on pipe `name`
+/// gave `connected`.
+fn stop_connected(
+    connected: Result<Remote, Failure>,
+    name: &str,
+    busy_wait: Duration,
+    wait: Duration,
+) -> Result<bool, StopError> {
+    let mut remote = match connected {
+        Ok(remote) => remote,
+        Err(Failure::Indexer(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(StopError::NotCari(e));
+        }
+        // Still busy after the wait: it runs, but would not take us.
+        Err(Failure::Indexer(e)) if e.kind() == io::ErrorKind::TimedOut => {
+            return Err(StopError::Busy(busy_wait));
+        }
+        Err(Failure::Indexer(_)) => return Ok(false),
+        // Another version: the frozen Shutdown, sent without a Hello,
+        // stops any indexer of this version or a later one.
+        Err(Failure::OldIndexer) => {
+            stop_other_version(name).map_err(|e| StopError::OtherVersion(Some(e)))?;
+            wait_until_gone(name, wait)?;
+            return Ok(true);
+        }
+        Err(Failure::Server(m)) => return Err(StopError::Refused(m)),
+        Err(Failure::Output(e)) => return Err(StopError::NoAnswer(e)),
+    };
+    match remote.shutdown() {
+        Ok(()) => {}
+        Err(Failure::Server(m)) => return Err(StopError::Refused(m)),
+        Err(Failure::Indexer(e) | Failure::Output(e)) => return Err(StopError::NoAnswer(e)),
+        Err(Failure::OldIndexer) => return Err(StopError::OtherVersion(None)),
+    }
+    drop(remote);
+    wait_until_gone(name, wait)?;
+    Ok(true)
+}
+
+/// Asks the indexer on pipe `name`, whose `Hello` did not match, to stop
+/// (`Shutdown` as the first message).
+fn stop_other_version(name: &str) -> io::Result<()> {
+    let conn = PipeClient::connect(name, CONNECT_TIMEOUT)?;
+    cari_ipc::client::shutdown_first(conn, REPLY_TIMEOUT)
+}
+
+/// Waits up to `wait` until the pipe `name` is gone.
+fn wait_until_gone(name: &str, wait: Duration) -> Result<(), StopError> {
+    let started = Instant::now();
+    loop {
+        match pipe_exists(name) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(e) => return Err(StopError::Pipe(e)),
+        }
+        if started.elapsed() >= wait {
+            return Err(StopError::StillRunning(wait));
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -651,5 +813,149 @@ mod tests {
         assert_eq!(n, 10);
         drop(remote);
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    // Stopping the indexer.
+
+    fn denied() -> Failure {
+        Failure::Indexer(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not the Cari indexer: C:\\x.exe",
+        ))
+    }
+
+    #[test]
+    fn stop_refuses_a_pipe_owned_by_another_program() {
+        let r = stop_connected(Err(denied()), "unused", BUSY_WAIT, STOP_WAIT);
+        assert!(matches!(r, Err(StopError::NotCari(_))), "{r:?}");
+        assert_eq!(
+            io::Error::from(r.unwrap_err()).kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn stop_fails_for_an_indexer_of_another_version_that_is_gone() {
+        let r = stop_connected(Err(Failure::OldIndexer), "unused", BUSY_WAIT, STOP_WAIT);
+        assert!(matches!(r, Err(StopError::OtherVersion(Some(_)))), "{r:?}");
+    }
+
+    /// A pipe server in this test process standing in for an indexer
+    /// of another version: answers the first request with `answer`,
+    /// then goes away.
+    fn other_version(answer: fn(&Request) -> Response) -> (String, JoinHandle<()>) {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            r"\\.\pipe\cari-henti-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        );
+        let sid = cari_win::current_user_sid().unwrap();
+        let server = PipeServer::bind(&name, &sid).unwrap();
+        let t = thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            let req: Request = read_frame(&mut conn, MAX_REQUEST).unwrap();
+            write_frame(&mut conn, &answer(&req), MAX_RESPONSE).unwrap();
+            let _ = read_frame::<_, Request>(&mut conn, MAX_REQUEST);
+        });
+        (name, t)
+    }
+
+    #[test]
+    fn stop_stops_an_indexer_of_another_version_without_hello() {
+        fn stops(req: &Request) -> Response {
+            match req {
+                Request::Shutdown => Response::Ok,
+                other => panic!("Shutdown first expected, got {other:?}"),
+            }
+        }
+        let (name, t) = other_version(stops);
+        let r = stop_connected(Err(Failure::OldIndexer), &name, BUSY_WAIT, STOP_WAIT);
+        assert!(matches!(r, Ok(true)), "{r:?}");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn stop_fails_when_an_older_indexer_refuses() {
+        fn refuses(_: &Request) -> Response {
+            Response::Error {
+                seq: 0,
+                message: "Hello expected first.".into(),
+            }
+        }
+        let (name, t) = other_version(refuses);
+        let r = stop_connected(Err(Failure::OldIndexer), &name, BUSY_WAIT, STOP_WAIT);
+        assert!(matches!(r, Err(StopError::OtherVersion(Some(_)))), "{r:?}");
+        t.join().unwrap();
+    }
+
+    fn busy_pipe_name() -> String {
+        static N: AtomicU32 = AtomicU32::new(0);
+        format!(
+            r"\\.\pipe\cari-henti-busy-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    #[test]
+    fn stop_waits_for_a_busy_indexer() {
+        let name = busy_pipe_name();
+        let sid = cari_win::current_user_sid().unwrap();
+        let server = PipeServer::bind(&name, &sid).unwrap();
+        // The one listening instance taken: busy until it is accepted.
+        let held = PipeClient::connect_unchecked(&name, Duration::from_secs(1)).unwrap();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(server.accept().unwrap());
+            let (mut conn, _) = server.accept().unwrap();
+            let _: Request = read_frame(&mut conn, MAX_REQUEST).unwrap();
+            write_frame(&mut conn, &hello(), MAX_RESPONSE).unwrap();
+            let _ = read_frame::<_, Request>(&mut conn, MAX_REQUEST);
+        });
+        let connected = connect_for_stop(&name, Duration::from_secs(10));
+        assert!(connected.is_ok(), "busy was taken for gone");
+        drop(connected);
+        drop(held);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn stop_fails_when_the_indexer_stays_busy() {
+        let name = busy_pipe_name();
+        let sid = cari_win::current_user_sid().unwrap();
+        let _server = PipeServer::bind(&name, &sid).unwrap();
+        let _held = PipeClient::connect_unchecked(&name, Duration::from_secs(1)).unwrap();
+        let connected = connect_for_stop(&name, Duration::from_millis(300));
+        assert!(
+            matches!(&connected, Err(Failure::Indexer(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "busy, not gone"
+        );
+        let r = stop_connected(connected, &name, BUSY_WAIT, STOP_WAIT);
+        assert!(matches!(r, Err(StopError::Busy(_))), "{r:?}");
+    }
+
+    #[test]
+    fn stop_reports_no_indexer_when_none_answers() {
+        let gone = Failure::Indexer(io::Error::from(io::ErrorKind::NotFound));
+        assert!(matches!(
+            stop_connected(Err(gone), "unused", BUSY_WAIT, STOP_WAIT),
+            Ok(false)
+        ));
+    }
+
+    #[test]
+    fn stop_running_indexer_without_one_is_false() {
+        // No server on this pipe: nothing runs.
+        let name = busy_pipe_name();
+        assert!(matches!(
+            stop_indexer_on(&name, Duration::from_millis(200), STOP_WAIT),
+            Ok(false)
+        ));
+    }
+
+    #[test]
+    fn stop_waits_long_enough_for_a_cancelled_reindex() {
+        assert!(STOP_WAIT >= Duration::from_secs(60));
     }
 }
