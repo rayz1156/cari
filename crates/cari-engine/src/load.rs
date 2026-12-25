@@ -78,6 +78,13 @@ pub struct LoadedVolume {
     /// The index file this index was read from, or saved to; `None` when
     /// neither (not saved, or the save failed).
     pub index_file: Option<PathBuf>,
+    /// Read from another folder's index file (`also_read`: the elevated
+    /// indexer's protected folder). It holds what that indexer read from
+    /// the `$MFT`, so it must never be saved to this folder, which the user
+    /// can write: only a walk that replaces it may be ([`Volume::borrowed`]).
+    ///
+    /// [`Volume::borrowed`]: crate::service::Volume::borrowed
+    pub borrowed: bool,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -709,6 +716,7 @@ fn load_fast_ctl(
             save_error,
             warnings: Vec::new(),
             index_file: Some(path.to_path_buf()),
+            borrowed: false,
         });
     }
     rescan(src, info, path, ctl)
@@ -790,6 +798,7 @@ fn rescan(
     let save_error = ctl.save(&ix, path);
     Ok(LoadedVolume {
         index_file: ctl.saved_to(path, &save_error),
+        borrowed: false,
         index: ix,
         mode: Mode::Fast,
         stale: false,
@@ -832,12 +841,13 @@ fn load_slow_ctl(
     ctl: Ctl,
 ) -> Result<LoadedVolume, LoadError> {
     let saved = saved_index(&info, path, ctl.also_read);
-    let stale = |(index, file), warnings| LoadedVolume {
+    let stale = |(index, file): (VolumeIndex, PathBuf), warnings| LoadedVolume {
         index,
         mode: Mode::Slow,
         stale: true,
         save_error: None,
         warnings,
+        borrowed: file.as_path() != path,
         index_file: Some(file),
     };
     if !force_rescan && let Some(found) = saved {
@@ -863,6 +873,7 @@ fn load_slow_ctl(
     let save_error = ctl.save(&ix, path);
     Ok(LoadedVolume {
         index_file: ctl.saved_to(path, &save_error),
+        borrowed: false,
         index: ix,
         mode: Mode::Slow,
         stale: false,
@@ -1577,6 +1588,7 @@ mod tests {
         assert!(v.stale);
         assert!(searchable(&v.index, 60) && !searchable(&v.index, 50));
         assert_eq!(v.index_file, Some(other.index()));
+        assert!(v.borrowed, "read from the other folder: never saved here");
 
         // Now the own file is the newer one.
         std::thread::sleep(Duration::from_millis(50));
@@ -1584,6 +1596,7 @@ mod tests {
         let v = slow_also_reading(&own.index(), &other.0, &no_walk).unwrap();
         assert!(searchable(&v.index, 50) && !searchable(&v.index, 60));
         assert_eq!(v.index_file, Some(own.index()));
+        assert!(!v.borrowed);
         // Reading never writes the other folder's file.
         assert!(persist::load(&other.index()).is_ok());
     }

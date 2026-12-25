@@ -118,6 +118,7 @@ fn mask_recompute_on_2m_entries() {
             save_error: None,
             warnings: Vec::new(),
             index_file: None,
+            borrowed: false,
         }],
         dir.clone(),
     );
@@ -174,6 +175,7 @@ fn mask_after_live_writes() {
             save_error: None,
             warnings: Vec::new(),
             index_file: None,
+            borrowed: false,
         }],
         dir.clone(),
     );

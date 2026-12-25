@@ -83,6 +83,10 @@ pub struct Volume {
     /// Changed since it was last saved. Writers set it under the write
     /// lock; the saver clears it under a read lock while it writes the file.
     pub dirty: AtomicBool,
+    /// Loaded from another folder's index file
+    /// ([`LoadedVolume::borrowed`]): never saved until a walk replaces the
+    /// index ([`Service::swap_index`]).
+    pub borrowed: bool,
 }
 
 /// Names index objects; see [`Volume::index_id`]. Process-wide, so no two
@@ -103,6 +107,7 @@ impl Volume {
             index_id: INDEX_IDS.fetch_add(1, Ordering::Relaxed),
             id,
             dirty: AtomicBool::new(false),
+            borrowed: false,
         }
     }
 
@@ -341,6 +346,7 @@ impl Service {
             self.ids.fetch_add(1, Ordering::Relaxed) + 1,
         );
         v.stale = l.stale;
+        v.borrowed = l.borrowed;
         v.warnings = warnings;
         v.generation = generation;
         Arc::new(RwLock::new(v))
@@ -408,6 +414,7 @@ impl Service {
             let live = read(&set[pos]).live;
             let mut v = Volume::new(l.index, l.mode, id);
             v.stale = l.stale;
+            v.borrowed = l.borrowed;
             v.live = live;
             v.warnings = warnings;
             v.generation = generation;
@@ -821,6 +828,7 @@ mod tests {
             save_error: None,
             warnings: Vec::new(),
             index_file: None,
+            borrowed: false,
         };
         Service::new(vec![lv], data.0.clone())
     }
@@ -1350,6 +1358,7 @@ mod tests {
             save_error: None,
             warnings: Vec::new(),
             index_file: None,
+            borrowed: false,
         };
         let data = Temp::new("random-masks-data");
         for seed in 1..=4u64 {

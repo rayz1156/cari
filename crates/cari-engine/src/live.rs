@@ -323,6 +323,11 @@ impl Saver {
         let _one_at_a_time = lock(&self.lock);
         let copy = {
             let v = read(vol);
+            // Another folder's index (the elevated indexer's): never
+            // copied here. It stays dirty, for the walk that replaces it.
+            if v.borrowed {
+                return false;
+            }
             // Under the read lock no writer runs, so the copy holds every
             // change the cleared mark stood for.
             if !v.dirty.swap(false, Ordering::Relaxed) {
@@ -1623,6 +1628,7 @@ mod tests {
             save_error: None,
             warnings: Vec::new(),
             index_file: None,
+            borrowed: false,
         }
     }
 
@@ -2190,6 +2196,25 @@ mod tests {
     }
 
     #[test]
+    fn a_borrowed_index_is_never_saved_until_a_walk_replaces_it() {
+        let data = Temp::new("save-borrowed");
+        let mut borrowed = fast_volume(&["a.txt"], usn(1, 1));
+        borrowed.borrowed = true;
+        let svc = Service::new(vec![borrowed], data.0.clone());
+        let saver = Saver::new(&data.0);
+        let vol = Arc::clone(&svc.volumes()[0]);
+        read(&vol).dirty.store(true, Ordering::Relaxed);
+        assert!(!saver.save_with(&vol, &|_, _| panic!("a borrowed index was written")));
+        assert!(!paths::index_path_in(&data.0, 0xFA57).exists());
+
+        // A walk replaces it: from then on it is this folder's own.
+        let id = read(&vol).id;
+        assert!(svc.swap_index(id, fast_volume(&["a.txt", "b.txt"], usn(1, 2))));
+        saver.save_dirty(&svc);
+        assert!(paths::index_path_in(&data.0, 0xFA57).exists());
+    }
+
+    #[test]
     fn failed_write_marks_the_volume_dirty_again() {
         let (svc, data) = one_volume("save-fail");
         let saver = Saver::new(&data.0);
@@ -2655,6 +2680,7 @@ mod tests {
                 save_error: None,
                 warnings: Vec::new(),
                 index_file: None,
+                borrowed: false,
             }],
             data.0.clone(),
         );
