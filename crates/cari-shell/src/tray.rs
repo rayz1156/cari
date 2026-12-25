@@ -21,11 +21,13 @@
 //! [`InstanceLock`], a mutex named in the session (`Local\`), tells the
 //! later one to wait for the window and signal it instead.
 
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -35,8 +37,12 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
     LPARAM, LRESULT, WIN32_ERROR, WPARAM,
 };
+use windows::Win32::Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
@@ -49,14 +55,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CREATESTRUCTW, ChangeWindowMessageFilterEx,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
+    DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, GetWindowThreadProcessId, HICON, IDI_APPLICATION, IsIconic, IsWindowVisible,
     LoadIconW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_HOTKEY, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, ShowWindowAsync, TPM_BOTTOMALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -227,6 +233,8 @@ struct Shared {
     /// The search window (0 until [`Tray::set_window`]).
     target: AtomicIsize,
     lang: AtomicU8,
+    /// The id the current hotkey is registered under (WM_HOTKEY's wParam).
+    hotkey_id: AtomicI32,
 }
 
 fn lang_code(lang: Lang) -> u8 {
@@ -278,6 +286,7 @@ impl Tray {
         let shared = Arc::new(Shared {
             target: AtomicIsize::new(0),
             lang: AtomicU8::new(lang_code(lang)),
+            hotkey_id: AtomicI32::new(HOTKEY_IDS[0]),
         });
         let (ready_tx, ready) = mpsc::channel();
         let (done_tx, done) = mpsc::channel();
@@ -286,8 +295,7 @@ impl Tray {
             wake,
             shared: Arc::clone(&shared),
             cookie,
-            hotkey: None,
-            hotkey_id: HOTKEY_IDS[0],
+            hotkey: Cell::new(None),
             icon: 0,
             own_icon: false,
             taskbar_created: 0,
@@ -366,10 +374,7 @@ impl Tray {
     /// The id the current hotkey is registered under.
     #[cfg(test)]
     fn hotkey_id(&self) -> usize {
-        let state = state_of(HWND(self.hwnd as *mut _));
-        // SAFETY: read only to tell the tests which id WM_HOTKEY carries;
-        // the window lives as long as `self`.
-        unsafe { state.as_ref() }.map_or(0, |s| s.hotkey_id as usize)
+        self.shared.hotkey_id.load(Ordering::SeqCst) as usize
     }
 }
 
@@ -396,15 +401,16 @@ impl Drop for Tray {
     }
 }
 
-/// The tray thread's side, behind the window's `GWLP_USERDATA`.
+/// The tray thread's side, behind the window's `GWLP_USERDATA`. Only
+/// ever borrowed shared (`&State`): handlers show menus and windows, which
+/// pump messages and so re-enter `tray_proc`; what changes is in cells.
 struct State {
     events: Sender<TrayEvent>,
     wake: Box<dyn Fn() + Send>,
     shared: Arc<Shared>,
     cookie: usize,
     /// The registered hotkey, if any.
-    hotkey: Option<(u32, u32)>,
-    hotkey_id: i32,
+    hotkey: Cell<Option<(u32, u32)>>,
     /// The tray icon (an `HICON`).
     icon: isize,
     /// `icon` is ours to destroy.
@@ -424,6 +430,16 @@ impl State {
         let t = self.shared.target.load(Ordering::SeqCst);
         (t != 0).then_some(HWND(t as *mut _))
     }
+
+    fn hotkey_id(&self) -> i32 {
+        self.shared.hotkey_id.load(Ordering::SeqCst)
+    }
+}
+
+thread_local! {
+    /// Set by WM_NCCREATE when the window takes the boxed [`State`]; from
+    /// then on WM_NCDESTROY frees it, even if CreateWindowExW then fails.
+    static STATE_TAKEN: Cell<bool> = const { Cell::new(false) };
 }
 
 type Ready = io::Result<(isize, Option<io::Error>)>;
@@ -440,7 +456,7 @@ fn run_tray(class: &str, hotkey: (u32, u32), state: State, ready: Sender<Ready>)
         None
     } else {
         // SAFETY: the window was just created on this thread.
-        match unsafe { state_of(hwnd).as_mut() } {
+        match unsafe { state_of(hwnd).as_ref() } {
             Some(s) => s.register(hwnd, hotkey).err(),
             None => Some(io::Error::other("no tray state")),
         }
@@ -488,6 +504,7 @@ fn create_window(class: &str, mut state: State) -> io::Result<HWND> {
     (state.icon, state.own_icon) = (icon.0 as isize, own);
     let taskbar_created = state.taskbar_created;
     let boxed = Box::into_raw(Box::new(state));
+    STATE_TAKEN.with(|t| t.set(false));
     // SAFETY: the class was registered above; `boxed` is handed to the
     // window in WM_NCCREATE and freed in WM_NCDESTROY.
     let created = unsafe {
@@ -509,8 +526,9 @@ fn create_window(class: &str, mut state: State) -> io::Result<HWND> {
     let hwnd = match created {
         Ok(h) => h,
         Err(e) => {
-            // SAFETY: the window never took it (no WM_NCCREATE).
-            if unsafe { GetWindowLongPtrW(HWND::default(), GWLP_USERDATA) } == 0 {
+            if !STATE_TAKEN.with(Cell::get) {
+                // SAFETY: the window never took it (no WM_NCCREATE), so
+                // nothing else frees it.
                 drop(unsafe { Box::from_raw(boxed) });
             }
             return Err(e.into());
@@ -602,11 +620,11 @@ fn taskbar_created() -> u32 {
 
 impl State {
     /// Registers `hk` under the other id, then lets the old one go.
-    fn register(&mut self, hwnd: HWND, hk: (u32, u32)) -> io::Result<()> {
-        if self.hotkey == Some(hk) {
+    fn register(&self, hwnd: HWND, hk: (u32, u32)) -> io::Result<()> {
+        if self.hotkey.get() == Some(hk) || (hk == (0, 0) && self.hotkey.get().is_none()) {
             return Ok(());
         }
-        let next = if self.hotkey_id == HOTKEY_IDS[0] {
+        let next = if self.hotkey_id() == HOTKEY_IDS[0] {
             HOTKEY_IDS[1]
         } else {
             HOTKEY_IDS[0]
@@ -617,16 +635,16 @@ impl State {
         }
         self.unregister(hwnd);
         if hk != (0, 0) {
-            self.hotkey = Some(hk);
-            self.hotkey_id = next;
+            self.hotkey.set(Some(hk));
+            self.shared.hotkey_id.store(next, Ordering::SeqCst);
         }
         Ok(())
     }
 
-    fn unregister(&mut self, hwnd: HWND) {
+    fn unregister(&self, hwnd: HWND) {
         if self.hotkey.take().is_some() {
             // SAFETY: our own registration, on the window's thread.
-            let _ = unsafe { UnregisterHotKey(Some(hwnd), self.hotkey_id) };
+            let _ = unsafe { UnregisterHotKey(Some(hwnd), self.hotkey_id()) };
         }
     }
 
@@ -653,14 +671,15 @@ impl State {
                 ToggleAction::Show => bring_to_front(target),
                 // SAFETY: as above.
                 ToggleAction::Hide => unsafe {
-                    let _ = ShowWindow(target, SW_HIDE);
+                    let _ = ShowWindowAsync(target, SW_HIDE);
                 },
             }
         }
         self.emit(TrayEvent::Toggle);
     }
 
-    /// The right-click menu at (x, y); the choice comes back as WM_COMMAND.
+    /// The right-click menu at (x, y). The choice is returned by the menu
+    /// itself, not sent as WM_COMMAND, so no other process can pick it.
     fn menu(&self, hwnd: HWND, x: i32, y: i32) {
         // SAFETY: a menu we create, show and destroy here.
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
@@ -677,14 +696,14 @@ impl State {
             let _ = unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(label.as_ptr())) };
         }
         // SAFETY: as above.
-        unsafe {
+        let chosen = unsafe {
             let _ = SetMenuDefaultItem(menu, MENU_SHOW as u32, 0);
             // The menu closes when the user clicks elsewhere only if its
             // owner is in front.
             let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenuEx(
+            let chosen = TrackPopupMenuEx(
                 menu,
-                (TPM_RIGHTBUTTON | TPM_BOTTOMALIGN).0,
+                (TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
                 x,
                 y,
                 hwnd,
@@ -692,6 +711,18 @@ impl State {
             );
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
+            chosen.0
+        };
+        self.on_menu(chosen as usize);
+    }
+
+    /// Acts on the menu item `id` (0: nothing was chosen).
+    fn on_menu(&self, id: usize) {
+        match id {
+            MENU_SHOW => self.show(TrayEvent::Show),
+            MENU_SETTINGS => self.show(TrayEvent::Settings),
+            MENU_EXIT => self.emit(TrayEvent::Exit),
+            _ => {}
         }
     }
 }
@@ -700,10 +731,11 @@ impl State {
 fn bring_to_front(hwnd: HWND) {
     // SAFETY: plain calls on a window handle; a stale one fails harmlessly.
     unsafe {
+        // Async: the window's thread may be busy (or waiting on us).
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
         }
         let _ = SetForegroundWindow(hwnd);
     }
@@ -717,6 +749,7 @@ extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
         }
+        STATE_TAKEN.with(|t| t.set(true));
         // SAFETY: default handling.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -737,12 +770,12 @@ extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
     }
     // SAFETY: set in WM_NCCREATE, freed only in WM_NCDESTROY, used only
     // on this (the window's) thread.
-    let Some(state) = (unsafe { state_of(hwnd).as_mut() }) else {
+    let Some(state) = (unsafe { state_of(hwnd).as_ref() }) else {
         // SAFETY: default handling.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     match msg {
-        WM_HOTKEY if wparam.0 == state.hotkey_id as usize && state.hotkey.is_some() => {
+        WM_HOTKEY if wparam.0 == state.hotkey_id() as usize && state.hotkey.get().is_some() => {
             state.toggle();
         }
         WM_CARI_SHOW => state.show(TrayEvent::Show),
@@ -754,12 +787,6 @@ extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let y = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                 state.menu(hwnd, x, y);
             }
-            _ => {}
-        },
-        WM_COMMAND => match wparam.0 & 0xFFFF {
-            MENU_SHOW => state.show(TrayEvent::Show),
-            MENU_SETTINGS => state.show(TrayEvent::Settings),
-            MENU_EXIT => state.emit(TrayEvent::Exit),
             _ => {}
         },
         WM_SET_HOTKEY => {
@@ -776,12 +803,20 @@ extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
             };
         }
         WM_TRAY_QUIT if wparam.0 == state.cookie => {
-            remove_icon(hwnd);
-            state.unregister(hwnd);
             // SAFETY: our own window, on its thread.
             let _ = unsafe { DestroyWindow(hwnd) };
         }
+        // Someone asks the window to close (taskkill without /F, a
+        // shutdown): Cari ends the way the menu's Exit ends it. The window
+        // stays until its owner drops the tray.
+        WM_CLOSE => {
+            state.emit(TrayEvent::Exit);
+            return LRESULT(0);
+        }
+        // However the window goes, the icon and the hotkey go with it.
         WM_DESTROY => {
+            remove_icon(hwnd);
+            state.unregister(hwnd);
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
         }
@@ -809,27 +844,133 @@ pub fn signal_existing_instance() -> bool {
 }
 
 /// [`signal_existing_instance`] for the tray window of class `class`.
+/// Only a window of this same program (the same exe) run by this same
+/// user counts; any other window of that class is skipped.
 pub fn signal_instance(class: &str) -> bool {
     let class = wide(class);
-    // SAFETY: `class` is NUL-terminated; no title.
-    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }) else {
+    let me = std::env::current_exe().ok();
+    let mut after: Option<HWND> = None;
+    loop {
+        // SAFETY: `class` is NUL-terminated; no title; `after` is a window
+        // this loop found (or none, to start).
+        let found = unsafe { FindWindowExW(None, after, PCWSTR(class.as_ptr()), PCWSTR::null()) };
+        let hwnd = match found {
+            Ok(h) if !h.is_invalid() => h,
+            _ => return false,
+        };
+        after = Some(hwnd);
+        let mut pid = 0u32;
+        // SAFETY: a plain query on the found window.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || !process_is_ours(pid, me.as_deref()) {
+            continue;
+        }
+        // SAFETY: plain calls on the found window. Allowing the foreground
+        // only works while this process may give it (it was just started
+        // by the user); otherwise the window may only flash.
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+            let _ = PostMessageW(Some(hwnd), WM_CARI_SHOW, WPARAM(0), LPARAM(0));
+        }
+        return true;
+    }
+}
+
+/// Whether process `pid` runs the exe `me` under this process's user.
+fn process_is_ours(pid: u32, me: Option<&Path>) -> bool {
+    let Some(me) = me else { return false };
+    let Ok(process) = OpenHandle::process(pid) else {
         return false;
     };
-    if hwnd.is_invalid() {
-        return false;
+    let same_exe = process_image(process.0).is_ok_and(|p| same_path(&p, me));
+    // SAFETY: the pseudo handle of this process needs no closing.
+    let mine = unsafe { GetCurrentProcess() };
+    same_exe
+        && matches!((token_user(process.0), token_user(mine)), (Ok(a), Ok(b)) if sid_equal(&a, &b))
+}
+
+/// A handle closed on drop.
+struct OpenHandle(HANDLE);
+
+impl OpenHandle {
+    fn process(pid: u32) -> io::Result<OpenHandle> {
+        // SAFETY: plain open with the least right that names the image.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
+        Ok(OpenHandle(h))
     }
-    let mut pid = 0u32;
-    // SAFETY: plain calls on the found window. Allowing the foreground
-    // only works while this process may give it (it was just started by
-    // the user); otherwise the window may only flash.
+}
+
+impl Drop for OpenHandle {
+    fn drop(&mut self) {
+        // SAFETY: our own handle, closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// The full path of the process's exe.
+fn process_image(process: HANDLE) -> io::Result<PathBuf> {
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` units; the handle allows the query.
     unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
-        }
-        let _ = PostMessageW(Some(hwnd), WM_CARI_SHOW, WPARAM(0), LPARAM(0));
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }?;
+    buf.truncate(len as usize);
+    Ok(PathBuf::from(String::from_utf16_lossy(&buf)))
+}
+
+/// Paths compared as Windows does: case does not matter, and `\\?\` or a
+/// different spelling of the same file is resolved where possible.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// The process token's user (a `TOKEN_USER` with its SID, in a buffer).
+fn token_user(process: HANDLE) -> io::Result<Vec<u64>> {
+    let mut token = HANDLE::default();
+    // SAFETY: `token` receives a handle we close below.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }?;
+    let token = OpenHandle(token);
+    let mut need = 0u32;
+    // SAFETY: asking the size first (fails with the size filled in).
+    let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut need) };
+    if need == 0 {
+        return Err(io::Error::other("no token user"));
     }
-    true
+    // u64s keep the TOKEN_USER aligned.
+    let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+    // SAFETY: `buf` holds `need` bytes.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            need,
+            &mut need,
+        )
+    }?;
+    Ok(buf)
+}
+
+fn sid_equal(a: &[u64], b: &[u64]) -> bool {
+    // SAFETY: both buffers hold a TOKEN_USER filled by GetTokenInformation,
+    // whose SID points into the same buffer.
+    unsafe {
+        let a = &*(a.as_ptr() as *const TOKEN_USER);
+        let b = &*(b.as_ptr() as *const TOKEN_USER);
+        EqualSid(a.User.Sid, b.User.Sid).is_ok()
+    }
 }
 
 /// Proof that this process is the session's Cari window; released on drop
@@ -1042,14 +1183,12 @@ mod tests {
         assert_eq!(rx.recv_timeout(WAIT), Ok(TrayEvent::Show));
         send(&tray, WM_TRAY_ICON, 0, NIN_KEYSELECT as isize);
         assert_eq!(rx.recv_timeout(WAIT), Ok(TrayEvent::Show));
-        for (id, want) in [
-            (MENU_SHOW, TrayEvent::Show),
-            (MENU_SETTINGS, TrayEvent::Settings),
-            (MENU_EXIT, TrayEvent::Exit),
-        ] {
+        // The menu's choice is not a WM_COMMAND: one sent by anyone else
+        // (any process can post it) does nothing.
+        for id in [MENU_SHOW, MENU_SETTINGS, MENU_EXIT] {
             send(&tray, WM_COMMAND, id, 0);
-            assert_eq!(rx.recv_timeout(WAIT), Ok(want));
         }
+        assert!(rx.try_recv().is_err(), "a WM_COMMAND is ignored");
         // Only the tray's owner may change the hotkey or end it.
         assert_ne!(send(&tray, WM_SET_HOTKEY, 0, 12345), 0);
         // SAFETY: posting to a live window.
@@ -1068,6 +1207,99 @@ mod tests {
         );
         assert_eq!(rx.recv_timeout(WAIT), Ok(TrayEvent::Show));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn menu_choices_become_events() {
+        let (tx, rx) = mpsc::channel();
+        let state = State {
+            events: tx,
+            wake: Box::new(|| {}),
+            shared: Arc::new(Shared {
+                target: AtomicIsize::new(0),
+                lang: AtomicU8::new(0),
+                hotkey_id: AtomicI32::new(HOTKEY_IDS[0]),
+            }),
+            cookie: 1,
+            hotkey: Cell::new(None),
+            icon: 0,
+            own_icon: false,
+            taskbar_created: 0,
+        };
+        for (id, want) in [
+            (MENU_SHOW, TrayEvent::Show),
+            (MENU_SETTINGS, TrayEvent::Settings),
+            (MENU_EXIT, TrayEvent::Exit),
+        ] {
+            state.on_menu(id);
+            assert_eq!(rx.try_recv(), Ok(want));
+        }
+        state.on_menu(0); // the menu was dismissed
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn closing_the_tray_window_asks_to_exit_and_destroying_it_cleans_up() {
+        let (tray, rx) = start("close", hk("Ctrl+Alt+Shift+F17"));
+        let hwnd = tray.hwnd();
+        assert!(icon_present(hwnd));
+        // SAFETY: posting to a live window.
+        unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .unwrap();
+        assert_eq!(rx.recv_timeout(WAIT), Ok(TrayEvent::Exit));
+        assert!(
+            icon_present(hwnd),
+            "WM_CLOSE alone leaves the window to its owner"
+        );
+        drop(tray);
+        assert!(!icon_present(hwnd), "the icon is gone");
+        // SAFETY: plain registration on this thread, undone below.
+        unsafe { RegisterHotKey(None, 79, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x80) }
+            .expect("the hotkey is free again");
+        unsafe { UnregisterHotKey(None, 79) }.unwrap();
+    }
+
+    #[test]
+    fn destroying_the_window_any_way_removes_the_icon_and_hotkey() {
+        let (tray, rx) = start("destroy", hk("Ctrl+Alt+Shift+F16"));
+        let hwnd = tray.hwnd();
+        assert!(icon_present(hwnd));
+        // The quit message only calls DestroyWindow; the clean-up is in
+        // WM_DESTROY, so it happens however the window is destroyed.
+        // SAFETY: posting to a live window.
+        unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_TRAY_QUIT,
+                WPARAM(tray.cookie),
+                LPARAM(0),
+            )
+        }
+        .unwrap();
+        // The thread ends, so the events channel closes.
+        assert_eq!(
+            rx.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(!icon_present(hwnd), "WM_DESTROY removed the icon");
+        // SAFETY: plain registration on this thread, undone below.
+        unsafe { RegisterHotKey(None, 80, MOD_CONTROL | MOD_ALT | MOD_SHIFT, 0x7F) }
+            .expect("WM_DESTROY let the hotkey go");
+        unsafe { UnregisterHotKey(None, 80) }.unwrap();
+        drop(tray);
+    }
+
+    #[test]
+    fn a_window_of_the_class_in_another_program_is_not_signalled() {
+        // Explorer's taskbar: another exe (and maybe no rights to look).
+        assert!(!signal_instance("Shell_TrayWnd"));
+        // This test program's own process passes the check.
+        let me = std::env::current_exe().unwrap();
+        assert!(process_is_ours(std::process::id(), Some(&me)));
+        assert!(!process_is_ours(
+            std::process::id(),
+            Some(Path::new(r"C:\Windows\explorer.exe"))
+        ));
     }
 
     #[test]
@@ -1144,6 +1376,19 @@ mod tests {
         fn visible(&self) -> bool {
             unsafe { IsWindowVisible(HWND(self.hwnd as *mut _)) }.as_bool()
         }
+
+        /// Waits for the window (shown or hidden asynchronously) to be
+        /// `want`.
+        fn becomes(&self, want: bool) -> bool {
+            let end = std::time::Instant::now() + WAIT;
+            while std::time::Instant::now() < end {
+                if self.visible() == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        }
     }
 
     impl Drop for Target {
@@ -1172,7 +1417,7 @@ mod tests {
         assert!(signal_instance(&class("target")));
         assert_eq!(rx.recv_timeout(WAIT), Ok(TrayEvent::Show));
         assert!(
-            target.visible(),
+            target.becomes(true),
             "Show shows the window from the tray thread"
         );
         unsafe {
@@ -1181,7 +1426,7 @@ mod tests {
         assert!(!target.visible());
         send(&tray, WM_HOTKEY, tray.hotkey_id(), 0);
         assert_eq!(rx.recv_timeout(WAIT), Ok(TrayEvent::Toggle));
-        assert!(target.visible(), "the hotkey shows a hidden window");
+        assert!(target.becomes(true), "the hotkey shows a hidden window");
         assert!(window_visible(target.hwnd));
     }
 

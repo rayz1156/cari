@@ -312,3 +312,56 @@ fn two_launches_at_once_leave_one_window() {
         "exactly one window: a {a_err:?}, b {b_err:?}"
     );
 }
+
+/// The tray windows of class `class` that belong to process `pid`.
+fn tray_windows_of(class: &str, pid: u32) -> Vec<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    let class: Vec<u16> = class.encode_utf16().chain([0]).collect();
+    let mut found = Vec::new();
+    let mut after = std::ptr::null_mut();
+    loop {
+        // SAFETY: `class` is NUL-terminated; `after` is a window this loop
+        // found (or none).
+        let hwnd = unsafe {
+            FindWindowExW(
+                std::ptr::null_mut(),
+                after,
+                class.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return found;
+        }
+        after = hwnd;
+        let mut owner = 0u32;
+        // SAFETY: a plain query on the found window.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner == pid {
+            found.push(hwnd as isize);
+        }
+    }
+}
+
+/// A WM_CLOSE from outside (a tool that closes windows, an installer) to
+/// the tray's hidden window: Cari ends cleanly, the way the menu's Exit
+/// ends it, instead of staying behind with no way to reach it. (`taskkill`
+/// without `/F` would do this for a visible window; it posts nothing to a
+/// window that is hidden, as Cari's are.)
+#[test]
+fn a_close_from_outside_ends_a_hidden_window_cleanly() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    let data = Temp::new("close-data");
+    let pipe = pipe_name("close");
+    let (mut window, lines, out) = staying_window(&pipe, &data);
+    wait_for_line(&lines, "cari-ui smoke: tray ready", Duration::from_secs(40));
+    // Only this test's own child: its tray window, by class and process.
+    let (class, _) = cari_ui::instance_names(Some(&pipe));
+    let trays = tray_windows_of(&class, window.0.id());
+    assert_eq!(trays.len(), 1, "one tray window for {class}");
+    // SAFETY: posting to a window of our child process.
+    let posted = unsafe { PostMessageW(trays[0] as _, WM_CLOSE, 0, 0) };
+    assert_ne!(posted, 0);
+    assert_eq!(exit_code(&mut window, Duration::from_secs(15)), Some(0));
+    assert_eq!(out.join().unwrap(), "");
+}

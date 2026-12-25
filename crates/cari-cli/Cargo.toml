@@ -21,3 +21,6 @@ cari-ipc = { path = "../cari-ipc" }
 cari-win = { path = "../cari-win" }
 rayon = "1"
 windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

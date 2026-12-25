@@ -220,7 +220,8 @@ fn become_the_window(class: &str, mutex: &str) -> Option<Option<cari_shell::Inst
     match cari_shell::claim_instance(mutex) {
         Ok(Some(lock)) => Some(Some(lock)),
         Ok(None) => {
-            // Started at the same moment as another: its window is coming.
+            // Started at the same moment as another: its window is coming,
+            // unless that process ends first (then the lock is free).
             let until = Instant::now() + OTHER_WINDOW_WAIT;
             while Instant::now() < until {
                 if cari_shell::signal_instance(class) {
@@ -229,6 +230,13 @@ fn become_the_window(class: &str, mutex: &str) -> Option<Option<cari_shell::Inst
                         "another Cari window opened meanwhile: showed it",
                     );
                     return None;
+                }
+                if let Ok(Some(lock)) = cari_shell::claim_instance(mutex) {
+                    log(
+                        Level::Info,
+                        "the other Cari let the window lock go: this is the window",
+                    );
+                    return Some(Some(lock));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -339,6 +347,15 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 tray_tx,
                 Box::new(move || ctx.request_repaint()),
             ) {
+                // A tray that cannot show the window would hide it for
+                // good: without its handle, go without the tray.
+                Ok(_) if hwnd == 0 => {
+                    log(
+                        Level::Error,
+                        "tray: the window has no handle; going without the tray",
+                    );
+                    None
+                }
                 Ok(t) => {
                     t.set_window(hwnd);
                     Some(t)
@@ -378,6 +395,7 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 hwnd,
                 registered,
                 exiting: false,
+                resync_at: None,
             };
             if let Some(n) = notice {
                 app.view.set_notice(n);
@@ -462,14 +480,41 @@ struct CariApp {
     registered: Option<(u32, u32)>,
     /// The window is closing for good.
     exiting: bool,
+    /// When to read back whether the hotkey showed or hid the window (the
+    /// tray does it asynchronously).
+    resync_at: Option<Instant>,
 }
+
+/// How long after the hotkey the window's state is read back.
+const RESYNC_AFTER: Duration = Duration::from_millis(100);
 
 impl eframe::App for CariApp {
     /// Runs even while the window is hidden: the tray's events and the
     /// close button are handled here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(ev) = self.tray_events.try_recv() {
-            self.on_tray(ev, ctx);
+        loop {
+            match self.tray_events.try_recv() {
+                Ok(ev) => self.on_tray(ev, ctx),
+                Err(mpsc::TryRecvError::Empty) => break,
+                // The tray's thread ended (its window was destroyed): no
+                // icon and no hotkey any more, so the window must not hide.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.tray.take().is_some() {
+                        log(Level::Warn, "the tray ended; going on without it");
+                        self.registered = None;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(at) = self.resync_at {
+            let now = Instant::now();
+            if now >= at {
+                self.resync_at = None;
+                self.follow_window(ctx, TrayEvent::Toggle);
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
         }
         let close = ctx.input(|i| i.viewport().close_requested());
         if close && !self.exiting && self.tray.is_some() {
@@ -530,15 +575,15 @@ impl CariApp {
             self.quit(ctx, true);
             return;
         }
-        // The tray thread already showed or hid the window; tell eframe,
-        // which keeps its own idea of it.
-        let visible = cari_shell::window_visible(self.hwnd);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
-        if visible {
-            self.view.focus_query();
-            if ev == TrayEvent::Settings && self.editing.is_none() {
-                self.editing = Some(SettingsDraft::from_settings(&self.settings));
+        // The tray thread showed or hid the window (asynchronously); tell
+        // eframe, which keeps its own idea of it. Show and Settings always
+        // show it; after the hotkey, look once the window has followed.
+        match ev {
+            TrayEvent::Toggle => {
+                self.resync_at = Some(Instant::now() + RESYNC_AFTER);
+                ctx.request_repaint_after(RESYNC_AFTER);
             }
+            _ => self.follow_window(ctx, ev),
         }
         ctx.request_repaint();
         // Shown while still hiding counts too: a launch at the same moment
@@ -549,6 +594,24 @@ impl CariApp {
             eprintln!("cari-ui smoke: shown");
             self.hide(ctx);
             self.quit(ctx, true);
+        }
+    }
+
+    /// Tells eframe whether the window is shown after the tray event
+    /// `ev` (Show and Settings always show it; after Toggle, the window
+    /// is asked). A shown window gets the cursor in the query, and the
+    /// settings view for Settings.
+    fn follow_window(&mut self, ctx: &egui::Context, ev: TrayEvent) {
+        let visible = match ev {
+            TrayEvent::Toggle => cari_shell::window_visible(self.hwnd),
+            _ => true,
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        if visible {
+            self.view.focus_query();
+            if ev == TrayEvent::Settings && self.editing.is_none() {
+                self.editing = Some(SettingsDraft::from_settings(&self.settings));
+            }
         }
     }
 
@@ -682,11 +745,8 @@ impl CariApp {
         if let Some(dir) = &self.data_dir
             && let Err(e) = new.save(dir)
         {
-            if let (Some(tray), Some(old)) = (&self.tray, before)
-                && self.registered != before
-                && tray.set_hotkey(old).is_ok()
-            {
-                self.registered = before;
+            if let Some(tray) = &self.tray {
+                self.registered = restore_hotkey(tray, before, self.registered);
             }
             if let Some(d) = &mut self.editing {
                 d.error = Some(
@@ -759,6 +819,25 @@ pub enum HotkeyRefused {
     Invalid(String),
     /// Windows refused it (another program has it).
     Taken(io::Error),
+}
+
+/// Puts back the hotkey registered `before` (none: no hotkey) after a
+/// change to `now` could not be saved; returns what is registered.
+pub fn restore_hotkey(
+    tray: &Tray,
+    before: Option<(u32, u32)>,
+    now: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if now == before {
+        return now;
+    }
+    match tray.set_hotkey(before.unwrap_or((0, 0))) {
+        Ok(()) => before,
+        Err(e) => {
+            log(Level::Warn, &format!("hotkey not restored: {e}"));
+            now
+        }
+    }
 }
 
 /// Registers the hotkey written `text` with the tray unless it is the
@@ -916,6 +995,49 @@ mod tests {
         assert!(other.set_hotkey(first.unwrap()).is_err());
         let text = hotkey_taken(Lang::Ms, "Ctrl+Alt+Shift+F19", &io::Error::other("x"));
         assert!(text.starts_with("Kekunci pantas Ctrl+Alt+Shift+F19 sudah digunakan"));
+    }
+
+    #[test]
+    fn a_launch_waiting_for_the_lock_takes_it_when_the_holder_ends() {
+        let id = std::process::id();
+        let (class, mutex) = (
+            format!("CariUiTest-nobody-{id}"),
+            format!(r"Local\CariUiTest-lock-{id}"),
+        );
+        let held = cari_shell::claim_instance(&mutex).unwrap().unwrap();
+        let waiter = std::thread::spawn(move || become_the_window(&class, &mutex));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiter.is_finished(), "it waits while the lock is held");
+        drop(held); // the holder ended without a window
+        let got = waiter.join().unwrap();
+        assert!(
+            matches!(got, Some(Some(_))),
+            "it became the window, holding the lock"
+        );
+    }
+
+    #[test]
+    fn a_hotkey_that_could_not_be_saved_is_rolled_back_even_to_none() {
+        let class = format!("CariUiTest-rollback-{}", std::process::id());
+        let (tx, _rx) = mpsc::channel();
+        let ours = Tray::start_as(&class, (0, 0), Lang::En, tx, Box::new(|| {})).unwrap();
+        let f15 = cari_shell::parse_hotkey("Ctrl+Alt+Shift+F15").unwrap();
+        let now = change_hotkey(&ours, None, "Ctrl+Alt+Shift+F15").unwrap();
+        assert_eq!(now, Some(f15));
+        // No hotkey before the change: rolling back lets F15 go.
+        assert_eq!(restore_hotkey(&ours, None, now), None);
+        let (tx, _rx2) = mpsc::channel();
+        let other = Tray::start_as(
+            &format!("{class}-other"),
+            (0, 0),
+            Lang::En,
+            tx,
+            Box::new(|| {}),
+        )
+        .unwrap();
+        assert!(other.set_hotkey(f15).is_ok(), "F15 was let go");
+        // Nothing changed: nothing to do.
+        assert_eq!(restore_hotkey(&ours, None, None), None);
     }
 
     #[test]
