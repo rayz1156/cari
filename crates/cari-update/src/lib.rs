@@ -1,8 +1,10 @@
 //! Cari's self-update: versions, GitHub release JSON and minisign
-//! verification bound to the offered version. Nothing here touches the
-//! network or the disk.
+//! verification bound to the offered version. Only [`swap`] writes to
+//! the disk, and nothing here touches the network.
 
 mod release;
+#[cfg(windows)]
+pub mod swap;
 mod verify;
 mod version;
 
@@ -44,4 +46,6 @@ pub enum UpdateError {
     Downgrade { offered: Version, have: Version },
     #[error("file error: {0}")]
     Io(String),
+    #[error("another update is in progress")]
+    Busy,
 }
