@@ -1,0 +1,240 @@
+//! The settings view (⚙): every field of [`Settings`], edited as a draft
+//! that is saved or dropped as a whole.
+
+use cari_core::i18n::{Lang, Msg, t};
+use cari_engine::settings::Settings;
+use eframe::egui;
+
+/// Checks a hotkey's text; `Err` holds why it is not valid. The tray task
+/// plugs in its parser; until then any non-empty text passes.
+pub type HotkeyCheck = fn(&str) -> Result<(), String>;
+
+/// The check used until the hotkey parser exists: not empty.
+pub fn hotkey_not_empty(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        Err("kosong / empty".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// The language choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LangChoice {
+    /// The Windows UI language.
+    Auto,
+    Ms,
+    En,
+}
+
+/// What the user did with the settings view this frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Still editing.
+    Editing,
+    /// Saved: these settings, checked.
+    Save(Settings),
+    Cancel,
+}
+
+/// The settings being edited.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsDraft {
+    pub lang: LangChoice,
+    pub hotkey: String,
+    pub start_with_windows: bool,
+    pub auto_update: bool,
+    /// One volume per line.
+    pub excluded_volumes: String,
+    /// One folder per line.
+    pub excluded_folders: String,
+    pub show_system: bool,
+    pub show_all: bool,
+    /// Why the last save was refused.
+    pub error: Option<String>,
+}
+
+impl SettingsDraft {
+    pub fn from_settings(s: &Settings) -> SettingsDraft {
+        SettingsDraft {
+            lang: match s.lang.as_deref() {
+                Some(l) if l.eq_ignore_ascii_case("ms") => LangChoice::Ms,
+                Some(l) if l.eq_ignore_ascii_case("en") => LangChoice::En,
+                _ => LangChoice::Auto,
+            },
+            hotkey: s.hotkey.clone(),
+            start_with_windows: s.start_with_windows,
+            auto_update: s.auto_update,
+            excluded_volumes: s.excluded_volumes.join("\n"),
+            excluded_folders: s.excluded_folders.join("\n"),
+            show_system: s.show_hidden_system,
+            show_all: s.show_all_files,
+            error: None,
+        }
+    }
+
+    /// The settings this draft describes, or why they are not valid.
+    pub fn to_settings(&self, lang: Lang, check: HotkeyCheck) -> Result<Settings, String> {
+        let hotkey = self.hotkey.trim();
+        check(hotkey).map_err(|e| t(lang, Msg::UiHotkeyInvalid).replace("{detail}", &e))?;
+        Ok(Settings {
+            lang: match self.lang {
+                LangChoice::Auto => None,
+                LangChoice::Ms => Some("ms".to_string()),
+                LangChoice::En => Some("en".to_string()),
+            },
+            hotkey: hotkey.to_string(),
+            start_with_windows: self.start_with_windows,
+            auto_update: self.auto_update,
+            excluded_volumes: lines(&self.excluded_volumes),
+            excluded_folders: lines(&self.excluded_folders),
+            show_hidden_system: self.show_system,
+            show_all_files: self.show_all,
+        })
+    }
+
+    /// Draws the view; `lang` is the window's language.
+    pub fn ui(&mut self, ui: &mut egui::Ui, lang: Lang, check: HotkeyCheck) -> Outcome {
+        let mut outcome = Outcome::Editing;
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading(t(lang, Msg::UiSettings));
+                ui.add_space(6.0);
+                egui::Grid::new("cari-settings")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(t(lang, Msg::UiSetLang));
+                        egui::ComboBox::from_id_salt("cari-lang")
+                            .selected_text(lang_label(lang, self.lang))
+                            .show_ui(ui, |ui| {
+                                for c in [LangChoice::Auto, LangChoice::Ms, LangChoice::En] {
+                                    ui.selectable_value(&mut self.lang, c, lang_label(lang, c));
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label(t(lang, Msg::UiSetHotkey));
+                        ui.text_edit_singleline(&mut self.hotkey);
+                        ui.end_row();
+
+                        ui.label(t(lang, Msg::UiSetExcludedVolumes));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.excluded_volumes).desired_rows(2),
+                        );
+                        ui.end_row();
+
+                        ui.label(t(lang, Msg::UiSetExcludedFolders));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.excluded_folders).desired_rows(3),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.show_system, t(lang, Msg::UiSetShowSystem));
+                ui.checkbox(&mut self.show_all, t(lang, Msg::UiSetShowAll));
+                ui.checkbox(
+                    &mut self.start_with_windows,
+                    t(lang, Msg::UiSetStartWithWindows),
+                );
+                ui.checkbox(&mut self.auto_update, t(lang, Msg::UiSetAutoUpdate));
+                if let Some(e) = &self.error {
+                    ui.add_space(6.0);
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(t(lang, Msg::UiSave)).clicked() {
+                        match self.to_settings(lang, check) {
+                            Ok(s) => outcome = Outcome::Save(s),
+                            Err(e) => self.error = Some(e),
+                        }
+                    }
+                    if ui.button(t(lang, Msg::UiCancel)).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        outcome = Outcome::Cancel;
+                    }
+                });
+            });
+        });
+        outcome
+    }
+}
+
+fn lang_label(lang: Lang, c: LangChoice) -> &'static str {
+    match c {
+        LangChoice::Auto => t(lang, Msg::UiSetLangAuto),
+        LangChoice::Ms => "Bahasa Melayu",
+        LangChoice::En => "English",
+    }
+}
+
+/// The non-blank lines of `text`, trimmed.
+fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_saves_the_settings_it_was_made_from() {
+        let s = Settings {
+            lang: Some("en".into()),
+            hotkey: "Ctrl+Shift+F".into(),
+            start_with_windows: true,
+            auto_update: false,
+            excluded_volumes: vec![r"D:\".into()],
+            excluded_folders: vec![r"C:\tmp".into(), r"C:\build".into()],
+            show_hidden_system: true,
+            show_all_files: true,
+        };
+        let d = SettingsDraft::from_settings(&s);
+        assert_eq!(d.lang, LangChoice::En);
+        assert_eq!(d.excluded_folders, "C:\\tmp\nC:\\build");
+        assert_eq!(d.to_settings(Lang::Ms, hotkey_not_empty), Ok(s));
+        let auto = SettingsDraft::from_settings(&Settings::default());
+        assert_eq!(auto.lang, LangChoice::Auto);
+        assert_eq!(
+            auto.to_settings(Lang::Ms, hotkey_not_empty),
+            Ok(Settings::default())
+        );
+    }
+
+    #[test]
+    fn lists_drop_blank_lines_and_spaces() {
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.excluded_folders = "  C:\\a  \n\n\tC:\\b\n   \n".into();
+        d.excluded_volumes = "E:\\\r\n".into();
+        let s = d.to_settings(Lang::En, hotkey_not_empty).unwrap();
+        assert_eq!(
+            s.excluded_folders,
+            vec![r"C:\a".to_string(), r"C:\b".to_string()]
+        );
+        assert_eq!(s.excluded_volumes, vec![r"E:\".to_string()]);
+    }
+
+    #[test]
+    fn an_invalid_hotkey_is_refused_with_its_reason() {
+        let mut d = SettingsDraft::from_settings(&Settings::default());
+        d.hotkey = "  ".into();
+        assert_eq!(
+            d.to_settings(Lang::Ms, hotkey_not_empty),
+            Err("Kekunci pantas tidak sah: kosong / empty".to_string())
+        );
+        fn strict(_: &str) -> Result<(), String> {
+            Err("no modifier".into())
+        }
+        d.hotkey = "F".into();
+        assert_eq!(
+            d.to_settings(Lang::En, strict),
+            Err("Invalid hotkey: no modifier".to_string())
+        );
+    }
+}

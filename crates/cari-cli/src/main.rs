@@ -102,12 +102,25 @@ fn main() -> std::process::ExitCode {
 /// from a terminal, the terminal keeps its console.
 #[cfg(windows)]
 fn ui(lang: cari_core::i18n::Lang) -> std::process::ExitCode {
+    // SAFETY: no thread has been started yet.
+    let dropped = unsafe { cari_cli::hooks::drop_test_hooks(cari_win::is_elevated()) };
     // Failing to detach only leaves a console window open.
-    let _ = console::detach_if_sole_process();
+    let detached = console::detach_if_sole_process().unwrap_or(false);
+    if !detached {
+        for name in dropped {
+            eprintln!("cari: {name} ignored (elevated) / {name} diabaikan (dinaikkan)");
+        }
+    }
     match cari_ui::run_ui(cari_ui::UiOptions { lang }) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("cari: {e}");
+            let text = format!("cari: {e}");
+            if detached {
+                // No console left to print to.
+                cari_ui::error_box(&text);
+            } else {
+                eprintln!("{text}");
+            }
             std::process::ExitCode::from(app::ERROR)
         }
     }

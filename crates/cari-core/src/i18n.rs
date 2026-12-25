@@ -78,6 +78,58 @@ pub enum Msg {
     UiStatus,
     /// The indexer kept dropping the search, so the window stopped asking.
     UiSearchInterrupted,
+    /// The search window's age of an entry changed under a minute ago.
+    UiAgoNow,
+    /// `{n}` minutes ago (search window).
+    UiAgoMinutes,
+    /// `{n}` hours ago (search window).
+    UiAgoHours,
+    /// One day ago (search window).
+    UiAgoDay,
+    /// `{n}` days ago (search window).
+    UiAgoDays,
+    UiColName,
+    UiColPath,
+    UiColSize,
+    UiColModified,
+    UiColCreated,
+    /// Header menu item that shows or hides the Created column.
+    UiShowCreated,
+    /// The slow-mode banner (spec §7.3).
+    UiSlowMode,
+    /// The banner's button that launches the elevated indexer.
+    UiRunAsAdmin,
+    /// The connection to the indexer was lost.
+    UiIndexerLost,
+    /// The index is being loaded or the indexer reached.
+    UiLoading,
+    /// `{roots}`' indexes may be missing recent changes.
+    UiStaleRoots,
+    /// The user refused UAC when launching the indexer from the banner.
+    UiLaunchRefused,
+    /// The launched indexer did not answer in time.
+    UiLaunchNoAnswer,
+    /// The indexer could not be launched: `{detail}`.
+    UiLaunchFailed,
+    /// A shell action failed: `{detail}`.
+    UiActionFailed,
+    UiSettings,
+    UiSetLang,
+    /// The language choice that follows Windows.
+    UiSetLangAuto,
+    UiSetHotkey,
+    UiSetStartWithWindows,
+    UiSetAutoUpdate,
+    UiSetExcludedVolumes,
+    UiSetExcludedFolders,
+    UiSetShowSystem,
+    UiSetShowAll,
+    UiSave,
+    UiCancel,
+    /// The settings could not be saved: `{detail}`.
+    UiSaveFailed,
+    /// The hotkey text is not valid: `{detail}`.
+    UiHotkeyInvalid,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -99,7 +151,9 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::ErrBadDate) => {
             "Invalid date at position {pos}: \"{detail}\" (examples: dm:2026-12 or dm:today)"
         }
-        (Lang::Ms, Msg::ErrUnknownField) => "Medan tidak dikenali pada kedudukan {pos}: \"{detail}\"",
+        (Lang::Ms, Msg::ErrUnknownField) => {
+            "Medan tidak dikenali pada kedudukan {pos}: \"{detail}\""
+        }
         (Lang::En, Msg::ErrUnknownField) => "Unknown field at position {pos}: \"{detail}\"",
         (Lang::Ms, Msg::ErrTooComplex) => "Pertanyaan terlalu kompleks",
         (Lang::En, Msg::ErrTooComplex) => "Query is too complex",
@@ -187,5 +241,101 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::Ms, Msg::UiSearchInterrupted) => "Carian terganggu, cuba lagi",
         (Lang::En, Msg::UiSearchInterrupted) => "Search interrupted, try again",
+        (Lang::Ms, Msg::UiAgoNow) => "baru sahaja",
+        (Lang::En, Msg::UiAgoNow) => "just now",
+        (Lang::Ms, Msg::UiAgoMinutes) => "{n} minit",
+        (Lang::En, Msg::UiAgoMinutes) => "{n} min",
+        (Lang::Ms, Msg::UiAgoHours) => "{n} jam",
+        (Lang::En, Msg::UiAgoHours) => "{n} h",
+        (Lang::Ms, Msg::UiAgoDay) => "1 hari",
+        (Lang::En, Msg::UiAgoDay) => "1 day",
+        (Lang::Ms, Msg::UiAgoDays) => "{n} hari",
+        (Lang::En, Msg::UiAgoDays) => "{n} days",
+        (Lang::Ms, Msg::UiColName) => "Nama",
+        (Lang::En, Msg::UiColName) => "Name",
+        (Lang::Ms, Msg::UiColPath) => "Laluan",
+        (Lang::En, Msg::UiColPath) => "Path",
+        (Lang::Ms, Msg::UiColSize) => "Saiz",
+        (Lang::En, Msg::UiColSize) => "Size",
+        (Lang::Ms, Msg::UiColModified) => "Diubah",
+        (Lang::En, Msg::UiColModified) => "Modified",
+        (Lang::Ms, Msg::UiColCreated) => "Dicipta",
+        (Lang::En, Msg::UiColCreated) => "Created",
+        (Lang::Ms, Msg::UiShowCreated) => "Tunjuk lajur Dicipta",
+        (Lang::En, Msg::UiShowCreated) => "Show the Created column",
+        (Lang::Ms, Msg::UiSlowMode) => {
+            "Mod perlahan: jalankan sebagai pentadbir untuk kelajuan penuh"
+        }
+        (Lang::En, Msg::UiSlowMode) => "Slow mode: run as administrator for full speed",
+        (Lang::Ms, Msg::UiRunAsAdmin) => "Jalankan sebagai pentadbir",
+        (Lang::En, Msg::UiRunAsAdmin) => "Run as administrator",
+        (Lang::Ms, Msg::UiIndexerLost) => "Pengindeks terputus; menyambung semula…",
+        (Lang::En, Msg::UiIndexerLost) => "Indexer disconnected; reconnecting…",
+        (Lang::Ms, Msg::UiLoading) => "Memuatkan indeks…",
+        (Lang::En, Msg::UiLoading) => "Loading the index…",
+        (Lang::Ms, Msg::UiStaleRoots) => "Indeks {roots} mungkin lapuk",
+        (Lang::En, Msg::UiStaleRoots) => "The index of {roots} may be stale",
+        (Lang::Ms, Msg::UiLaunchRefused) => {
+            "Kebenaran pentadbir ditolak; Cari kekal dalam mod perlahan"
+        }
+        (Lang::En, Msg::UiLaunchRefused) => {
+            "Administrator rights were refused; Cari stays in slow mode"
+        }
+        (Lang::Ms, Msg::UiLaunchNoAnswer) => {
+            "Pengindeks tidak menjawab; Cari kekal dalam mod perlahan"
+        }
+        (Lang::En, Msg::UiLaunchNoAnswer) => "The indexer did not answer; Cari stays in slow mode",
+        (Lang::Ms, Msg::UiLaunchFailed) => "Pengindeks tidak dapat dilancarkan: {detail}",
+        (Lang::En, Msg::UiLaunchFailed) => "The indexer could not be launched: {detail}",
+        (Lang::Ms, Msg::UiActionFailed) => "Tindakan gagal: {detail}",
+        (Lang::En, Msg::UiActionFailed) => "Action failed: {detail}",
+        (Lang::Ms, Msg::UiSettings) => "Tetapan",
+        (Lang::En, Msg::UiSettings) => "Settings",
+        (Lang::Ms, Msg::UiSetLang) => "Bahasa",
+        (Lang::En, Msg::UiSetLang) => "Language",
+        (Lang::Ms, Msg::UiSetLangAuto) => "Ikut Windows",
+        (Lang::En, Msg::UiSetLangAuto) => "Same as Windows",
+        (Lang::Ms, Msg::UiSetHotkey) => "Kekunci pantas",
+        (Lang::En, Msg::UiSetHotkey) => "Hotkey",
+        (Lang::Ms, Msg::UiSetStartWithWindows) => "Mula bersama Windows",
+        (Lang::En, Msg::UiSetStartWithWindows) => "Start with Windows",
+        (Lang::Ms, Msg::UiSetAutoUpdate) => "Kemas kini automatik",
+        (Lang::En, Msg::UiSetAutoUpdate) => "Automatic updates",
+        (Lang::Ms, Msg::UiSetExcludedVolumes) => "Volum dikecualikan (satu setiap baris)",
+        (Lang::En, Msg::UiSetExcludedVolumes) => "Excluded volumes (one per line)",
+        (Lang::Ms, Msg::UiSetExcludedFolders) => "Folder dikecualikan (satu setiap baris)",
+        (Lang::En, Msg::UiSetExcludedFolders) => "Excluded folders (one per line)",
+        (Lang::Ms, Msg::UiSetShowSystem) => "Papar fail tersembunyi/sistem",
+        (Lang::En, Msg::UiSetShowSystem) => "Show hidden/system files",
+        (Lang::Ms, Msg::UiSetShowAll) => "Papar semua fail (termasuk folder pengguna lain)",
+        (Lang::En, Msg::UiSetShowAll) => "Show all files (including other users' folders)",
+        (Lang::Ms, Msg::UiSave) => "Simpan",
+        (Lang::En, Msg::UiSave) => "Save",
+        (Lang::Ms, Msg::UiCancel) => "Batal",
+        (Lang::En, Msg::UiCancel) => "Cancel",
+        (Lang::Ms, Msg::UiSaveFailed) => "Tetapan tidak dapat disimpan: {detail}",
+        (Lang::En, Msg::UiSaveFailed) => "The settings could not be saved: {detail}",
+        (Lang::Ms, Msg::UiHotkeyInvalid) => "Kekunci pantas tidak sah: {detail}",
+        (Lang::En, Msg::UiHotkeyInvalid) => "Invalid hotkey: {detail}",
     }
+}
+
+/// The short name of `month` (1 = January) in `lang`: "Dis" / "Dec".
+/// Empty for a number outside 1..=12.
+pub fn month_short(lang: Lang, month: u32) -> &'static str {
+    const MS: [&str; 12] = [
+        "Jan", "Feb", "Mac", "Apr", "Mei", "Jun", "Jul", "Ogo", "Sep", "Okt", "Nov", "Dis",
+    ];
+    const EN: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let names = match lang {
+        Lang::Ms => &MS,
+        Lang::En => &EN,
+    };
+    month
+        .checked_sub(1)
+        .and_then(|i| names.get(i as usize))
+        .copied()
+        .unwrap_or("")
 }

@@ -457,6 +457,12 @@ impl UiState {
         self.cursor
     }
 
+    /// The rows on screen are the newest search's (its first page has
+    /// arrived, even if empty).
+    pub fn results_shown(&self) -> bool {
+        self.seq != 0 && self.rows_seq == self.seq
+    }
+
     /// Paths of the selected rows, in row order.
     pub fn selected_paths(&self) -> Vec<String> {
         self.selected

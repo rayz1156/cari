@@ -19,6 +19,8 @@ const CANDIDATES: &[&[&str]] = &[
 pub struct FontReport {
     pub loaded: Vec<String>,
     pub missing: Vec<String>,
+    /// Files found but not fonts (egui would panic on them).
+    pub rejected: Vec<String>,
 }
 
 /// Every candidate file name, in the order they are tried.
@@ -32,7 +34,8 @@ pub fn install_fonts(ctx: &egui::Context) -> FontReport {
 }
 
 /// Installs the fonts found in `dir`. Files that are missing or unreadable
-/// are listed in [`FontReport::missing`]; egui's built-in fonts cover them.
+/// are listed in [`FontReport::missing`], files that are not fonts in
+/// [`FontReport::rejected`]; egui's built-in fonts cover them.
 pub fn install_fonts_from(dir: &Path, ctx: &egui::Context) -> FontReport {
     let mut defs = FontDefinitions::default();
     let mut report = FontReport::default();
@@ -42,6 +45,10 @@ pub fn install_fonts_from(dir: &Path, ctx: &egui::Context) -> FontReport {
                 report.missing.push(name.to_string());
                 continue;
             };
+            if !looks_like_font(&bytes) {
+                report.rejected.push(name.to_string());
+                continue;
+            }
             defs.font_data
                 .insert(name.to_string(), FontData::from_owned(bytes).into());
             for family in [FontFamily::Proportional, FontFamily::Monospace] {
@@ -60,6 +67,14 @@ pub fn install_fonts_from(dir: &Path, ctx: &egui::Context) -> FontReport {
     }
     ctx.set_fonts(defs);
     report
+}
+
+/// Whether `bytes` start like a TrueType/OpenType font or collection.
+pub fn looks_like_font(bytes: &[u8]) -> bool {
+    matches!(
+        bytes.get(..4),
+        Some([0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf")
+    )
 }
 
 /// `%WINDIR%\Fonts`, or `C:\Windows\Fonts` when `WINDIR` is unset.
@@ -84,6 +99,58 @@ mod tests {
                 .any(|f| all.contains(f))
         );
         assert!(all.contains(&"seguiemj.ttf"));
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_font_is_skipped_and_text_still_draws() {
+        let dir = std::env::temp_dir().join(format!("cari-ui-junkfont-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("segoeui.ttf"), b"this is not a font at all").unwrap();
+        std::fs::write(dir.join("msyh.ttc"), b"").unwrap();
+        let ctx = egui::Context::default();
+        let report = install_fonts_from(&dir, &ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            report.rejected,
+            vec!["segoeui.ttf".to_string(), "msyh.ttc".to_string()]
+        );
+        assert!(report.loaded.is_empty());
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("Cari ✓ 中文");
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn font_magic_numbers() {
+        assert!(looks_like_font(&[0, 1, 0, 0, 9]));
+        assert!(looks_like_font(b"OTTO...."));
+        assert!(looks_like_font(b"true...."));
+        assert!(looks_like_font(b"ttcf...."));
+        assert!(!looks_like_font(b""));
+        assert!(!looks_like_font(b"OTT"));
+        assert!(!looks_like_font(b"<html>"));
+    }
+
+    /// Prints how long the real Windows fonts take to load and lay out
+    /// the first frame (the hotkey target is 200 ms).
+    #[test]
+    #[ignore = "measures the real Windows fonts"]
+    fn real_fonts_load_time() {
+        let t0 = std::time::Instant::now();
+        let ctx = egui::Context::default();
+        let report = install_fonts(&ctx);
+        let read = t0.elapsed();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("Cari laporan 中文 ✓");
+        })
+        .drop_without_applying_deltas();
+        eprintln!(
+            "fonts {:?}: read {read:?}, first frame {:?}",
+            report.loaded,
+            t0.elapsed()
+        );
     }
 
     #[test]

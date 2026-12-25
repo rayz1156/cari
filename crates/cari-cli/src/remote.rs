@@ -2,12 +2,11 @@
 //! loading every volume here.
 //!
 //! The command line never starts an indexer (that would mean UAC, spec
-//! §7.11-3); it only looks for one, for [`CONNECT_TIMEOUT`]. Each answer
-//! must arrive within [`REPLY_TIMEOUT`]: an indexer that hangs has its
-//! connection shut ([`PipeConn::shutdown`]), and the caller loads the
-//! volumes itself, as it does when no indexer runs. The `Hello` gets
-//! only [`HELLO_TIMEOUT`]: an indexer still loading its volumes is not
-//! worth waiting for when the command line can load them itself.
+//! §7.11-3); it only looks for one, for [`CONNECT_TIMEOUT`]. The handshake
+//! and the answer timeouts ([`HELLO_TIMEOUT`], [`REPLY_TIMEOUT`]) are
+//! [`cari_ipc::client`]'s, shared with the search window: an indexer that
+//! hangs has its connection shut, and the caller loads the volumes itself,
+//! as it does when no indexer runs.
 //!
 //! Results are paged by `next_offset` (positions the client may not see
 //! are skipped, so the number of rows says nothing about where a page
@@ -18,25 +17,14 @@
 //! between the two snapshots.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::Duration;
 
+pub use cari_ipc::client::{CONNECT_TIMEOUT, HELLO_TIMEOUT, REPLY_TIMEOUT};
+use cari_ipc::client::{HandshakeError, Session};
 use cari_ipc::pipe::{PipeClient, PipeConn, indexer_pipe_name};
-use cari_ipc::proto::{
-    HitRow, MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, SearchReq, VolumeStatus,
-    read_frame, write_frame,
-};
+use cari_ipc::proto::{HitRow, Request, Response, SearchReq, VolumeStatus};
 
-/// How long to look for a running indexer.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
-/// Longest wait for the answer to `Hello`, which the indexer sends once
-/// its volumes are loaded.
-pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// Longest wait for one answer after the `Hello`: a search over millions
-/// of entries can take seconds.
-pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most rows asked for at once (the indexer may send fewer).
 pub const PAGE: usize = 10_000;
 /// Times a search is started again after an empty `Error`.
@@ -80,10 +68,7 @@ pub struct Searched {
 
 /// A connection to the indexer, past the `Hello`.
 pub struct Remote {
-    conn: PipeConn,
-    watchdog: Watchdog,
-    reply_timeout: Duration,
-    elevated: bool,
+    session: Session,
     seq: u64,
 }
 
@@ -107,35 +92,17 @@ impl Remote {
         hello_timeout: Duration,
         reply_timeout: Duration,
     ) -> Result<Remote, Failure> {
-        let closer = conn.try_clone()?;
-        let mut remote = Remote {
-            conn,
-            watchdog: Watchdog::start(closer)?,
-            reply_timeout,
-            elevated: false,
-            seq: 0,
-        };
-        let hello = Request::Hello {
-            version: PROTO_VERSION,
-        };
-        match remote.ask_within(&hello, hello_timeout) {
-            Ok(Response::Hello {
-                version, elevated, ..
-            }) if version == PROTO_VERSION => {
-                remote.elevated = elevated;
-                Ok(remote)
-            }
-            Ok(_) => Err(Failure::OldIndexer),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(Failure::OldIndexer),
-            Err(e) => Err(Failure::Indexer(e)),
+        match Session::handshake(conn, hello_timeout, reply_timeout) {
+            Ok(session) => Ok(Remote { session, seq: 0 }),
+            Err(HandshakeError::OldIndexer) => Err(Failure::OldIndexer),
+            Err(HandshakeError::NoAnswer(e)) => Err(Failure::Indexer(e)),
         }
     }
 
     /// Whether the indexer runs elevated (fast mode).
     pub fn elevated(&self) -> bool {
-        self.elevated
+        self.session.elevated()
     }
-
     /// Runs `req` (its `seq` and `page` are set here) and hands each row,
     /// in order, to `row`, until the end of the results or until `row`
     /// returns `false`. `limit` (0: all) only sizes the pages: `row` says
@@ -235,21 +202,7 @@ impl Remote {
 
     /// Sends `req` and reads its answer, within the reply timeout.
     fn ask(&mut self, req: &Request) -> io::Result<Response> {
-        self.ask_within(req, self.reply_timeout)
-    }
-
-    /// Sends `req` and reads its answer, within `timeout`.
-    fn ask_within(&mut self, req: &Request, timeout: Duration) -> io::Result<Response> {
-        self.watchdog.arm(timeout);
-        let r = write_frame(&mut self.conn, req, MAX_REQUEST)
-            .and_then(|()| read_frame(&mut self.conn, MAX_RESPONSE));
-        if self.watchdog.disarm() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the indexer did not answer in time",
-            ));
-        }
-        r
+        self.session.ask(req)
     }
 }
 
@@ -265,111 +218,16 @@ fn unexpected(resp: &Response) -> io::Error {
     )
 }
 
-/// Shuts the connection when an answer takes longer than the timeout.
-struct Watchdog {
-    shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
-}
-
-struct Shared {
-    state: Mutex<State>,
-    cv: Condvar,
-    /// The connection was shut for taking too long.
-    fired: AtomicBool,
-}
-
-#[derive(Default)]
-struct State {
-    deadline: Option<Instant>,
-    quit: bool,
-}
-
-impl Watchdog {
-    fn start(closer: PipeConn) -> io::Result<Watchdog> {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
-            cv: Condvar::new(),
-            fired: AtomicBool::new(false),
-        });
-        let thread = {
-            let shared = Arc::clone(&shared);
-            thread::Builder::new()
-                .name("cari-reply-watch".into())
-                .spawn(move || watch(&shared, &closer))?
-        };
-        Ok(Watchdog {
-            shared,
-            thread: Some(thread),
-        })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Starts the clock: the answer must come within `timeout`.
-    fn arm(&self, timeout: Duration) {
-        self.lock().deadline = Some(Instant::now() + timeout);
-        self.shared.cv.notify_all();
-    }
-
-    /// Stops the clock; `true` if time ran out (the connection is shut).
-    fn disarm(&self) -> bool {
-        self.lock().deadline = None;
-        self.shared.fired.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.lock().quit = true;
-        self.shared.cv.notify_all();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-/// The watchdog thread. `State::deadline` holds when time runs out.
-fn watch(shared: &Shared, closer: &PipeConn) {
-    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-    loop {
-        if state.quit {
-            return;
-        }
-        state = match state.deadline {
-            None => shared
-                .cv
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner),
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    shared.fired.store(true, Ordering::SeqCst);
-                    closer.shutdown();
-                    state.deadline = None;
-                    state
-                } else {
-                    shared
-                        .cv
-                        .wait_timeout(state, left)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
-            }
-        };
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::Instant;
 
     use cari_ipc::pipe::PipeServer;
-    use cari_ipc::proto::{Lang, SortKey};
+    use cari_ipc::proto::{
+        Lang, MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, SortKey, read_frame, write_frame,
+    };
 
     use super::*;
     use crate::output::{Offer, Printed};
