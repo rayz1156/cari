@@ -1,5 +1,6 @@
-//! `cari.exe`: with no arguments, the search window; with a subcommand,
-//! search every volume, show the index status, or rebuild it.
+//! `cari.exe`: with no arguments, the search window; with `--indexer`, the
+//! indexer (see `indexer.rs`); with a subcommand, search every volume, show
+//! the index status, or rebuild it.
 //!
 //! Exit codes: 0 = results (or the command succeeded), 1 = no results,
 //! 2 = error. A volume that fails to load is reported on stderr but is not an
@@ -67,10 +68,16 @@ enum Sort {
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    let lang = cari_win::ui_lang();
-    if std::env::args_os().len() == 1 {
-        return ui(lang);
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next()) {
+        (None, _) => return ui(cari_win::ui_lang()),
+        (Some(a), None) if a == "--indexer" => {
+            let code = cari_cli::indexer::run_indexer();
+            return std::process::ExitCode::from(u8::try_from(code).unwrap_or(app::ERROR));
+        }
+        _ => {}
     }
+    let lang = cari_win::ui_lang();
     let cli = Cli::parse();
     let code = match cli.command {
         Command::Cari(args) => app::search(lang, &args),

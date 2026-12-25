@@ -30,6 +30,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 use cari_core::VolumeIndex;
 use cari_core::model::{FsKind, Meta, RawEntry, UsnState, VolumeInfo};
@@ -174,9 +175,54 @@ pub fn load_volume(
 /// reports an error, never the real volumes. It is not a user setting.
 pub const ROOTS_ENV: &str = "CARI_ROOTS";
 
+/// Volumes and folders the user left out of the index (`settings.toml`),
+/// for the whole process. Set by the indexer from its settings; nothing is
+/// excluded until then.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Exclusions {
+    /// Roots as volumes are indexed under (`D:\`); case and a missing
+    /// trailing backslash are ignored.
+    pub volumes: Vec<String>,
+    /// Folders left out of walks, with everything below them (whole
+    /// components, ignoring case).
+    pub folders: Vec<PathBuf>,
+}
+
+static EXCLUSIONS: RwLock<Exclusions> = RwLock::new(Exclusions {
+    volumes: Vec::new(),
+    folders: Vec::new(),
+});
+
+/// Replaces the exclusions used by later loads, walks and volume polls.
+pub fn set_exclusions(e: Exclusions) {
+    *EXCLUSIONS.write().unwrap_or_else(PoisonError::into_inner) = e;
+}
+
+/// The excluded folders, for a walk.
+pub fn excluded_folders() -> Vec<PathBuf> {
+    EXCLUSIONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .folders
+        .clone()
+}
+
+/// Whether the volume indexed under `root` is excluded.
+pub fn is_volume_excluded(root: &str) -> bool {
+    let key = |r: &str| r.trim().trim_end_matches('\\').to_lowercase();
+    let root = key(root);
+    EXCLUSIONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .volumes
+        .iter()
+        .any(|v| key(v) == root)
+}
+
 /// Loads every mounted volume in parallel, or the folders in
-/// [`ROOTS_ENV`] when it is set. A volume that fails is reported with its
-/// root and does not stop the others.
+/// [`ROOTS_ENV`] when it is set, less the excluded ones
+/// ([`set_exclusions`]). A volume that fails is reported with its root and
+/// does not stop the others.
 pub fn load_all(force_rescan: bool) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
     let dir = match paths::data_dir() {
         Ok(dir) => dir,
@@ -263,15 +309,20 @@ fn mounted(root: &str) -> Option<VolumeDesc> {
 
 /// The roots volumes are indexed under: those of the mounted volumes, or
 /// the folders in [`ROOTS_ENV`] when it is set (never the real volumes
-/// then).
+/// then), less the excluded ones ([`set_exclusions`]).
 pub fn mounted_roots() -> io::Result<Vec<String>> {
     if let Some(env) = std::env::var_os(ROOTS_ENV) {
         return roots_from(&env)
             .iter()
             .map(|r| folder_desc(r).map(|d| volume_root(&d)))
+            .filter(|r| !r.as_ref().is_ok_and(|r| is_volume_excluded(r)))
             .collect();
     }
-    Ok(list_volumes()?.iter().map(volume_root).collect())
+    Ok(list_volumes()?
+        .iter()
+        .map(volume_root)
+        .filter(|r| !is_volume_excluded(r))
+        .collect())
 }
 
 /// What to pass to `NtfsVolume::open` for the volume indexed under `root`:
@@ -316,6 +367,7 @@ fn load_each(
 ) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
     let results: Vec<(String, Result<LoadedVolume, LoadError>)> = volumes
         .par_iter()
+        .filter(|d| !is_volume_excluded(&volume_root(d)))
         .map(|d| {
             let r = load_volume_in(d, data_dir, elevated, force_rescan);
             (volume_root(d), r)
@@ -445,7 +497,7 @@ fn load_volume_with_ctl(
 /// listed (the walk then returns the root alone, as it does for an empty
 /// volume).
 fn walk_root(root: &Path, cancel: &AtomicBool) -> io::Result<Vec<RawEntry>> {
-    let entries = cari_fallback::walk_cancellable(root, &[], cancel);
+    let entries = cari_fallback::walk_cancellable(root, &excluded_folders(), cancel);
     if entries.len() > 1 {
         return Ok(entries);
     }

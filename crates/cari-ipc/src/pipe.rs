@@ -69,6 +69,31 @@ pub fn pipe_name(sid: &str) -> String {
     format!(r"\\.\pipe\cari-{sid}")
 }
 
+/// Test-only override of the indexer's pipe name, so tests never meet a
+/// real indexer. It is not a user setting. A value without the
+/// `\\.\pipe\` prefix gets it.
+pub const PIPE_ENV: &str = "CARI_PIPE";
+
+/// The pipe the indexer of user `sid` listens on and clients connect to:
+/// [`PIPE_ENV`] when it is set and not blank, else [`pipe_name`].
+pub fn indexer_pipe_name(sid: &str) -> String {
+    pipe_name_from(std::env::var(PIPE_ENV).ok(), sid)
+}
+
+fn pipe_name_from(env: Option<String>, sid: &str) -> String {
+    const PREFIX: &str = r"\\.\pipe\";
+    match env.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v)
+            if v.get(..PREFIX.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX)) =>
+        {
+            v.to_string()
+        }
+        Some(v) => format!("{PREFIX}{v}"),
+        None => pipe_name(sid),
+    }
+}
+
 /// The server end: owns the pipe name for as long as it lives.
 ///
 /// Exactly one instance is listening at any time (created by `bind`,
@@ -729,6 +754,26 @@ mod tests {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         pipe_name(&format!("unit-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn pipe_env_overrides_the_name() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(pipe_name_from(None, sid), pipe_name(sid));
+        assert_eq!(pipe_name_from(Some("  ".into()), sid), pipe_name(sid));
+        assert_eq!(
+            pipe_name_from(Some(r"\\.\pipe\cari-test-1".into()), sid),
+            r"\\.\pipe\cari-test-1"
+        );
+        assert_eq!(
+            pipe_name_from(Some(r"\\.\PIPE\x".into()), sid),
+            r"\\.\PIPE\x"
+        );
+        assert_eq!(
+            pipe_name_from(Some("cari-test-2".into()), sid),
+            r"\\.\pipe\cari-test-2"
+        );
+        assert_eq!(pipe_name_from(Some("ラ".into()), sid), r"\\.\pipe\ラ");
     }
 
     #[test]

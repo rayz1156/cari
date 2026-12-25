@@ -88,7 +88,9 @@ use cari_ntfs::volume::NtfsVolume;
 pub use cari_win::device::DeviceEvent;
 use rayon::prelude::*;
 
-use crate::load::{LoadError, LoadedVolume, Mode, load_root_with, mounted_roots, ntfs_open_root};
+use crate::load::{
+    LoadError, LoadedVolume, Mode, excluded_folders, load_root_with, mounted_roots, ntfs_open_root,
+};
 use crate::paths;
 use crate::refresh::refresh_dir_with;
 use crate::service::{Service, Volume};
@@ -1394,7 +1396,9 @@ fn still_at(ix: &VolumeIndex, slot: u32, path: &str) -> bool {
 /// symlink (their targets are elsewhere).
 fn walk_dir(path: &Path, cancel: &AtomicBool) -> Vec<RawEntry> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if !m.file_type().is_symlink() => cari_fallback::walk_cancellable(path, &[], cancel),
+        Ok(m) if !m.file_type().is_symlink() => {
+            cari_fallback::walk_cancellable(path, &excluded_folders(), cancel)
+        }
         _ => Vec::new(),
     }
 }
