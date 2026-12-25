@@ -1,0 +1,37 @@
+{
+  "url": "https://api.github.com/repos/cari-test/cari/releases/1",
+  "html_url": "https://github.com/cari-test/cari/releases/tag/v1.2.0",
+  "id": 1,
+  "tag_name": "v1.2.0",
+  "target_commitish": "main",
+  "name": "Cari 1.2.0",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "published_at": "2026-12-01T00:00:00Z",
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/cari-test/cari/releases/assets/11",
+      "id": 11,
+      "name": "cari.exe",
+      "label": "",
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 4096,
+      "download_count": 0,
+      "browser_download_url": "https://github.com/cari-test/cari/releases/download/v1.2.0/cari.exe"
+    },
+    {
+      "url": "https://api.github.com/repos/cari-test/cari/releases/assets/12",
+      "id": 12,
+      "name": "cari.exe.minisig",
+      "label": "",
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 298,
+      "download_count": 0,
+      "browser_download_url": "https://github.com/cari-test/cari/releases/download/v1.2.0/cari.exe.minisig"
+    }
+  ],
+  "body": "Test release."
+}

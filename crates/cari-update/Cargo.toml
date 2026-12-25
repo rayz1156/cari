@@ -1,0 +1,15 @@
+[package]
+name = "cari-update"
+version.workspace = true
+license.workspace = true
+edition = "2024"
+
+[features]
+# A fake fetcher and the signed test fixtures, for other crates' tests.
+testing = []
+
+[dependencies]
+minisign-verify = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

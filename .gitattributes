@@ -1,0 +1,3 @@
+# Signed fixtures and public keys are byte-exact: no end-of-line conversion.
+crates/cari-update/tests/data/** -text
+keys/*.pub -text
