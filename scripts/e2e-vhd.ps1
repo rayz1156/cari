@@ -21,14 +21,16 @@
     without a BOM.
 
 .PARAMETER Exe
-    Path to cari.exe. Default: target\release\cari.exe in the repository.
+    Path to cari.exe. Default: target\debug\cari.exe in the repository.
+    A debug build is needed: an elevated release build ignores
+    CARI_DATA_DIR (and the other test hooks).
 
 .EXAMPLE
-    cargo build --release
-    .\scripts\e2e-vhd.ps1 -Exe target\release\cari.exe
+    cargo build
+    .\scripts\e2e-vhd.ps1 -Exe target\debug\cari.exe
 #>
 param(
-    [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\cari.exe')
+    [string]$Exe = (Join-Path $PSScriptRoot '..\target\debug\cari.exe')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -231,7 +233,8 @@ try {
     $serial = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($script:Letter):'").VolumeSerialNumber
     if (-not $serial) { $setupFailed = $true; throw 'volume serial unknown' }
     New-Item -ItemType Directory -Path $dataDir | Out-Null
-    $script:IndexFile = Join-Path $dataDir ('index-' + $serial.ToUpper().PadLeft(8, '0') + '.bin')
+    # Elevated, cari keeps its index files in the protected indexer folder.
+    $script:IndexFile = Join-Path (Join-Path $dataDir 'indexer') ('index-' + $serial.ToUpper().PadLeft(8, '0') + '.bin')
 
     # Environment for cari: fresh data folder, English messages, real volumes.
     $env:CARI_DATA_DIR = $dataDir

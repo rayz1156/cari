@@ -77,6 +77,10 @@ fn main() -> std::process::ExitCode {
         }
         _ => {}
     }
+    // SAFETY: no thread has been started yet.
+    for name in unsafe { cari_cli::hooks::drop_test_hooks(cari_win::is_elevated()) } {
+        eprintln!("cari: {name} ignored (elevated) / {name} diabaikan (dinaikkan)");
+    }
     let lang = cari_win::ui_lang();
     let cli = Cli::parse();
     let code = match cli.command {
@@ -142,7 +146,7 @@ mod app {
     use cari_core::privacy::hidden_subtrees;
     use cari_core::query;
     use cari_core::search::{SearchOptions, SortKey, search as run_search};
-    use cari_engine::load::{LoadedVolume, load_all};
+    use cari_engine::load::{LoadedVolume, load_all_at};
     use cari_engine::paths;
     use fixedbitset::FixedBitSet;
     use rayon::prelude::*;
@@ -272,10 +276,35 @@ mod app {
     fn load(lang: Lang, rescan: bool) -> Option<Vec<LoadedVolume>> {
         // The settings' exclusions apply here too. An unusable settings
         // file means the defaults; the indexer logs why.
-        if let Ok(dir) = paths::data_dir() {
-            let _ = cari_engine::load::apply_settings(&dir);
-        }
-        let (volumes, errors) = load_all(rescan);
+        let dir = match paths::data_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                err_line(&format!("cari: {e}"));
+                return None;
+            }
+        };
+        let _ = cari_engine::load::apply_settings(&dir);
+        // Elevated, the index files are the protected ones the elevated
+        // indexer uses; the folder is held while they are written.
+        let protected = if cari_win::is_elevated() {
+            let sid = cari_win::current_user_sid().unwrap_or_default();
+            match cari_cli::hooks::protected_dir(&dir, &sid) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    err_line(&format!(
+                        "cari: {}",
+                        cari_cli::hooks::protected_dir_problem(&dir, &e)
+                    ));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let index_dir = protected.as_ref().map_or(dir.as_path(), |p| p.path());
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let (volumes, errors) = load_all_at(index_dir, rescan, &never, true);
+        drop(protected);
         for line in output::load_problems(lang, &volumes, &errors) {
             err_line(&line);
         }

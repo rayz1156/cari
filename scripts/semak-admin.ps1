@@ -31,12 +31,15 @@ function Step($name, [scriptblock]$body) {
 }
 
 $exe = Join-Path $repo 'target\release\cari.exe'
+# The VHD test sets CARI_DATA_DIR, which an elevated release build ignores.
+$debugExe = Join-Path $repo 'target\debug\cari.exe'
 
 Step 'build release'       { cargo build --release 2>&1 | Out-Host }
+Step 'build debug'         { cargo build 2>&1 | Out-Host }
 Step 'live cari-ntfs'      { cargo test -p cari-ntfs --release --test live -- --ignored --nocapture --test-threads=1 2>&1 | Out-Host }
 Step 'live cari-engine (1)' { cargo test -p cari-engine --release -- --ignored --nocapture 2>&1 | Out-Host }
 Step 'live cari-engine (2)' { cargo test -p cari-engine --release -- --ignored --nocapture 2>&1 | Out-Host }
-Step 'e2e VHD'             { & (Join-Path $repo 'scripts\e2e-vhd.ps1') -Exe $exe 2>&1 | Out-Host }
+Step 'e2e VHD'             { & (Join-Path $repo 'scripts\e2e-vhd.ps1') -Exe $debugExe 2>&1 | Out-Host }
 Step 'indeks-semula'       { & $exe indeks-semula 2>&1 | Out-Host }
 Step 'status'              { & $exe status 2>&1 | Out-Host }
 Step 'cari ext:docx lnpt'  { & $exe cari 'ext:docx lnpt' --limit 20 2>&1 | Out-Host }

@@ -2,18 +2,19 @@
 //! `\\.\pipe\cari-<user SID>`, keeps every volume loaded and live, and
 //! answers the UI and the command line.
 //!
-//! **Files.** The indexer's own files live in `<data>\indexer`: its log
-//! (`cari.log`, rotated) always, and its index files when elevated. The
-//! elevated indexer creates that folder protected (only SYSTEM and
+//! **Files.** Elevated, the indexer keeps its log (`cari.log`, rotated) and
+//! its index files in `<data>\indexer`. The elevated indexer (and the
+//! elevated command line, which shares these index files) creates that folder protected (only SYSTEM and
 //! Administrators may change it, the user may read; see
 //! [`cari_win::secure_dir`]) and holds it open for its whole run, so a
 //! junction or link the user plants cannot steer its writes. Not elevated,
-//! the index files stay in the data folder, shared with the command line.
+//! the index files stay in the data folder, shared with the command line,
+//! and the log is `cari-indexer-user.log` there.
 //! The settings are always read from the data folder.
 //!
-//! **Start.** The data folder, the log and the settings come first; then
-//! the pipe is bound, so a second indexer finds it taken and exits with 0
-//! before loading anything. Only then are the volumes loaded (less the
+//! **Start.** The pipe is bound first, so a second indexer finds it taken
+//! and exits with 0 before touching any file. Then the protected folder
+//! (elevated), the log and the settings. Only then are the volumes loaded (less the
 //! excluded ones) and the live threads started. A client that connects
 //! while the volumes load waits for its first answer.
 //!
@@ -26,9 +27,11 @@
 //! it stop (its answer is then an empty `Error`), so fast typing never
 //! queues up work. The client's SID comes from the pipe (the token of the
 //! process on the other end), never from a message. A connection idle for
-//! [`IDLE`] is closed. When a connection ends (also by a panic), its search
-//! is cancelled and its kept results are dropped ([`Service::close`]). A
-//! frame that does not decode ends that connection only.
+//! [`IDLE`] is closed. So is one whose client stops reading: a response
+//! that cannot be written within [`WRITE_TIMEOUT`] ends it. When a
+//! connection ends (also by a panic), its search is cancelled and its kept
+//! results are dropped ([`Service::close`]). A frame that does not decode
+//! ends that connection only.
 //!
 //! **Requests.** `Reindex` reads the settings again and reloads every
 //! volume from scratch in the background (answering `Ok` at once); the old
@@ -38,7 +41,8 @@
 //! cancels a running reindex, stops the live threads (which saves every
 //! changed index) and exits with 0, or with [`EXIT_FATAL`] when an index
 //! could not be saved. Logoff, shutdown, console close and Ctrl+C do the
-//! same.
+//! same, except that they do not wait for a running reindex: the live
+//! volumes are saved first, within the seconds Windows allows.
 //!
 //! **Exclusions** (settings): excluded volumes are not loaded, excluded
 //! folders are left out of walks and of live refreshes, and every client's
@@ -51,25 +55,28 @@
 //! so nobody can point a privileged process at other files or a pipe of
 //! their choosing.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cari_engine::live::{Live, LiveConfig};
-use cari_engine::load::{self, LoadError, LoadedVolume, ROOTS_ENV};
+use cari_engine::load::{self, LoadError, LoadedVolume};
 use cari_engine::log::{LOG_FILE, Level, init_log, log};
-use cari_engine::paths::{self, DATA_DIR_ENV, INDEXER_DIR};
+use cari_engine::paths;
 use cari_engine::privacy::PrivacyMasks;
 use cari_engine::service::{ConnId, Service};
 use cari_ipc::pipe::{PIPE_ENV, PipeConn, PipeServer, PipeWaker, indexer_pipe_name};
 use cari_ipc::proto::{
     MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
 };
-use cari_win::secure_dir::{ProtectedDir, on_console_event, open_protected_dir};
+use cari_win::secure_dir::{ProtectedDir, on_console_event};
+
+use crate::hooks;
 
 /// Exit code of a normal stop, or of an indexer that found another one
 /// already running.
@@ -85,32 +92,27 @@ pub const QUEUE: usize = 8;
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 /// Debug builds only: replaces [`IDLE`], in milliseconds, for tests.
 pub const IDLE_ENV: &str = "CARI_TEST_IDLE_MS";
+/// Log of an indexer that is not elevated, in the data folder (the
+/// protected folder is for the elevated one).
+pub const USER_LOG_FILE: &str = "cari-indexer-user.log";
+/// A response that cannot be written for this long (the client stopped
+/// reading) ends the connection.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Debug builds only: replaces [`WRITE_TIMEOUT`], in milliseconds, for
+/// tests.
+pub const WRITE_TIMEOUT_ENV: &str = "CARI_TEST_WRITE_TIMEOUT_MS";
 
 /// Pause after an `accept` error, so a lasting one does not spin.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// How long a logoff, shutdown or console close waits for the save.
 const CONSOLE_WAIT: Duration = Duration::from_secs(4);
 
-/// Whether the test hooks (pipe name, data folder, roots) may be used: not
-/// by an elevated release build.
-fn test_hooks_allowed(elevated: bool, debug_build: bool) -> bool {
-    !elevated || debug_build
-}
-
 /// Runs the indexer until a client asks it to stop. Returns the exit code.
 pub fn run_indexer() -> i32 {
     let elevated = cari_win::is_elevated();
-    let mut ignored = Vec::new();
-    if !test_hooks_allowed(elevated, cfg!(debug_assertions)) {
-        for name in [PIPE_ENV, DATA_DIR_ENV, ROOTS_ENV] {
-            if std::env::var_os(name).is_some() {
-                // SAFETY: nothing else runs yet: this is the first thing the
-                // indexer does, before any thread is started.
-                unsafe { std::env::remove_var(name) };
-                ignored.push(name);
-            }
-        }
-    }
+    // SAFETY: nothing else runs yet: this is the first thing the indexer
+    // does, before any thread is started.
+    let ignored = unsafe { hooks::drop_test_hooks(elevated) };
     let dir = match paths::data_dir() {
         Ok(dir) => dir,
         Err(e) => return fatal_unlogged(&format!("data folder: {e}")),
@@ -119,44 +121,50 @@ pub fn run_indexer() -> i32 {
         Ok(sid) => sid,
         Err(e) => return fatal_unlogged(&format!("current user unknown: {e}")),
     };
-    let own = dir.join(INDEXER_DIR);
+    // The pipe first: a second indexer stops here, touching no file.
+    let name = indexer_pipe_name(&sid);
+    let server = match PipeServer::bind(&name, &sid) {
+        Ok(server) => server,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !elevated {
+                init_log(&dir.join(USER_LOG_FILE), "indexer");
+                log(Level::Info, &format!("already running on {name}; exiting"));
+            }
+            return EXIT_OK;
+        }
+        Err(e) => return fatal_unlogged(&format!("cannot create the pipe {name}: {e}")),
+    };
     // Held until the end of this function.
     let protected: Option<ProtectedDir> = if elevated {
-        match open_protected_dir(&own, &sid) {
+        match hooks::protected_dir(&dir, &sid) {
             Ok(p) => Some(p),
             // Its own folder cannot be trusted, so the log cannot go there.
-            Err(e) => return fatal_unlogged(&format!("{}: {e}", own.display())),
+            Err(e) => return fatal_unlogged(&hooks::protected_dir_problem(&dir, &e)),
         }
     } else {
         None
     };
-    let index_dir = if elevated { own.clone() } else { dir.clone() };
-    init_log(&own.join(LOG_FILE), "indexer");
+    let (index_dir, log_file) = match &protected {
+        Some(p) => (p.path().to_path_buf(), p.path().join(LOG_FILE)),
+        None => (dir.clone(), dir.join(USER_LOG_FILE)),
+    };
+    init_log(&log_file, "indexer");
     for name in ignored {
         log(
             Level::Warn,
             &format!("{name} ignored: test hooks are off in an elevated release build"),
         );
     }
-    let code = run(&dir, &index_dir, &sid, elevated);
+    let code = run(&dir, &index_dir, server, &name, elevated);
     drop(protected);
     code
 }
 
-fn run(dir: &Path, index_dir: &Path, sid: &str, elevated: bool) -> i32 {
+fn run(dir: &Path, index_dir: &Path, server: PipeServer, name: &str, elevated: bool) -> i32 {
     let (_, warning) = load::apply_settings(dir);
     if let Some(w) = warning {
         log(Level::Warn, &w);
     }
-    let name = indexer_pipe_name(sid);
-    let server = match PipeServer::bind(&name, sid) {
-        Ok(server) => server,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            log(Level::Info, &format!("already running on {name}; exiting"));
-            return EXIT_OK;
-        }
-        Err(e) => return fatal(&format!("cannot create the pipe {name}: {e}")),
-    };
     log(
         Level::Info,
         &format!(
@@ -172,8 +180,9 @@ fn run(dir: &Path, index_dir: &Path, sid: &str, elevated: bool) -> i32 {
     );
 
     let stop = Arc::new(AtomicBool::new(false));
+    let by_console = Arc::new(AtomicBool::new(false));
     let done = Arc::new(Done::default());
-    watch_console(&stop, &server.waker(), &done);
+    watch_console(&stop, &by_console, &server.waker(), &done);
 
     let volumes = load_volumes(index_dir, false, &AtomicBool::new(false), true);
     let svc = Service::with_privacy(volumes, index_dir.to_path_buf(), PrivacyMasks::default());
@@ -188,8 +197,20 @@ fn run(dir: &Path, index_dir: &Path, sid: &str, elevated: bool) -> i32 {
         connections: AtomicUsize::new(0),
         reindex: Mutex::new(None),
         reindex_cancel: Arc::new(AtomicBool::new(false)),
-        idle: idle_limit(),
+        idle: test_limit(IDLE_ENV, IDLE),
+        write_timeout: test_limit(WRITE_TIMEOUT_ENV, WRITE_TIMEOUT),
+        writes: Mutex::new(HashMap::new()),
+        epoch: Instant::now(),
     });
+    let watchdog = {
+        let ctx = Arc::clone(&ctx);
+        thread::Builder::new()
+            .name("cari-write-watch".into())
+            .spawn(move || watch_writes(&ctx))
+    };
+    if let Err(e) = &watchdog {
+        log(Level::Warn, &format!("write watchdog: {e}"));
+    }
     serve(&server, &ctx);
 
     // A reindex is cancelled first, so the live saver is the only writer
@@ -200,10 +221,21 @@ fn run(dir: &Path, index_dir: &Path, sid: &str, elevated: bool) -> i32 {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
-    if let Some(h) = running {
-        let _ = h.join();
+    match running {
+        // Logoff or shutdown leaves seconds: the live volumes are saved
+        // first, not after a reindex that may not stop (an MFT read).
+        Some(_) if by_console.load(Ordering::SeqCst) => {
+            log(Level::Info, "console stop: not waiting for the reindex");
+        }
+        Some(h) => {
+            let _ = h.join();
+        }
+        None => {}
     }
     live.stop();
+    if let Ok(h) = watchdog {
+        let _ = h.join();
+    }
     drop(server);
     let unsaved = ctx
         .svc
@@ -230,28 +262,20 @@ fn run(dir: &Path, index_dir: &Path, sid: &str, elevated: bool) -> i32 {
     code
 }
 
-fn fatal(msg: &str) -> i32 {
-    log(Level::Error, msg);
-    eprintln!("cari --indexer: {msg}");
-    EXIT_FATAL
-}
-
 /// A setup error before the log exists (or where it cannot be trusted).
 fn fatal_unlogged(msg: &str) -> i32 {
     eprintln!("cari --indexer: {msg}");
     EXIT_FATAL
 }
 
-/// [`IDLE`], or in a debug build the value of [`IDLE_ENV`].
-fn idle_limit() -> Duration {
+/// `default`, or in a debug build the milliseconds in `env` when set.
+fn test_limit(env: &str, default: Duration) -> Duration {
     if cfg!(debug_assertions)
-        && let Some(ms) = std::env::var(IDLE_ENV)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        && let Some(ms) = std::env::var(env).ok().and_then(|v| v.parse::<u64>().ok())
     {
         return Duration::from_millis(ms);
     }
-    IDLE
+    default
 }
 
 /// Set once the indexer has stopped and saved.
@@ -278,6 +302,7 @@ impl Done {
 
 struct Console {
     stop: Arc<AtomicBool>,
+    by_console: Arc<AtomicBool>,
     waker: PipeWaker,
     done: Arc<Done>,
 }
@@ -287,9 +312,15 @@ static CONSOLE: OnceLock<Console> = OnceLock::new();
 /// Stops the indexer (saving) on logoff, shutdown, console close and
 /// Ctrl+C. Windows ends the process once the handler returns, so it waits
 /// for the save, up to [`CONSOLE_WAIT`].
-fn watch_console(stop: &Arc<AtomicBool>, waker: &PipeWaker, done: &Arc<Done>) {
+fn watch_console(
+    stop: &Arc<AtomicBool>,
+    by_console: &Arc<AtomicBool>,
+    waker: &PipeWaker,
+    done: &Arc<Done>,
+) {
     let console = Console {
         stop: Arc::clone(stop),
+        by_console: Arc::clone(by_console),
         waker: waker.clone(),
         done: Arc::clone(done),
     };
@@ -299,6 +330,7 @@ fn watch_console(stop: &Arc<AtomicBool>, waker: &PipeWaker, done: &Arc<Done>) {
     fn on_event(kind: u32) {
         if let Some(c) = CONSOLE.get() {
             log(Level::Info, &format!("console event {kind}: stopping"));
+            c.by_console.store(true, Ordering::SeqCst);
             c.stop.store(true, Ordering::SeqCst);
             c.waker.wake();
             c.done.wait(CONSOLE_WAIT);
@@ -363,6 +395,11 @@ struct Ctx {
     /// Set at shutdown: a running reindex gives up.
     reindex_cancel: Arc<AtomicBool>,
     idle: Duration,
+    write_timeout: Duration,
+    /// Each connection's write in progress, watched by [`watch_writes`].
+    writes: Mutex<HashMap<u64, Arc<WriteWatch>>>,
+    /// Zero point of [`WriteWatch::since_ms`].
+    epoch: Instant,
 }
 
 impl Ctx {
@@ -446,8 +483,71 @@ impl Drop for ConnGuard<'_> {
         if let Some(c) = &self.closer {
             c.shutdown();
         }
+        self.ctx
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id.0);
         self.ctx.svc.close(self.id);
         self.ctx.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A connection's write in progress, so a client that stops reading cannot
+/// keep its place: [`watch_writes`] shuts a write that takes longer than
+/// [`WRITE_TIMEOUT`].
+struct WriteWatch {
+    /// When the write began, in ms after [`Ctx::epoch`] (at least 1); 0
+    /// when not writing.
+    since_ms: AtomicU64,
+    closer: Mutex<PipeConn>,
+}
+
+fn ms_since(epoch: Instant) -> u64 {
+    u64::try_from(epoch.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Writes one response, watched.
+fn send(ctx: &Ctx, watch: &WriteWatch, conn: &mut PipeConn, resp: &Response) -> io::Result<()> {
+    watch.since_ms.store(ms_since(ctx.epoch), Ordering::SeqCst);
+    let r = write_frame(conn, resp, MAX_RESPONSE);
+    watch.since_ms.store(0, Ordering::SeqCst);
+    r
+}
+
+/// Until the indexer stops: shuts every connection whose write has taken
+/// longer than the write timeout (the blocked write then fails and the
+/// connection ends).
+fn watch_writes(ctx: &Ctx) {
+    let tick = (ctx.write_timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
+    let limit = u64::try_from(ctx.write_timeout.as_millis()).unwrap_or(u64::MAX);
+    while !ctx.stopping() {
+        thread::sleep(tick);
+        let now = ms_since(ctx.epoch);
+        let stuck: Vec<(u64, Arc<WriteWatch>)> = ctx
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, w)| {
+                let since = w.since_ms.load(Ordering::SeqCst);
+                since != 0 && now.saturating_sub(since) > limit
+            })
+            .map(|(id, w)| (*id, Arc::clone(w)))
+            .collect();
+        for (id, w) in stuck {
+            log(
+                Level::Warn,
+                &format!("connection {id}: write timed out; closed"),
+            );
+            w.closer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shutdown();
+            w.since_ms.store(0, Ordering::SeqCst);
+        }
     }
 }
 
@@ -476,14 +576,22 @@ fn connection(ctx: &Ctx, mut conn: PipeConn, client_sid: &str, id: ConnId) {
         current: Arc::clone(&current),
         closer: None,
     };
-    let (reader, closer) = match (conn.try_clone(), conn.try_clone()) {
-        (Ok(r), Ok(c)) => (r, c),
-        (Err(e), _) | (_, Err(e)) => {
+    let (reader, closer, watched) = match (conn.try_clone(), conn.try_clone(), conn.try_clone()) {
+        (Ok(r), Ok(c), Ok(w)) => (r, c, w),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             log(Level::Warn, &format!("connection {}: {e}", id.0));
             return;
         }
     };
     guard.closer = Some(closer);
+    let watch = Arc::new(WriteWatch {
+        since_ms: AtomicU64::new(0),
+        closer: Mutex::new(watched),
+    });
+    ctx.writes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id.0, Arc::clone(&watch));
     let (tx, rx) = mpsc::sync_channel::<(Request, Arc<AtomicBool>)>(QUEUE);
     let reading = {
         let current = Arc::clone(&current);
@@ -519,13 +627,13 @@ fn connection(ctx: &Ctx, mut conn: PipeConn, client_sid: &str, id: ConnId) {
                     Level::Warn,
                     &format!("connection {}: no matching Hello; closed", id.0),
                 );
-                let _ = write_frame(&mut conn, &refusal, MAX_RESPONSE);
+                let _ = send(ctx, &watch, &mut conn, &refusal);
                 break;
             }
         }
         let stop_after = matches!(req, Request::Shutdown);
         let resp = answer(ctx, client_sid, id, req, &cancel);
-        if let Err(e) = write_frame(&mut conn, &resp, MAX_RESPONSE) {
+        if let Err(e) = send(ctx, &watch, &mut conn, &resp) {
             if e.kind() == io::ErrorKind::InvalidInput {
                 log(Level::Error, &format!("connection {}: {e}", id.0));
             }
@@ -642,14 +750,6 @@ fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_hooks_are_off_only_in_an_elevated_release_build() {
-        assert!(test_hooks_allowed(false, false));
-        assert!(test_hooks_allowed(false, true));
-        assert!(test_hooks_allowed(true, true));
-        assert!(!test_hooks_allowed(true, false));
-    }
 
     #[test]
     fn first_request_must_be_a_matching_hello() {

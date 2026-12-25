@@ -136,6 +136,7 @@ pub struct FileIdentity {
 #[cfg(windows)]
 pub struct ProtectedDir {
     path: PathBuf,
+    _parent: std::os::windows::io::OwnedHandle,
     _handle: std::os::windows::io::OwnedHandle,
 }
 
@@ -157,9 +158,11 @@ impl ProtectedDir {
 #[cfg(windows)]
 pub fn open_protected_dir(path: &Path, user_sid: &str) -> io::Result<ProtectedDir> {
     let path = std::path::absolute(path)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other(format!("{} has no parent", path.display())))?;
+    // Held while the folder is made: it cannot be swapped for a junction.
+    let parent_handle = hold_creating(parent)?;
     match sys::create_dir(&path, &protected_dir_sddl(user_sid)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -169,14 +172,17 @@ pub fn open_protected_dir(path: &Path, user_sid: &str) -> io::Result<ProtectedDi
     if sddl_is_protected(&sys::owner_and_dacl(&handle)?, user_sid) {
         return Ok(ProtectedDir {
             path,
+            _parent: parent_handle,
             _handle: handle,
         });
     }
-    // Made by someone else. The handle pins the folder while it is emptied;
-    // the folder itself is deleted through the handle.
+    // Made by someone else. Emptied while held, then deleted through a
+    // handle of its own (checked again), which needs the hold let go.
     clear(&path)?;
-    sys::delete_on_close(&handle)?;
     drop(handle);
+    let doomed = checked(&path, sys::open_for_delete(&path)?)?;
+    sys::delete_on_close(&doomed)?;
+    drop(doomed);
     // An entry that appears in between makes this fail: no retry.
     sys::create_dir(&path, &protected_dir_sddl(user_sid))?;
     let handle = open_checked(&path)?;
@@ -188,15 +194,64 @@ pub fn open_protected_dir(path: &Path, user_sid: &str) -> io::Result<ProtectedDi
     }
     Ok(ProtectedDir {
         path,
+        _parent: parent_handle,
         _handle: handle,
     })
+}
+
+/// Holds the folder `dir`, making the missing part of its path first.
+/// The nearest folder that exists must be no reparse point and reach its
+/// own path; each missing folder is then made inside a held, checked
+/// parent and checked in turn, so no folder is ever made through a
+/// junction or link.
+#[cfg(windows)]
+fn hold_creating(dir: &Path) -> io::Result<std::os::windows::io::OwnedHandle> {
+    let mut missing = Vec::new();
+    let mut base = dir.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&base) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = base
+                    .file_name()
+                    .ok_or_else(|| io::Error::other(format!("{}: no folder", dir.display())))?
+                    .to_os_string();
+                missing.push(name);
+                if !base.pop() {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut held = open_checked(&base)?;
+    for name in missing.into_iter().rev() {
+        base.push(name);
+        match std::fs::create_dir(&base) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        // The parent is let go only once the child is held.
+        held = open_checked(&base)?;
+    }
+    Ok(held)
 }
 
 /// Opens `path` without following a reparse point and checks it is a
 /// plain folder at that very path.
 #[cfg(windows)]
 fn open_checked(path: &Path) -> io::Result<std::os::windows::io::OwnedHandle> {
-    let handle = sys::open_dir(path)?;
+    checked(path, sys::open_dir(path)?)
+}
+
+/// Checks that `handle`, opened on `path` without following a reparse
+/// point, is a plain folder at that very path.
+#[cfg(windows)]
+fn checked(
+    path: &Path,
+    handle: std::os::windows::io::OwnedHandle,
+) -> io::Result<std::os::windows::io::OwnedHandle> {
     let attrs = sys::attributes(&handle)?;
     if attrs & sys::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::other(format!(
@@ -292,10 +347,10 @@ mod sys {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-        GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL,
-        SYNCHRONIZE, SetFileInformationByHandle,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
@@ -374,11 +429,26 @@ mod sys {
     }
 
     /// Opens a folder (or a reparse point itself) to hold it: others may
-    /// read and write inside, but not rename or delete it.
+    /// read and write inside, and hold it too, but nobody can open it to
+    /// rename or delete it (that needs DELETE, which is not shared).
     pub(super) fn open_dir(path: &Path) -> io::Result<OwnedHandle> {
         create_file(
             path,
-            READ_CONTROL | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            // FILE_LIST_DIRECTORY is what makes Windows record the share
+            // mode: an open asking only for attributes, READ_CONTROL and
+            // SYNCHRONIZE skips the sharing check, and would not stop a
+            // rename.
+            FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )
+    }
+
+    /// Opens a folder (or a reparse point itself) to delete it. Fails while
+    /// anyone holds it with [`open_dir`].
+    pub(super) fn open_for_delete(path: &Path) -> io::Result<OwnedHandle> {
+        create_file(
+            path,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         )
     }
@@ -638,6 +708,50 @@ mod tests {
         assert!(err.to_string().contains("reparse point"), "{err}");
         // Nothing was deleted through the link.
         assert!(target.exists() && link.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_holders_both_open_and_the_folder_cannot_be_renamed() {
+        let dir = Temp::new("holders");
+        let held = dir.0.join("indexer");
+        std::fs::create_dir(&held).unwrap();
+        let first = open_checked(&held).unwrap();
+        // A second indexer or an elevated command line holds it too.
+        let second = open_checked(&held).unwrap();
+        assert!(std::fs::rename(&held, dir.0.join("moved")).is_err());
+        drop(second);
+        assert!(std::fs::rename(&held, dir.0.join("moved")).is_err());
+        // Nor can it be opened for deletion while held.
+        assert!(sys::open_for_delete(&held).is_err());
+        drop(first);
+        std::fs::rename(&held, dir.0.join("moved")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_folders_are_made_but_never_through_a_junction() {
+        let dir = Temp::new("chain");
+        let deep = dir.0.join("a").join("b").join("c");
+        drop(hold_creating(&deep).unwrap());
+        assert!(deep.is_dir());
+
+        let target = dir.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.0.join("link");
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let err = hold_creating(&link.join("x").join("y")).expect_err("refused");
+        assert!(err.to_string().contains("reparse point"), "{err}");
+        assert!(!target.join("x").exists());
+        let sid = crate::current_user_sid().unwrap();
+        assert!(open_protected_dir(&link.join("indexer"), &sid).is_err());
+        assert!(!target.join("indexer").exists());
     }
 
     #[cfg(windows)]

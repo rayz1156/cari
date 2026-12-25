@@ -103,7 +103,7 @@ impl Fixture {
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(self.data.0.join("indexer").join("cari.log")).unwrap_or_default()
+        std::fs::read_to_string(self.data.0.join("cari-indexer-user.log")).unwrap_or_default()
     }
 }
 
@@ -640,6 +640,45 @@ fn idle_connection_is_closed() {
     assert!(matches!(hello(&mut c), Response::Hello { .. }));
     std::thread::sleep(Duration::from_millis(1500));
     assert!(hung_up(&mut c));
+    let mut fresh = connect(&f.pipe);
+    assert!(matches!(hello(&mut fresh), Response::Hello { .. }));
+    shutdown(&mut ix, &mut fresh);
+}
+
+#[test]
+fn client_that_stops_reading_loses_its_connection() {
+    let f = Fixture::new("noread");
+    let long = "x".repeat(150);
+    for i in 0..300 {
+        std::fs::write(f.other.0.join(format!("isi-{i:03}-{long}.txt")), b"x").unwrap();
+    }
+    let mut ix = f.start_with("CARI_TEST_WRITE_TIMEOUT_MS", "500");
+    let mut c = connect(&f.pipe);
+    assert!(matches!(hello(&mut c), Response::Hello { .. }));
+    assert_eq!(search(&mut c, 1, "isi-", 10).0, 300);
+
+    // Asks for big pages and never reads the answers.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..10_000 {
+            let page = Request::Page {
+                seq: 1,
+                offset: 0,
+                count: 300,
+            };
+            if write_frame(&mut c, &page, MAX_REQUEST).is_err() {
+                break;
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    let started = Instant::now();
+    while !f.log().contains("write timed out") {
+        assert!(started.elapsed() < Duration::from_secs(20), "{}", f.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The connection was closed under the client.
+    assert!(done_rx.recv_timeout(Duration::from_secs(10)).is_ok());
     let mut fresh = connect(&f.pipe);
     assert!(matches!(hello(&mut fresh), Response::Hello { .. }));
     shutdown(&mut ix, &mut fresh);
