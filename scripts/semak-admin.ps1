@@ -65,7 +65,7 @@ foreach ($p in $extra) {
     if ((Test-Path -LiteralPath $p) -and (($env:PATH -split ';') -notcontains $p)) { $env:PATH = "$p;$env:PATH" }
 }
 # No test hook may leak in from this window.
-foreach ($k in 'CARI_DATA_DIR', 'CARI_ROOTS', 'CARI_PIPE', 'CARI_LANG') { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
+foreach ($k in 'CARI_DATA_DIR', 'CARI_ROOTS', 'CARI_PIPE', 'CARI_LANG', 'CARI_TASK_FOLDER', 'CARI_RUN_VALUE') { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
 
 $results = @()
 # Runs one step; it passes when its exit code is 0.
@@ -137,6 +137,9 @@ Step 'cari-win install (Program Files dilindungi / protected)' { Test-Elevated -
 # Task 6: register, run and delete a logon task (in \CariTest\<pid>, never
 # the real \Cari\<SID> task).
 Step 'cari-shell autostart (tugas / task)' { Test-Elevated -CargoArgs @('-p', 'cari-shell', '--lib', '--', '--ignored', '--nocapture', 'register_run_delete_roundtrip') }
+# Final review M4: the task folder is admin-only, made so or reset to it
+# (in \CariTest\<pid>-folder, never the real \Cari).
+Step 'cari-shell autostart (folder tugas admin / admin-only task folder)' { Test-Elevated -CargoArgs @('-p', 'cari-shell', '--lib', '--', '--ignored', '--nocapture', 'task_folder_is_admin_only') }
 # Task 7: an admin-owned protected folder is removed by remove_all.
 Step 'cari-win secure_dir remove_all' { Test-Elevated -CargoArgs @('-p', 'cari-win', '--lib', '--', '--ignored', '--nocapture', 'remove_all_deletes_a_protected_dir') }
 # Task 9: the user can read the update state file in the protected folder.

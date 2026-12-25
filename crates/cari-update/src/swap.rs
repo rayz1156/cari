@@ -12,7 +12,7 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_WRITE};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_NONE, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS,
@@ -85,8 +85,12 @@ pub fn install(target: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
 /// install left, and a temporary file an interrupted
 /// [`write_installed_version`] left ([`is_record_tmp_name`]). Never
 /// `target` itself; files in use stay for next time, and nothing goes
-/// while an install holds the lock. Returns how many went.
+/// while an install holds the lock or while `target` is missing (after a
+/// failed rollback the old exe is the only copy). Returns how many went.
 pub fn cleanup(target: &Path) -> usize {
+    if !matches!(target.try_exists(), Ok(true)) {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(folder(target)) else {
         return 0;
     };
@@ -118,12 +122,23 @@ pub fn cleanup(target: &Path) -> usize {
 pub fn dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!("cari.probe-{}.tmp", std::process::id()));
     let _ = fs::remove_file(&probe);
-    let created = OpenOptions::new()
+    // Opened with DELETE access, so it can be deleted; it goes on drop.
+    open_probe(&probe).is_ok_and(|file| {
+        drop(file);
+        !matches!(probe.try_exists(), Ok(true))
+    })
+}
+
+/// Creates the probe file `path`, which goes with its last handle even
+/// when the process dies before [`dir_writable`] deletes it.
+fn open_probe(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&probe)
-        .is_ok();
-    created && fs::remove_file(&probe).is_ok()
+        .access_mode(GENERIC_WRITE.0 | DELETE.0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .open(path)
 }
 
 /// Whether `name` is exactly the temporary name [`write_installed_version`]
@@ -219,9 +234,13 @@ fn free_old_name(target: &Path) -> PathBuf {
 }
 
 /// Holds `<stem>.update.lock` until dropped; the file goes with the handle.
+/// [`UpdateError::Busy`] while another process holds it, or while the lock
+/// file it held is still being deleted (ACCESS_DENIED).
 fn lock(target: &Path) -> Result<File, UpdateError> {
     open_lock(&sibling(target, ".update.lock")).map_err(|e| {
-        if e.code() == ERROR_SHARING_VIOLATION.to_hresult() {
+        let code = e.code();
+        if code == ERROR_SHARING_VIOLATION.to_hresult() || code == ERROR_ACCESS_DENIED.to_hresult()
+        {
             UpdateError::Busy
         } else {
             UpdateError::Io(e.to_string())
@@ -548,6 +567,22 @@ pub(crate) mod tests {
         assert_eq!(dir.names(), ["x.old.exe"]);
     }
 
+    /// Final review M2: after a failed rollback the old exe is the only
+    /// copy, so nothing goes while the target is missing.
+    #[test]
+    fn cleanup_keeps_everything_when_the_target_is_missing() {
+        let dir = TempDir::new("cleanup-missing");
+        let target = dir.0.join("t.exe");
+        dir.file("t.old.exe", b"v1");
+        dir.file("t.old-1766700000.exe", b"v0");
+        dir.file("t.new.exe", b"v2");
+        assert_eq!(cleanup(&target), 0);
+        assert_eq!(
+            dir.names(),
+            ["t.new.exe", "t.old-1766700000.exe", "t.old.exe"]
+        );
+    }
+
     #[test]
     fn second_rename_failure_restores_the_target() {
         let dir = TempDir::new("rollback");
@@ -594,6 +629,71 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"v1");
         assert_eq!(fs::read(dir.0.join("t.new.exe")).unwrap(), b"theirs");
         drop(held);
+    }
+
+    /// Final review M2: a lock file another process is deleting
+    /// (delete-pending answers ACCESS_DENIED) is a quiet retry too.
+    #[test]
+    fn a_delete_pending_lock_is_busy() {
+        const SHARE_ALL: u32 = 7;
+        let dir = TempDir::new("busy-pending");
+        let target = dir.file("t.exe", b"v1");
+        let lock_path = dir.0.join("t.update.lock");
+        let keep = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(SHARE_ALL)
+            .open(&lock_path)
+            .unwrap();
+        let doomed = fs::OpenOptions::new()
+            .read(true)
+            .access_mode(DELETE.0)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(&lock_path)
+            .unwrap();
+        drop(doomed);
+        // Still there, delete-pending while `keep` is open.
+        let e = open_lock(&lock_path).unwrap_err();
+        assert_eq!(e.code(), ERROR_ACCESS_DENIED.to_hresult(), "{e}");
+
+        let result = install(&target, b"v2");
+        assert!(matches!(result, Err(UpdateError::Busy)), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+        drop(keep);
+    }
+
+    /// Final review M2: the probe goes with its handle, so a process that
+    /// dies between create and delete leaves nothing behind.
+    #[test]
+    fn the_probe_goes_when_the_process_ends() {
+        const CHILD: &str = "CARI_SWAP_PROBE_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let file = open_probe(&Path::new(&dir).join("cari.probe-child.tmp")).unwrap();
+            // No destructor runs: the system closes the handle.
+            std::mem::forget(file);
+            std::process::exit(0);
+        }
+        let dir = TempDir::new("probe-child");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "swap::tests::the_probe_goes_when_the_process_ends",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &dir.0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            dir.names(),
+            Vec::<String>::new(),
+            "the probe was left behind"
+        );
     }
 
     /// Denies the current user creating files in `0` until dropped.

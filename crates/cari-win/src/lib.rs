@@ -59,7 +59,8 @@ pub fn process_user_sid(_pid: u32) -> std::io::Result<String> {
 }
 
 /// Whether process `pid` is still running. One that may not be opened
-/// (access denied) counts as running.
+/// (access denied), or whose wait fails, counts as running: only a process
+/// seen to exit is dead.
 #[cfg(windows)]
 pub fn process_alive(pid: u32) -> bool {
     sys::process_alive(pid)
@@ -576,7 +577,7 @@ mod sys {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
-        HANDLE, LocalFree, WAIT_TIMEOUT,
+        HANDLE, LocalFree, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -653,8 +654,10 @@ mod sys {
             return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
         }
         let process = Process(raw);
+        // Only a signalled handle is an exited process: a failed wait
+        // (WAIT_FAILED) is no proof, so it counts as running.
         // SAFETY: `process` holds an open handle with the SYNCHRONIZE right.
-        unsafe { WaitForSingleObject(process.0, 0) == WAIT_TIMEOUT }
+        unsafe { WaitForSingleObject(process.0, 0) != WAIT_OBJECT_0 }
     }
 
     pub(crate) fn process_user_sid(pid: u32) -> io::Result<String> {
@@ -933,6 +936,14 @@ mod tests {
         child.wait().unwrap();
         assert!(!process_alive(child.id()));
         assert!(!process_alive(4_000_000));
+    }
+
+    /// System (pid 4) is running; a normal user may not open it, which
+    /// counts as running too (T1 deferred item).
+    #[cfg(windows)]
+    #[test]
+    fn process_alive_counts_system_as_running() {
+        assert!(process_alive(4));
     }
 
     #[cfg(windows)]

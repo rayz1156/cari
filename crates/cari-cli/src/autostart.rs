@@ -17,6 +17,7 @@
 //! with [`fatal_line`] in the data folder's [`USER_LOG_FILE`], where the
 //! window that started it finds the line by the role's pid.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -127,7 +128,9 @@ impl std::error::Error for UnsafeDir {}
 /// anything is written or registered). Only the exe is copied, never a
 /// `cari.portable` beside it, and only when the file opened at `src_exe` is
 /// the image this process runs from (a file put at that path since is
-/// refused). When `src_exe` is the installed exe itself, nothing is copied. An indexer that cannot be stopped does not stop the
+/// refused). When `src_exe` is the installed exe itself, or the installed
+/// exe is newer than this build ([`newer_installed`]), nothing is copied.
+/// An indexer that cannot be stopped does not stop the
 /// rest: the task's indexer then finds the pipe taken and exits, and the
 /// installed one starts at the next logon.
 pub fn turn_on(
@@ -149,7 +152,7 @@ pub fn turn_on(
         ));
     }
     let target = install_dir.join(EXE_NAME);
-    if !is_same_file_path(src_exe, &target) {
+    if !is_same_file_path(src_exe, &target) && !newer_installed(install_dir, &target) {
         let bytes = read_exe(src_exe, deps.is_running_image)?;
         cari_update::swap::install(&target, &bytes).map_err(|e| {
             io::Error::other(both(
@@ -173,6 +176,17 @@ pub fn turn_on(
     let _ = (deps.stop)();
     tasks.run(sid)?;
     Ok(())
+}
+
+/// Whether `target` exists and the install folder's record names a newer
+/// version than this build (final review M1): an older copy turning start
+/// with Windows on then leaves the newer installed exe and its record as
+/// they are, and only registers and starts the task.
+fn newer_installed(install_dir: &Path, target: &Path) -> bool {
+    let this = cari_update::Version::parse(env!("CARGO_PKG_VERSION"));
+    let installed = cari_update::swap::read_installed_version(install_dir).ok();
+    fs::symlink_metadata(target).is_ok_and(|m| m.is_file())
+        && matches!((installed, this), (Some(i), Some(this)) if i > this)
 }
 
 /// Turns start with Windows off for user `sid`: stops the user's running
@@ -337,17 +351,42 @@ pub fn file_id(file: &File) -> io::Result<FileId> {
 
 /// The identity of the image this process runs from, found through the
 /// current name of the mapped image (which follows a rename), not the path
-/// it was started by.
+/// it was started by. The name is read again after the open: a rename in
+/// between is refused (T7), so the identity is the mapped image's.
 pub fn running_image_id() -> io::Result<FileId> {
-    use std::os::windows::ffi::OsStringExt;
+    image_id_by_name(&mapped_image_name)
+}
+
+/// The identity of the file `name` gives, if `name` still gives the same
+/// path once it is open.
+fn image_id_by_name(name: &dyn Fn() -> io::Result<OsString>) -> io::Result<FileId> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let before = name()?;
+    // `\Device\HarddiskVolumeN\...`, opened through the NT namespace.
+    let mut path = OsString::from(r"\\?\GLOBALROOT");
+    path.push(&before);
+    let image = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(PathBuf::from(path))?;
+    if name()? != before {
+        return Err(io::Error::other(
+            "the running image was renamed while it was checked",
+        ));
+    }
+    file_id(&image)
+}
+
+/// The NT path of this process's mapped exe image, as it is named now.
+fn mapped_image_name() -> io::Result<OsString> {
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
     let mut buf = vec![0u16; 32_768];
     // SAFETY: a null name gives this process's exe module, mapped for the
     // process's life; `buf` is writable for its length.
@@ -362,14 +401,7 @@ pub fn running_image_id() -> io::Result<FileId> {
     if len == 0 || len >= buf.len() {
         return Err(io::Error::last_os_error());
     }
-    // `\Device\HarddiskVolumeN\...`, opened through the NT namespace.
-    let mut path = std::ffi::OsString::from(r"\\?\GLOBALROOT");
-    path.push(std::ffi::OsString::from_wide(&buf[..len]));
-    let image = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .open(PathBuf::from(path))?;
-    file_id(&image)
+    Ok(OsString::from_wide(&buf[..len]))
 }
 
 /// Whether `file` is the image this process runs from.
@@ -806,6 +838,57 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"MZ installed");
     }
 
+    /// Final review M1: an older copy does not downgrade the shared install.
+    #[test]
+    fn turn_on_from_an_older_copy_keeps_the_newer_installed_exe() {
+        let tmp = Temp::new("newer");
+        let src = source(&tmp, b"MZ older portable");
+        let install = tmp.0.join("Cari");
+        fs::create_dir_all(&install).unwrap();
+        let exe = install.join("cari.exe");
+        fs::write(&exe, b"MZ newer installed").unwrap();
+        let newer = cari_update::Version::parse("999.0.0").unwrap();
+        cari_update::swap::write_installed_version(&install, newer).unwrap();
+        let log = RefCell::new(Vec::new());
+        let tasks = FakeTasks::new(&log, true);
+        let stop = || {
+            log.borrow_mut().push("stop".into());
+            Ok(true)
+        };
+        let after_copy = || log.borrow_mut().push("after_copy".into());
+        let deps = OnDeps {
+            stop: &stop,
+            protected: &|_| Ok(true),
+            is_running_image: &|_| panic!("nothing is read when nothing is copied"),
+            after_copy: &after_copy,
+        };
+        turn_on(SID, &src, &tasks, &install, &deps).unwrap();
+        assert_eq!(*log.borrow(), ["register", "stop", "run"]);
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ newer installed");
+        assert_eq!(
+            cari_update::swap::read_installed_version(&install).unwrap(),
+            newer
+        );
+        assert_eq!(tasks.registered.borrow().as_deref(), Some(exe.as_path()));
+
+        // A record with no exe beside it does not stop the copy.
+        fs::remove_file(&exe).unwrap();
+        log.borrow_mut().clear();
+        let deps = OnDeps {
+            is_running_image: &|_| Ok(true),
+            ..deps
+        };
+        turn_on(SID, &src, &tasks, &install, &deps).unwrap();
+        assert_eq!(*log.borrow(), ["after_copy", "register", "stop", "run"]);
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ older portable");
+        assert_eq!(
+            cari_update::swap::read_installed_version(&install)
+                .unwrap()
+                .to_string(),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+
     #[test]
     fn turn_on_refuses_an_oversized_source() {
         let tmp = Temp::new("big");
@@ -899,6 +982,31 @@ mod tests {
         fs::copy(&me, &copy).unwrap();
         assert!(!is_running_image(&File::open(&copy).unwrap()).unwrap());
         assert!(!is_running_image(&File::open(&a).unwrap()).unwrap());
+    }
+
+    /// T7: a name that changes between the read and the open is refused.
+    #[test]
+    fn an_image_renamed_during_the_check_is_refused() {
+        let real = mapped_image_name().unwrap();
+        let me = File::open(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(
+            image_id_by_name(&|| Ok(real.clone())).unwrap(),
+            file_id(&me).unwrap()
+        );
+        let calls = std::cell::Cell::new(0);
+        let renamed = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Ok(real.clone())
+            } else {
+                let mut other = real.clone();
+                other.push(".old.exe");
+                Ok(other)
+            }
+        };
+        let err = image_id_by_name(&renamed).unwrap_err();
+        assert!(err.to_string().contains("renamed"), "{err}");
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

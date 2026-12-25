@@ -9,13 +9,17 @@ pub struct Version {
 }
 
 impl Version {
-    /// "1.2.3" or "v1.2.3". Pre-release and build suffixes are refused.
+    /// "1.2.3" or "v1.2.3". Pre-release and build suffixes, and numbers
+    /// with a leading zero ("1.02.3"), are refused.
     pub fn parse(s: &str) -> Option<Version> {
         let mut parts = s.strip_prefix('v').unwrap_or(s).split('.');
         let mut number = || {
             let part = parts.next()?;
-            // u32::from_str alone would also take "+1".
-            if !part.bytes().all(|b| b.is_ascii_digit()) {
+            // u32::from_str alone would also take "+1"; a leading zero
+            // would give one version two texts.
+            if !part.bytes().all(|b| b.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+            {
                 return None;
             }
             part.parse::<u32>().ok()
@@ -61,9 +65,23 @@ mod tests {
             "+1.2.3",
             "vv1.2.3",
             " 1.2.3",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.2.00",
         ] {
             assert_eq!(Version::parse(bad), None, "{bad:?}");
         }
         assert!(Version::parse("1.10.0") > Version::parse("1.9.9"));
+        // A lone zero is a number, a leading zero is not (one text per
+        // version, as the signed comment has it).
+        assert_eq!(
+            Version::parse("0.10.0"),
+            Some(Version {
+                major: 0,
+                minor: 10,
+                patch: 0
+            })
+        );
     }
 }

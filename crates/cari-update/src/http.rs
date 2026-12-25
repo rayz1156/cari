@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::io::{self, Read};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
@@ -27,6 +28,10 @@ pub const USER_AGENT: &str = "cari-update";
 const API_HOST: &str = "api.github.com";
 const RESOLVE_AND_CONNECT_MS: i32 = 10_000;
 const SEND_AND_RECEIVE_MS: i32 = 30_000;
+/// The longest one request may take, body included. The timeouts above
+/// bound each wait, not a body that trickles in a byte at a time; past
+/// this the body is not read any further (one wait may still run out).
+pub const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Splits an `https` URL into its lowercased host and its path with query.
 /// Userinfo, any port but 443 and anything but printable ASCII are refused.
@@ -61,11 +66,40 @@ pub fn read_capped(r: &mut dyn Read, max: usize) -> Result<Vec<u8>, UpdateError>
     Ok(body)
 }
 
+/// A reader that fails with [`io::ErrorKind::TimedOut`] once `until` has
+/// passed, checked before each read.
+pub struct Deadline<R> {
+    inner: R,
+    until: Instant,
+}
+
+impl<R> Deadline<R> {
+    pub fn new(inner: R, until: Instant) -> Deadline<R> {
+        Deadline { inner, until }
+    }
+}
+
+impl<R: Read> Read for Deadline<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the download took longer than {} s",
+                    DOWNLOAD_DEADLINE.as_secs()
+                ),
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// [`Fetch`] over WinHTTP.
 pub struct WinHttp;
 
 impl Fetch for WinHttp {
     fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, UpdateError> {
+        let until = Instant::now() + DOWNLOAD_DEADLINE;
         let (host, path) = split_https_url(url)?;
         let accept = if host == API_HOST {
             w!("Accept: application/vnd.github+json")
@@ -151,7 +185,7 @@ impl Fetch for WinHttp {
         {
             return Err(UpdateError::TooLarge);
         }
-        read_capped(&mut Body(&request), max_bytes)
+        read_capped(&mut Deadline::new(Body(&request), until), max_bytes)
     }
 }
 
@@ -289,6 +323,61 @@ mod tests {
         assert!(matches!(read(11, 10), Err(UpdateError::TooLarge)));
         assert_eq!(read(10, 10).unwrap(), [7; 10]);
         assert!(read(0, 0).unwrap().is_empty());
+    }
+
+    /// A body that gives one byte per read, `pause` apart.
+    struct Trickle {
+        left: usize,
+        pause: Duration,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left == 0 || buf.is_empty() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.pause);
+            self.left -= 1;
+            buf[0] = 7;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn a_body_past_the_deadline_is_not_read_on() {
+        let soon = |ms| Instant::now() + Duration::from_millis(ms);
+        // In time.
+        let fast = Trickle {
+            left: 3,
+            pause: Duration::ZERO,
+        };
+        assert_eq!(
+            read_capped(&mut Deadline::new(fast, soon(10_000)), 10).unwrap(),
+            [7; 3]
+        );
+        // A trickle that would take about 10 s stops at the deadline.
+        let slow = Trickle {
+            left: 500,
+            pause: Duration::from_millis(20),
+        };
+        let started = Instant::now();
+        let got = read_capped(&mut Deadline::new(slow, soon(200)), 1000);
+        assert!(
+            matches!(&got, Err(UpdateError::Network(e)) if e.contains("longer than 120 s")),
+            "{got:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Already past: nothing is read.
+        let none = Trickle {
+            left: 1,
+            pause: Duration::ZERO,
+        };
+        let mut late = Deadline::new(none, Instant::now());
+        assert_eq!(
+            late.read(&mut [0; 4]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(DOWNLOAD_DEADLINE, Duration::from_secs(120));
     }
 
     const LATEST: &str = "https://api.github.com/repos/BurntSushi/ripgrep/releases/latest";

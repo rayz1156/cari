@@ -83,6 +83,13 @@ fn task_sddl(sid: &str) -> String {
     format!("D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;{sid})")
 }
 
+/// The task folder's descriptor (final review M4): full control for
+/// Administrators and SYSTEM, read for every signed-in user, so no user can
+/// put a task in it. It does not inherit the root folder's, which lets
+/// users create tasks; a folder found with other permissions is reset to
+/// it when a task is registered.
+const FOLDER_SDDL: &str = "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)";
+
 /// The definition of the task of user `sid`, which starts `exe --indexer`
 /// with the highest privileges at that user's logon (schema 1.4).
 pub fn task_xml(sid: &str, exe: &Path) -> String {
@@ -211,9 +218,12 @@ fn register_task_in(folder: &str, sid: &str, exe: &Path, args: &str) -> io::Resu
         unsafe {
             let root = svc.GetFolder(&BSTR::from(r"\"))?;
             let dir = match root.GetFolder(&BSTR::from(folder.as_str())) {
-                Ok(dir) => dir,
+                Ok(dir) => {
+                    dir.SetSecurityDescriptor(&BSTR::from(FOLDER_SDDL), 0)?;
+                    dir
+                }
                 Err(e) if is_not_found(&e) => {
-                    root.CreateFolder(&relative(&folder), &VARIANT::default())?
+                    root.CreateFolder(&relative(&folder), &BstrVariant::new(FOLDER_SDDL).0)?
                 }
                 Err(e) => return Err(e),
             };
@@ -546,6 +556,11 @@ mod tests {
     }
 
     #[test]
+    fn folder_descriptor_gives_users_no_write() {
+        assert_eq!(FOLDER_SDDL, "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)");
+    }
+
+    #[test]
     fn task_names_and_descriptor() {
         assert_eq!(task_path(SID), r"\Cari\S-1-5-21-1-2-3-1001");
         assert_eq!(
@@ -603,10 +618,9 @@ mod tests {
 
     #[test]
     fn unregistered_task_is_not_run() {
+        // Never the real `\Cari` (final review M3): a test folder that does
+        // not exist, so neither does the task.
         let sid = "S-1-5-21-1-2-3-999";
-        assert!(!run_task(sid).unwrap());
-        assert!(!task_registered(sid));
-        // A folder that does not exist either.
         let folder = format!(r"\CariTest\{}", std::process::id());
         assert!(!run_task_in(&folder, sid).unwrap());
         assert!(!task_state_in(&folder, sid).unwrap());
@@ -647,9 +661,90 @@ mod tests {
         // The window's thread and the UAC launch use OLE; a task query from
         // there must neither fail nor leave that apartment changed.
         let _ole = crate::Ole::init().unwrap();
-        assert!(!run_task("S-1-5-21-1-2-3-999").unwrap());
+        let folder = format!(r"\CariTest\{}", std::process::id());
+        assert!(!run_task_in(&folder, "S-1-5-21-1-2-3-999").unwrap());
         drop(_ole);
         let _ole = crate::Ole::init().unwrap();
+    }
+
+    /// The DACL of task folder `folder`, as SDDL.
+    fn folder_dacl(folder: &str) -> io::Result<String> {
+        const DACL_SECURITY_INFORMATION: i32 = 4;
+        let folder = folder.to_string();
+        with_scheduler(move |svc| unsafe {
+            Ok(svc
+                .GetFolder(&BSTR::from(folder.as_str()))?
+                .GetSecurityDescriptor(DACL_SECURITY_INFORMATION)?
+                .to_string())
+        })
+    }
+
+    /// Deletes test folder `folder` (and `\CariTest` when empty).
+    fn remove_test_folder(folder: &str, sid: &str) {
+        let _ = delete_task_in(folder, sid);
+        let folder = folder.to_string();
+        let _ = with_scheduler(move |svc| unsafe {
+            let root = svc.GetFolder(&BSTR::from(r"\"))?;
+            let _ = root.DeleteFolder(&relative(&folder), 0);
+            root.DeleteFolder(&BSTR::from("CariTest"), 0)
+        });
+    }
+
+    /// Final review M4: the folder is admin-only, made so or reset to it.
+    #[test]
+    #[ignore = "needs an elevated terminal"]
+    fn task_folder_is_admin_only() {
+        let sid = cari_win::current_user_sid().unwrap();
+        let folder = format!(r"\CariTest\{}-folder", std::process::id());
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        /// Removes the test folder however the test ends.
+        struct Cleanup<'a>(&'a str, &'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                remove_test_folder(self.0, self.1);
+            }
+        }
+        let _cleanup = Cleanup(&folder, &sid);
+        // Protected, full control for BA and SY, and every other allow ACE
+        // without a write or full-control right.
+        let admin_only = |dacl: &str| {
+            let others_read_only = dacl
+                .split('(')
+                .skip(1)
+                .filter_map(|ace| ace.strip_suffix(')'))
+                .map(|ace| ace.split(';').collect::<Vec<_>>())
+                .filter(|f| f.len() == 6 && f[0] == "A" && f[5] != "BA" && f[5] != "SY")
+                .all(|f| {
+                    !["FA", "FW", "GA", "GW", "WD", "WO", "CC", "0x"]
+                        .iter()
+                        .any(|w| f[2].contains(w))
+                });
+            dacl.starts_with("D:P")
+                && dacl.contains("(A;;FA;;;BA)")
+                && dacl.contains("(A;;FA;;;SY)")
+                && others_read_only
+        };
+
+        // Made by registering.
+        register_task_in(&folder, &sid, cmd, "/c exit 0").unwrap();
+        let made = folder_dacl(&folder).unwrap();
+        assert!(admin_only(&made), "{made}");
+        remove_test_folder(&folder, &sid);
+
+        // Found with users' write: reset.
+        let open = "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FA;;;AU)";
+        let made_open = folder.clone();
+        with_scheduler(move |svc| unsafe {
+            svc.GetFolder(&BSTR::from(r"\"))?
+                .CreateFolder(&relative(&made_open), &BstrVariant::new(open).0)
+                .map(|_| ())
+        })
+        .unwrap();
+        assert!(folder_dacl(&folder).unwrap().contains("(A;;FA;;;AU)"));
+        register_task_in(&folder, &sid, cmd, "/c exit 0").unwrap();
+        let reset = folder_dacl(&folder).unwrap();
+        assert!(admin_only(&reset), "{reset}");
+        assert!(!reset.contains("(A;;FA;;;AU)"), "{reset}");
     }
 
     #[test]
