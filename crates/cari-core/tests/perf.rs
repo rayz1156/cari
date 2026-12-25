@@ -75,7 +75,9 @@ fn raws() -> Vec<RawEntry> {
 /// Private bytes of this process, if measurable.
 #[cfg(windows)]
 fn process_bytes() -> Option<usize> {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: `c` is a valid out-structure whose `cb` holds its size, and
     // `GetCurrentProcess` returns a pseudo handle that needs no closing.
@@ -97,7 +99,10 @@ fn process_bytes() -> Option<usize> {
 /// Median of 5 timed runs after one warm-up, and the match count.
 fn measure(ix: &VolumeIndex, query: &str, limit: usize) -> (Duration, usize) {
     let q = parse(query, Local::now()).expect("query parses");
-    let opts = SearchOptions { limit, ..SearchOptions::default() };
+    let opts = SearchOptions {
+        limit,
+        ..SearchOptions::default()
+    };
     let _warm = search(&[ix], &q, &opts);
     let mut total = 0;
     let mut times: Vec<Duration> = (0..5)
@@ -133,14 +138,22 @@ fn persistence(ix: &VolumeIndex) {
     let loaded = median(Box::new(|| live = load(&path).expect("load").live_len()));
     let _ = std::fs::remove_file(&path);
     assert_eq!(live, ix.live_len());
-    println!("save {saved:.3?}, load {loaded:.3?}, file {:.1} MB", size as f64 / f64::from(1 << 20));
+    println!(
+        "save {saved:.3?}, load {loaded:.3?}, file {:.1} MB",
+        size as f64 / f64::from(1 << 20)
+    );
     assert!(loaded < Duration::from_secs(1), "load {loaded:?}");
 }
 
 #[test]
 #[ignore]
 fn two_million_under_50ms() {
-    let info = VolumeInfo { serial: 1, root: "C:\\".to_string(), fs: FsKind::Ntfs, root_frn: ROOT };
+    let info = VolumeInfo {
+        serial: 1,
+        root: "C:\\".to_string(),
+        fs: FsKind::Ntfs,
+        root_frn: ROOT,
+    };
     let raws = raws();
     let t = Instant::now();
     let ix = VolumeIndex::build(info, raws);
@@ -149,7 +162,10 @@ fn two_million_under_50ms() {
     assert_eq!(ix.live_len() as u64, ENTRIES + 1);
 
     println!("build {build:?}");
-    println!("process private bytes after build: {:?} MB", mem.map(|m| m / (1 << 20)));
+    println!(
+        "process private bytes after build: {:?} MB",
+        mem.map(|m| m / (1 << 20))
+    );
 
     let all = usize::MAX;
     // (query, limit, must meet the budget)
@@ -172,7 +188,11 @@ fn two_million_under_50ms() {
     let mut over = Vec::new();
     for (query, limit, required) in cases {
         let (median, total) = measure(&ix, query, limit);
-        let limit = if limit == all { "max".to_string() } else { limit.to_string() };
+        let limit = if limit == all {
+            "max".to_string()
+        } else {
+            limit.to_string()
+        };
         let kind = if required { "required" } else { "best effort" };
         println!("{query:<13} limit {limit:<5} {median:>12.3?} {total:>8} hits  ({kind})");
         if required && median >= BUDGET {

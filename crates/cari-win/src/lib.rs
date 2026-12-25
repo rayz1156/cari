@@ -89,7 +89,11 @@ fn profile_list() -> (Vec<(String, String)>, bool) {
 
 /// `path`, and its long form too if it holds 8.3 names.
 fn with_long_form(path: String, long: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    let expanded = if path.contains('~') { long(&path) } else { None };
+    let expanded = if path.contains('~') {
+        long(&path)
+    } else {
+        None
+    };
     let mut forms = vec![path];
     forms.extend(expanded.filter(|l| *l != forms[0]));
     forms
@@ -117,7 +121,11 @@ pub fn other_profile_dirs(current_sid: &str) -> Vec<String> {
 /// whole.
 pub fn default_hidden_prefixes(root: &str, current_sid: &str) -> HiddenPaths {
     let (profiles, complete) = profile_list();
-    let profiles = if complete { Ok(profiles) } else { Err(profiles) };
+    let profiles = if complete {
+        Ok(profiles)
+    } else {
+        Err(profiles)
+    };
     default_hidden_prefixes_with(root, current_sid, profiles)
 }
 
@@ -150,15 +158,18 @@ pub fn default_hidden_prefixes_with(
         enumeration_failed,
         system_drive: system_drive(),
     };
-    let on_system_drive =
-        machine.system_drive.as_deref().is_none_or(|drive| folded(drive) == folded(root));
+    let on_system_drive = machine
+        .system_drive
+        .as_deref()
+        .is_none_or(|drive| folded(drive) == folded(root));
     let mut p = hidden_prefixes_from(root, current_sid, &machine);
     if p.incomplete {
         // Plan 1 Task 14 carry: the indexer serves other users, so it must
         // fail closed when a profile outside `Users` may be unknown. On the
         // system drive every other folder in `Users` is hidden already.
         let found = cached_hive_folders(Path::new(root), !on_system_drive, Instant::now());
-        p.hide.extend(found.into_iter().filter(|dir| !p.allow.contains(dir)));
+        p.hide
+            .extend(found.into_iter().filter(|dir| !p.allow.contains(dir)));
         p.hide.sort_unstable();
         p.hide.dedup();
     }
@@ -199,7 +210,15 @@ fn cached_hive_folders(root: &Path, with_users: bool, now: Instant) -> Vec<Strin
         return scan.found.clone();
     }
     let found = profile_hive_folders(root, with_users);
-    cache.insert(key, HiveScan { at: now, with_users, stamps, found: found.clone() });
+    cache.insert(
+        key,
+        HiveScan {
+            at: now,
+            with_users,
+            stamps,
+            found: found.clone(),
+        },
+    );
     found
 }
 
@@ -385,7 +404,11 @@ fn hidden_prefixes_from(root: &str, current_sid: &str, machine: &Machine) -> Hid
 
     let mut own = own_folders(current_sid, profiles);
     if let Some(path) = &machine.own_profile {
-        own.extend(with_long_form(path.clone(), long_path).iter().map(|p| folded(p)));
+        own.extend(
+            with_long_form(path.clone(), long_path)
+                .iter()
+                .map(|p| folded(p)),
+        );
     }
 
     let mut hide = other_dirs(current_sid, profiles);
@@ -393,7 +416,11 @@ fn hidden_prefixes_from(root: &str, current_sid: &str, machine: &Machine) -> Hid
     // ProfileList names the known accounts; the listing also finds the bins
     // of deleted ones.
     let known = profiles.iter().map(|(key, _)| key_sid(key));
-    let listed = machine.recycle_bins.names().iter().map(|n| n.to_lowercase());
+    let listed = machine
+        .recycle_bins
+        .names()
+        .iter()
+        .map(|n| n.to_lowercase());
     hide.extend(
         known
             .chain(listed)
@@ -450,7 +477,11 @@ fn hidden_prefixes_from(root: &str, current_sid: &str, machine: &Machine) -> Hid
     let unread = profiles
         .iter()
         .any(|(key, path)| path.is_empty() && !is_same_user(key, current_sid));
-    HiddenPaths { hide, allow, incomplete: machine.enumeration_failed || unread }
+    HiddenPaths {
+        hide,
+        allow,
+        incomplete: machine.enumeration_failed || unread,
+    }
 }
 
 /// The display language: `CARI_LANG` (`ms` or `en`) if set, else Malay when
@@ -481,7 +512,8 @@ mod sys {
     pub(crate) fn system_drive() -> Option<String> {
         let mut buf = [0u16; 260];
         // SAFETY: `buf.len()` is the capacity of `buf`.
-        let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let len =
+            unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
         let dir = buf.get(..len)?;
         match dir {
             [letter, colon, ..] if *colon == u16::from(b':') => {
@@ -499,9 +531,8 @@ mod sys {
         for _ in 0..2 {
             // SAFETY: `path` is NUL-terminated and `buf.len()` is the
             // capacity of `buf`.
-            let len = unsafe {
-                GetLongPathNameW(path.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
-            } as usize;
+            let len = unsafe { GetLongPathNameW(path.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+                as usize;
             if len == 0 {
                 return None;
             }
@@ -521,14 +552,15 @@ mod sys {
     use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
-        GetTokenInformation, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+        GetTokenInformation, PSID, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+        TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
-    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
-        RegOpenKeyExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+        RegGetValueW, RegOpenKeyExW,
     };
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -838,7 +870,9 @@ mod tests {
     const OTHER: &str = "S-1-5-21-1-2-3-1002";
 
     fn profiles(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter().map(|(s, p)| (s.to_string(), p.to_string())).collect()
+        list.iter()
+            .map(|(s, p)| (s.to_string(), p.to_string()))
+            .collect()
     }
 
     #[test]
@@ -884,7 +918,10 @@ mod tests {
     }
 
     fn machine(profiles: Vec<(String, String)>) -> Machine {
-        Machine { profiles, ..Machine::default() }
+        Machine {
+            profiles,
+            ..Machine::default()
+        }
     }
 
     fn listed(list: &[&str]) -> Listing {
@@ -909,8 +946,15 @@ mod tests {
         );
     }
 
-    const USERS: [&str; 7] =
-        ["Ali", "Élise", "Public", "Default", "Default User", "All Users", "Siti"];
+    const USERS: [&str; 7] = [
+        "Ali",
+        "Élise",
+        "Public",
+        "Default",
+        "Default User",
+        "All Users",
+        "Siti",
+    ];
 
     #[test]
     fn other_users_folders_are_hidden_even_with_a_good_profile_list() {
@@ -1008,7 +1052,10 @@ mod tests {
     fn an_unlistable_root_hides_the_root() {
         let x = TempRoot::new("hive-missing");
         let missing = x.0.join("tiada");
-        assert_eq!(profile_hive_folders(&missing, true), [folded(&missing.to_string_lossy())]);
+        assert_eq!(
+            profile_hive_folders(&missing, true),
+            [folded(&missing.to_string_lossy())]
+        );
     }
 
     #[test]
@@ -1018,7 +1065,10 @@ mod tests {
         x.touch(r"Users\Saya\NTUSER.DAT");
         x.touch(r"Users\Kongsi\nota.txt");
         let root = format!("{}\\", x.0.display());
-        let own = vec![(ME.to_string(), x.0.join(r"Users\Saya").display().to_string())];
+        let own = vec![(
+            ME.to_string(),
+            x.0.join(r"Users\Saya").display().to_string(),
+        )];
         let p = default_hidden_prefixes_with(&root, ME, Err(own));
         assert!(p.hide.contains(&x.folded(r"Users\Lain")), "{:?}", p.hide);
         assert!(!p.hide.contains(&x.folded(r"Users\Saya")), "{:?}", p.hide);
@@ -1041,7 +1091,10 @@ mod tests {
         let soon = t0 + Duration::from_secs(30);
         assert_eq!(cached_hive_folders(&x.0, true, soon), [x.folded("Data")]);
         let later = t0 + HIVE_SCAN_TTL + Duration::from_secs(1);
-        assert_eq!(cached_hive_folders(&x.0, true, later), [x.folded("Data"), x.folded("Kerja")]);
+        assert_eq!(
+            cached_hive_folders(&x.0, true, later),
+            [x.folded("Data"), x.folded("Kerja")]
+        );
         // A new top-level folder changes the root's listing: scanned again.
         x.touch(r"Baru\NTUSER.DAT");
         assert_eq!(
@@ -1094,7 +1147,10 @@ mod tests {
 
     #[test]
     fn an_empty_sid_opens_up_no_recycle_bin() {
-        let m = Machine { recycle_bins: Listing::Unreadable, ..Machine::default() };
+        let m = Machine {
+            recycle_bins: Listing::Unreadable,
+            ..Machine::default()
+        };
         let out = hidden_prefixes_from("C:\\", "", &m);
         assert!(out.allow.is_empty(), "{:?}", out.allow);
     }
@@ -1110,7 +1166,11 @@ mod tests {
             hidden_prefixes_from(root, ME, &m)
         };
         let users = || listed(&["Ali", "Abu", "Projek"]);
-        assert!(on("c:\\", users()).hide.contains(&r"c:\users\projek".to_string()));
+        assert!(
+            on("c:\\", users())
+                .hide
+                .contains(&r"c:\users\projek".to_string())
+        );
         assert_eq!(
             on("D:\\", users()).hide,
             [
@@ -1122,12 +1182,22 @@ mod tests {
         );
         // A folder mounted on the system drive is another volume.
         let mounted = on("C:\\mnt\\data\\", users()).hide;
-        assert!(!mounted.iter().any(|p| p.contains(r"\users\")), "{mounted:?}");
+        assert!(
+            !mounted.iter().any(|p| p.contains(r"\users\")),
+            "{mounted:?}"
+        );
 
-        assert!(on("C:\\", Listing::Unreadable).hide.contains(&r"c:\users".to_string()));
+        assert!(
+            on("C:\\", Listing::Unreadable)
+                .hide
+                .contains(&r"c:\users".to_string())
+        );
         let data = on("D:\\", Listing::Unreadable);
         assert!(!data.hide.contains(&r"d:\users".to_string()), "{data:?}");
-        assert!(!data.allow.iter().any(|p| p.ends_with("public")), "{data:?}");
+        assert!(
+            !data.allow.iter().any(|p| p.ends_with("public")),
+            "{data:?}"
+        );
     }
 
     #[cfg(windows)]
@@ -1145,9 +1215,15 @@ mod tests {
             with_long_form(r"C:\Users\ABCDEF~1".to_string(), long),
             [r"C:\Users\ABCDEF~1", r"C:\Users\Abcdefgh"]
         );
-        assert_eq!(with_long_form(r"C:\Users\a~b".to_string(), |_| None), [r"C:\Users\a~b"]);
+        assert_eq!(
+            with_long_form(r"C:\Users\a~b".to_string(), |_| None),
+            [r"C:\Users\a~b"]
+        );
         let never = |_: &str| -> Option<String> { panic!("no '~', no lookup") };
-        assert_eq!(with_long_form(r"C:\Users\ali".to_string(), never), [r"C:\Users\ali"]);
+        assert_eq!(
+            with_long_form(r"C:\Users\ali".to_string(), never),
+            [r"C:\Users\ali"]
+        );
     }
 
     #[cfg(windows)]
@@ -1198,10 +1274,17 @@ mod tests {
 
     #[test]
     fn without_a_known_own_folder_every_users_folder_is_hidden() {
-        let m = Machine { users: listed(&["Ali", "Public"]), ..Machine::default() };
+        let m = Machine {
+            users: listed(&["Ali", "Public"]),
+            ..Machine::default()
+        };
         assert_eq!(
             hidden_prefixes_from("C:\\", ME, &m).hide,
-            [r"c:\system volume information", r"c:\users\ali", r"c:\windows\csc"]
+            [
+                r"c:\system volume information",
+                r"c:\users\ali",
+                r"c:\windows\csc"
+            ]
         );
     }
 
@@ -1211,7 +1294,11 @@ mod tests {
         let me = current_user_sid().expect("token user");
         let root = format!("{}\\", std::env::var("SystemDrive").expect("SystemDrive"));
         let paths = default_hidden_prefixes(&root, &me);
-        assert!(paths.allow.contains(&folded(&std::env::var("USERPROFILE").unwrap())));
+        assert!(
+            paths
+                .allow
+                .contains(&folded(&std::env::var("USERPROFILE").unwrap()))
+        );
         let hidden = paths.hide;
         let own = folded(&std::env::var("USERPROFILE").expect("USERPROFILE"));
         assert!(!hidden.contains(&own), "{hidden:?}");
@@ -1219,7 +1306,11 @@ mod tests {
         // Every other bin that exists is hidden.
         let bins = std::fs::read_dir(format!("{root}$Recycle.Bin")).expect("list bins");
         for entry in bins {
-            let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
             if !name.eq_ignore_ascii_case(&me) {
                 let bin = folded(&format!("{root}$recycle.bin\\{name}"));
                 assert!(hidden.contains(&bin), "{bin}");
@@ -1258,7 +1349,10 @@ mod tests {
             dirs.iter().any(|d| d.ends_with(r"\config\systemprofile")),
             "{dirs:?}"
         );
-        assert!(dirs.iter().all(|d| !d.contains('%') && !d.ends_with('\\') && *d == d.to_lowercase()));
+        assert!(
+            dirs.iter()
+                .all(|d| !d.contains('%') && !d.ends_with('\\') && *d == d.to_lowercase())
+        );
         assert!(dirs.is_sorted() && dirs.windows(2).all(|w| w[0] != w[1]));
         let mine = current_user_sid().expect("token user");
         assert!(other_profile_dirs(&mine).len() < dirs.len());

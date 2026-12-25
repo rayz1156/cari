@@ -25,10 +25,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
-    FileBasicInfo, SYNCHRONIZE,
-    FileIdType, FileStandardInfo, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
-    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
-    GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, OpenFileById, ReadFile,
+    FileBasicInfo, FileIdType, FileStandardInfo, FindFirstVolumeW, FindNextVolumeW,
+    FindVolumeClose, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, OpenFileById, ReadFile,
+    SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, IO_STATUS_BLOCK, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
@@ -460,7 +460,11 @@ fn open_relative(dir: &Handle, name: &str) -> io::Result<Handle> {
     let mut wide_name: Vec<u16> = name.encode_utf16().collect();
     let bytes = u16::try_from(wide_name.len() * 2)
         .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "name too long"))?;
-    let unicode = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: wide_name.as_mut_ptr() };
+    let unicode = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wide_name.as_mut_ptr(),
+    };
     let attrs = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: dir.0,
@@ -832,15 +836,17 @@ impl NtfsVolume {
     /// such record) or holds no such name. A final symbolic link or
     /// junction is not followed.
     pub fn link_id(&self, parent_frn: u64, name: &str) -> io::Result<u64> {
-        let dir = self.open_by_frn(parent_frn, FILE_TRAVERSE | FILE_READ_ATTRIBUTES).map_err(|e| {
-            // OpenFileById reports a missing or reused record this way.
-            match e.raw_os_error().map(|c| c as u32) {
-                Some(ERROR_INVALID_PARAMETER | ERROR_FILE_NOT_FOUND) => {
-                    io::Error::new(io::ErrorKind::NotFound, e)
+        let dir = self
+            .open_by_frn(parent_frn, FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+            .map_err(|e| {
+                // OpenFileById reports a missing or reused record this way.
+                match e.raw_os_error().map(|c| c as u32) {
+                    Some(ERROR_INVALID_PARAMETER | ERROR_FILE_NOT_FOUND) => {
+                        io::Error::new(io::ErrorKind::NotFound, e)
+                    }
+                    _ => e,
                 }
-                _ => e,
-            }
-        })?;
+            })?;
         open_relative(&dir, name).and_then(|h| file_reference(&h))
     }
 
@@ -1355,13 +1361,25 @@ mod tests {
         assert_eq!(vol.link_id(parent, "a.txt").unwrap(), file);
         assert_eq!(vol.link_id(parent, "B.TXT").unwrap(), file);
         std::fs::remove_file(new.join("b.txt")).unwrap();
-        assert_eq!(vol.link_id(parent, "b.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(vol.link_id(parent, r"..\x").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            vol.link_id(parent, "b.txt").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            vol.link_id(parent, r"..\x").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         // The folder itself gone: another incarnation, or no such record.
         let stale = parent.wrapping_add(1 << 48);
-        assert_eq!(vol.link_id(stale, "a.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            vol.link_id(stale, "a.txt").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
         std::fs::remove_dir_all(&new).unwrap();
-        assert_eq!(vol.link_id(parent, "a.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            vol.link_id(parent, "a.txt").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

@@ -214,8 +214,8 @@ fn decompress(compressed: &[u8]) -> Result<Vec<u8>, PersistError> {
 }
 
 fn decode(payload: &[u8]) -> Result<VolumeIndex, PersistError> {
-    let (snap, rest): (Snapshot, _) = postcard::take_from_bytes(payload)
-        .map_err(|e| corrupt(format!("bad payload: {e}")))?;
+    let (snap, rest): (Snapshot, _) =
+        postcard::take_from_bytes(payload).map_err(|e| corrupt(format!("bad payload: {e}")))?;
     if !rest.is_empty() {
         return Err(corrupt("data after payload"));
     }
@@ -294,18 +294,35 @@ mod tests {
     use crate::search::{SearchOptions, search};
 
     fn raw(frn: u64, parent: u64, name: &str, is_dir: bool) -> RawEntry {
-        RawEntry { frn, parent_frn: parent, name: name.into(), is_dir, size: 1, mtime: 2, ctime: 3, attrs: 0 }
+        RawEntry {
+            frn,
+            parent_frn: parent,
+            name: name.into(),
+            is_dir,
+            size: 1,
+            mtime: 2,
+            ctime: 3,
+            attrs: 0,
+        }
     }
 
     fn sample() -> VolumeIndex {
-        let info = VolumeInfo { serial: 7, root: "C:\\".into(), fs: FsKind::Ntfs, root_frn: 5 };
-        VolumeIndex::build(info, vec![
-            raw(5, 5, ".", true),
-            raw(30, 5, "Éa", true),
-            raw(31, 30, "b.txt", false),
-            raw(90, 77, "lost", true),
-            raw(91, 90, "kid.txt", false),
-        ])
+        let info = VolumeInfo {
+            serial: 7,
+            root: "C:\\".into(),
+            fs: FsKind::Ntfs,
+            root_frn: 5,
+        };
+        VolumeIndex::build(
+            info,
+            vec![
+                raw(5, 5, ".", true),
+                raw(30, 5, "Éa", true),
+                raw(31, 30, "b.txt", false),
+                raw(90, 77, "lost", true),
+                raw(91, 90, "kid.txt", false),
+            ],
+        )
     }
 
     fn snapshot(ix: &VolumeIndex) -> Snapshot<'static> {
@@ -354,18 +371,28 @@ mod tests {
         type Damage = fn(&mut Snapshot<'static>);
         let cases: [(&str, Damage); 14] = [
             ("name past arena", |s| s.entries.to_mut()[1].name_len = 1000),
-            ("name offset overflow", |s| s.entries.to_mut()[1].name_off = u32::MAX),
+            ("name offset overflow", |s| {
+                s.entries.to_mut()[1].name_off = u32::MAX
+            }),
             ("name splits a char", |s| s.entries.to_mut()[1].name_len = 1),
-            ("lower past arena", |s| s.entries.to_mut()[4].lower_len = 1000),
-            ("lower splits a char", |s| s.entries.to_mut()[1].lower_len = 1),
-            ("lower out of slot order", |s| s.entries.to_mut()[2].lower_off = 0),
+            ("lower past arena", |s| {
+                s.entries.to_mut()[4].lower_len = 1000
+            }),
+            ("lower splits a char", |s| {
+                s.entries.to_mut()[1].lower_len = 1
+            }),
+            ("lower out of slot order", |s| {
+                s.entries.to_mut()[2].lower_off = 0
+            }),
             ("parent out of range", |s| s.entries.to_mut()[2].parent = 99),
             ("root out of range", |s| s.root = Some(99)),
             ("root has another frn", |s| s.root = Some(1)),
             ("root has a parent", |s| s.entries.to_mut()[0].parent = 1),
             ("orphan slot out of range", |s| s.orphans[0].0 = 99),
             ("orphan slot not an orphan", |s| s.orphans[0].0 = 1),
-            ("orphan slot deleted", |s| s.entries.to_mut()[3].flags |= flags::DELETED),
+            ("orphan slot deleted", |s| {
+                s.entries.to_mut()[3].flags |= flags::DELETED
+            }),
             ("orphan key disagrees", |s| {
                 let i = s.orphans.iter().position(|o| o.0 == 4).unwrap();
                 s.orphans[i].1 = 12345;
@@ -378,7 +405,10 @@ mod tests {
             let mut s = snapshot(&ix);
             damage(&mut s);
             write_file(&s, &path).unwrap();
-            assert!(matches!(load(&path), Err(PersistError::Corrupt(_))), "{what}");
+            assert!(
+                matches!(load(&path), Err(PersistError::Corrupt(_))),
+                "{what}"
+            );
         }
     }
 
@@ -400,7 +430,11 @@ mod tests {
             for _ in 0..1 + next(3) {
                 let at = next(bytes.len());
                 // Small values keep many references in range.
-                bytes[at] = if next(2) == 0 { next(8) as u8 } else { next(256) as u8 };
+                bytes[at] = if next(2) == 0 {
+                    next(8) as u8
+                } else {
+                    next(256) as u8
+                };
             }
             let Ok(mut ix) = decode(&bytes) else { continue };
             loaded += 1;

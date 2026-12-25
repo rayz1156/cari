@@ -37,7 +37,9 @@ struct TrieNode {
 
 impl PrefixTrie {
     fn new(hide: &[String], allow: &[String]) -> Self {
-        let mut trie = PrefixTrie { nodes: vec![TrieNode::default()] };
+        let mut trie = PrefixTrie {
+            nodes: vec![TrieNode::default()],
+        };
         // `allow` goes last, so that it wins for a path in both lists.
         for (prefixes, hides) in [(hide, true), (allow, false)] {
             for prefix in prefixes {
@@ -52,7 +54,10 @@ impl PrefixTrie {
         let mut at = 0usize;
         for part in lower.trim_end_matches('\\').split('\\') {
             let next = self.nodes.len() as u32;
-            let child = *self.nodes[at].children.entry(part.to_string()).or_insert(next);
+            let child = *self.nodes[at]
+                .children
+                .entry(part.to_string())
+                .or_insert(next);
             if child == next {
                 self.nodes.push(TrieNode::default());
             }
@@ -97,7 +102,9 @@ pub struct PathRules {
 
 impl PathRules {
     pub fn new(hide: &[String], allow: &[String]) -> Self {
-        PathRules { trie: PrefixTrie::new(hide, allow) }
+        PathRules {
+            trie: PrefixTrie::new(hide, allow),
+        }
     }
 
     /// Whether `path` (a full path, any case, trailing backslash ignored)
@@ -122,11 +129,7 @@ impl PathRules {
 /// (deleted, orphaned or in a parent cycle) are left unmarked, as search never
 /// shows them. The set describes the index as it is now: recompute it after
 /// the index changes.
-pub fn hidden_subtrees(
-    ix: &VolumeIndex,
-    prefixes: &[String],
-    allow: &[String],
-) -> FixedBitSet {
+pub fn hidden_subtrees(ix: &VolumeIndex, prefixes: &[String], allow: &[String]) -> FixedBitSet {
     let slots = ix.slots();
     let mut hidden = FixedBitSet::with_capacity(slots as usize);
     let (false, Some(root)) = (prefixes.is_empty(), ix.root_slot()) else {
@@ -253,12 +256,26 @@ mod tests {
     use crate::model::{FsKind, RawEntry, VolumeInfo};
 
     fn vol() -> VolumeInfo {
-        VolumeInfo { serial: 1, root: "C:\\".to_string(), fs: FsKind::Ntfs, root_frn: 5 }
+        VolumeInfo {
+            serial: 1,
+            root: "C:\\".to_string(),
+            fs: FsKind::Ntfs,
+            root_frn: 5,
+        }
     }
 
     fn raw(frn: u64, parent_frn: u64, name: &str, is_dir: bool) -> RawEntry {
         let name = name.to_string();
-        RawEntry { frn, parent_frn, name, is_dir, size: 0, mtime: 0, ctime: 0, attrs: 0 }
+        RawEntry {
+            frn,
+            parent_frn,
+            name,
+            is_dir,
+            size: 0,
+            mtime: 0,
+            ctime: 0,
+            attrs: 0,
+        }
     }
 
     fn users() -> VolumeIndex {
@@ -330,7 +347,10 @@ mod tests {
         let extended = extend_hidden_subtrees(&ix, &hide, &allow, &old);
         let fresh = hidden_subtrees(&ix, &hide, &allow);
         assert_eq!(extended.len(), ix.slots() as usize);
-        assert_eq!(searchable_ones(&ix, &extended), searchable_ones(&ix, &fresh));
+        assert_eq!(
+            searchable_ones(&ix, &extended),
+            searchable_ones(&ix, &fresh)
+        );
         // Old slots keep their bits.
         assert!(old.ones().all(|s| extended.contains(s)));
         // Hidden: everything in Users but Élise's folder.
@@ -338,7 +358,10 @@ mod tests {
             .into_iter()
             .map(|s| ix.full_path(s))
             .collect();
-        assert!(paths.contains(&r"C:\Users\Abu\e.txt".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&r"C:\Users\Abu\e.txt".to_string()),
+            "{paths:?}"
+        );
         assert!(!paths.iter().any(|p| p.contains("lise")), "{paths:?}");
         assert!(!paths.contains(&r"C:\Data".to_string()));
     }
@@ -374,7 +397,10 @@ mod tests {
                     "seed {seed}, step {step}, rules {hide:?} / {allow:?}"
                 );
             }
-            assert!(extended > 100 && full > 10, "seed {seed}: {extended} extended, {full} full");
+            assert!(
+                extended > 100 && full > 10,
+                "seed {seed}: {extended} extended, {full} full"
+            );
             assert!(hidden_seen > 0, "seed {seed}: the rules never hid anything");
         }
     }
@@ -385,10 +411,17 @@ mod tests {
         let ix = users();
         let old = hidden_subtrees(&ix, &hide, &[]);
         assert_eq!(extend_hidden_subtrees(&ix, &hide, &[], &old), old);
-        assert_eq!(extend_hidden_subtrees(&ix, &[], &[], &FixedBitSet::new()).count_ones(..), 0);
+        assert_eq!(
+            extend_hidden_subtrees(&ix, &[], &[], &FixedBitSet::new()).count_ones(..),
+            0
+        );
     }
 
-    const ALI: [&str; 3] = [r"C:\Users\Ali", r"C:\Users\Ali\Doc", r"C:\Users\Ali\Doc\a.txt"];
+    const ALI: [&str; 3] = [
+        r"C:\Users\Ali",
+        r"C:\Users\Ali\Doc",
+        r"C:\Users\Ali\Doc\a.txt",
+    ];
 
     #[test]
     fn marks_the_folder_and_its_subtree_only() {
@@ -398,7 +431,10 @@ mod tests {
     #[test]
     fn multiple_prefixes() {
         assert_eq!(
-            hidden(&users(), &[r"c:\users\ali", r"c:\users\siti", r"c:\users\ali\doc"]),
+            hidden(
+                &users(),
+                &[r"c:\users\ali", r"c:\users\siti", r"c:\users\ali\doc"]
+            ),
             [ALI[0], ALI[1], ALI[2], r"C:\Users\Siti"]
         );
     }
@@ -406,7 +442,10 @@ mod tests {
     #[test]
     fn missing_prefix_marks_nothing() {
         let none: [&str; 0] = [];
-        assert_eq!(hidden(&users(), &[r"c:\users\abu", r"d:\users\ali", ""]), none);
+        assert_eq!(
+            hidden(&users(), &[r"c:\users\abu", r"d:\users\ali", ""]),
+            none
+        );
         assert_eq!(hidden(&users(), &[]), none);
     }
 
@@ -451,7 +490,10 @@ mod tests {
     fn the_more_specific_rule_wins_and_allow_wins_a_tie() {
         let ix = users();
         let none: [&str; 0] = [];
-        assert_eq!(hidden_except(&ix, &[r"c:\users\ali"], &[r"c:\users\ali"]), none);
+        assert_eq!(
+            hidden_except(&ix, &[r"c:\users\ali"], &[r"c:\users\ali"]),
+            none
+        );
         assert_eq!(hidden_except(&ix, &[r"c:\users\ali"], &[r"c:\users"]), ALI);
         assert_eq!(
             hidden_except(&ix, &[r"c:\users", r"c:\users\ali\doc"], &[r"c:\users\ali"])
@@ -478,7 +520,11 @@ mod tests {
             let rules = PathRules::new(&hide, &allow);
             for slot in ix.iter_live() {
                 let path = ix.full_path(slot);
-                assert_eq!(rules.hides(&path), set.contains(slot as usize), "{path} {hide:?} {allow:?}");
+                assert_eq!(
+                    rules.hides(&path),
+                    set.contains(slot as usize),
+                    "{path} {hide:?} {allow:?}"
+                );
             }
         }
     }

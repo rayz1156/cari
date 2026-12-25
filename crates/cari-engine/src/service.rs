@@ -335,7 +335,11 @@ impl Service {
         reserve_headroom(&mut l.index);
         let warnings = warnings_of(&mut l);
         let generation = self.next_generation();
-        let mut v = Volume::new(l.index, l.mode, self.ids.fetch_add(1, Ordering::Relaxed) + 1);
+        let mut v = Volume::new(
+            l.index,
+            l.mode,
+            self.ids.fetch_add(1, Ordering::Relaxed) + 1,
+        );
         v.stale = l.stale;
         v.warnings = warnings;
         v.generation = generation;
@@ -368,8 +372,10 @@ impl Service {
     /// in the set twice.
     pub fn add_volume(&self, v: LoadedVolume) -> Option<u64> {
         let key = root_key(&v.index.info().root);
-        let has_root =
-            |set: &[Arc<RwLock<Volume>>]| set.iter().any(|v| root_key(&read(v).index.info().root) == key);
+        let has_root = |set: &[Arc<RwLock<Volume>>]| {
+            set.iter()
+                .any(|v| root_key(&read(v).index.info().root) == key)
+        };
         if has_root(&self.volumes()) {
             return None;
         }
@@ -1307,7 +1313,10 @@ mod tests {
     #[test]
     fn a_replaced_index_is_renamed_and_never_reuses_a_mask() {
         let ix = || cari_core::testing::empty_index();
-        let (a, b) = (Volume::new(ix(), Mode::Fast, 1), Volume::new(ix(), Mode::Fast, 2));
+        let (a, b) = (
+            Volume::new(ix(), Mode::Fast, 1),
+            Volume::new(ix(), Mode::Fast, 2),
+        );
         assert_ne!(a.index_id(), b.index_id());
         let mut v = a;
         let before = v.index_id();
@@ -1346,9 +1355,18 @@ mod tests {
         for seed in 1..=4u64 {
             let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ seed);
             let (hide, allow) = random_rules(&mut rng);
-            let rules = HiddenPaths { hide: hide.clone(), allow: allow.clone(), incomplete: false };
+            let rules = HiddenPaths {
+                hide: hide.clone(),
+                allow: allow.clone(),
+                incomplete: false,
+            };
             let masks = PrivacyMasks::with_paths(move |_: &str, _: &str| rules.clone());
-            let svc = Service::build(vec![loaded(empty_index())], data.0.clone(), masks, PAGE_BYTES);
+            let svc = Service::build(
+                vec![loaded(empty_index())],
+                data.0.clone(),
+                masks,
+                PAGE_BYTES,
+            );
             let (mut next_frn, mut ghosts) = (100u64, Vec::new());
             for step in 0..500 {
                 let what = rng.below(100);
@@ -1398,7 +1416,11 @@ mod tests {
                     "seed {seed}, step {step} (kind {what}), rules {hide:?} / {allow:?}"
                 );
             }
-            assert!(svc.masks.extensions() > 100, "seed {seed}: {}", svc.masks.extensions());
+            assert!(
+                svc.masks.extensions() > 100,
+                "seed {seed}: {}",
+                svc.masks.extensions()
+            );
         }
     }
 
@@ -1478,7 +1500,11 @@ mod tests {
         // The real rules, with ProfileList read in full or not.
         let paths = |incomplete: bool| {
             PrivacyMasks::with_paths(move |root: &str, sid: &str| {
-                let list = if incomplete { Err(Vec::new()) } else { Ok(Vec::new()) };
+                let list = if incomplete {
+                    Err(Vec::new())
+                } else {
+                    Ok(Vec::new())
+                };
                 cari_win::default_hidden_prefixes_with(root, sid, list)
             })
         };

@@ -50,7 +50,13 @@ enum Op {
 }
 
 fn split_op(s: &str) -> (Op, &str) {
-    for (p, op) in [(">=", Op::Ge), ("<=", Op::Le), (">", Op::Gt), ("<", Op::Lt), ("=", Op::Eq)] {
+    for (p, op) in [
+        (">=", Op::Ge),
+        ("<=", Op::Le),
+        (">", Op::Gt),
+        ("<", Op::Lt),
+        ("=", Op::Eq),
+    ] {
         if let Some(rest) = s.strip_prefix(p) {
             return (op, rest);
         }
@@ -62,7 +68,9 @@ fn split_op(s: &str) -> (Op, &str) {
 
 fn parse_size_number(s: &str) -> Option<u64> {
     let s = s.trim().to_lowercase();
-    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
     if num.is_empty() {
         return None;
@@ -168,7 +176,10 @@ fn parse_period(s: &str, today: NaiveDate) -> Option<Period> {
 }
 
 fn range_of(p: Period) -> TimeRange {
-    TimeRange { start: midnight_filetime(p.0), end: midnight_filetime(p.1) }
+    TimeRange {
+        start: midnight_filetime(p.0),
+        end: midnight_filetime(p.1),
+    }
 }
 
 /// Parse a `modified:` / `created:` value into a half-open FILETIME range, using
@@ -187,10 +198,22 @@ pub fn parse_time_range(value: &str, now: DateTime<Local>) -> Option<TimeRange> 
     let r = range_of(parse_period(rest, today)?);
     Some(match op {
         Op::Eq => r,
-        Op::Gt => TimeRange { start: r.end, end: i64::MAX },
-        Op::Ge => TimeRange { start: r.start, end: i64::MAX },
-        Op::Lt => TimeRange { start: i64::MIN, end: r.start },
-        Op::Le => TimeRange { start: i64::MIN, end: r.end },
+        Op::Gt => TimeRange {
+            start: r.end,
+            end: i64::MAX,
+        },
+        Op::Ge => TimeRange {
+            start: r.start,
+            end: i64::MAX,
+        },
+        Op::Lt => TimeRange {
+            start: i64::MIN,
+            end: r.start,
+        },
+        Op::Le => TimeRange {
+            start: i64::MIN,
+            end: r.end,
+        },
     })
 }
 
@@ -200,7 +223,10 @@ mod tests {
 
     #[test]
     fn filetime_epochs() {
-        assert_eq!(utc_to_filetime(Utc.timestamp_opt(0, 0).unwrap()), 116_444_736_000_000_000);
+        assert_eq!(
+            utc_to_filetime(Utc.timestamp_opt(0, 0).unwrap()),
+            116_444_736_000_000_000
+        );
     }
 
     #[test]

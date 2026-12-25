@@ -29,7 +29,10 @@ impl FrnTable {
     /// A table sized for `n` entries at a load of about one half.
     pub(crate) fn with_capacity(n: usize) -> Self {
         let cells = (n.saturating_mul(2)).max(MIN_CELLS).next_power_of_two();
-        FrnTable { cells: vec![EMPTY; cells], used: 0 }
+        FrnTable {
+            cells: vec![EMPTY; cells],
+            used: 0,
+        }
     }
 
     /// Rebuild from every slot of `entries` that is not deleted.

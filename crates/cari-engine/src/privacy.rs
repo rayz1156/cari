@@ -168,7 +168,10 @@ impl PrivacyMasks {
                 Mask {
                     generation: v.generation,
                     bits: Arc::new(extend_hidden_subtrees(
-                        v.index(), &p.hide, &p.allow, &old.bits,
+                        v.index(),
+                        &p.hide,
+                        &p.allow,
+                        &old.bits,
                     )),
                     rules: Arc::clone(&old.rules),
                     paths: Arc::clone(&old.paths),

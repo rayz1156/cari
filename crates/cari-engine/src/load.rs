@@ -240,7 +240,9 @@ pub fn is_volume_excluded(root: &str) -> bool {
 pub fn path_at_or_under(path: &str, base: &str) -> bool {
     let p = path.trim_end_matches('\\').to_lowercase();
     let b = base.trim_end_matches('\\').to_lowercase();
-    p == b || p.strip_prefix(&b).is_some_and(|rest| rest.starts_with('\\'))
+    p == b
+        || p.strip_prefix(&b)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// Whether `path` is an excluded folder or lies below one.
@@ -400,7 +402,13 @@ pub fn load_all_in(
         Ok(v) => v,
         Err(e) => return (Vec::new(), vec![("volumes".to_string(), e.into())]),
     };
-    load_each(data_dir, &volumes, cari_win::is_elevated(), force_rescan, Ctl::PLAIN)
+    load_each(
+        data_dir,
+        &volumes,
+        cari_win::is_elevated(),
+        force_rescan,
+        Ctl::PLAIN,
+    )
 }
 
 /// Loads the one volume indexed under `root` (as [`LoadedVolume::index`]
@@ -954,7 +962,10 @@ mod tests {
         });
         assert!(!e.folders[0].to_string_lossy().starts_with(r"\\?\"));
         assert!(e.folders[0].is_absolute());
-        assert_eq!(strip_verbatim(Path::new(r"\\?\UNC\s\h\d")), PathBuf::from(r"\\s\h\d"));
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\UNC\s\h\d")),
+            PathBuf::from(r"\\s\h\d")
+        );
     }
 
     /// A unique temp directory, removed on drop.

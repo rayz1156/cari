@@ -6,7 +6,12 @@ use crate::model::{FsKind, RawEntry, VolumeInfo, flags};
 
 /// The volume the random trees live on: `C:\`, root FRN 5.
 pub fn vol() -> VolumeInfo {
-    VolumeInfo { serial: 1, root: "C:\\".to_string(), fs: FsKind::Ntfs, root_frn: 5 }
+    VolumeInfo {
+        serial: 1,
+        root: "C:\\".to_string(),
+        fs: FsKind::Ntfs,
+        root_frn: 5,
+    }
 }
 
 /// An index holding only the root of [`vol`].
@@ -16,7 +21,16 @@ pub fn empty_index() -> VolumeIndex {
 
 fn raw(frn: u64, parent_frn: u64, name: &str, is_dir: bool) -> RawEntry {
     let name = name.to_string();
-    RawEntry { frn, parent_frn, name, is_dir, size: 0, mtime: 0, ctime: 0, attrs: 0 }
+    RawEntry {
+        frn,
+        parent_frn,
+        name,
+        is_dir,
+        size: 0,
+        mtime: 0,
+        ctime: 0,
+        attrs: 0,
+    }
 }
 
 /// A small xorshift generator, so the randomized tests repeat.
@@ -51,7 +65,9 @@ pub fn random_rules(rng: &mut Rng) -> (Vec<String>, Vec<String>) {
     };
     // At least one folder right under the root, so something is hidden.
     let first = format!(r"c:\{}", rng.pick(&NAMES[..4])).to_lowercase();
-    let hide = std::iter::once(first).chain((0..rng.below(3)).map(|_| rule(rng))).collect();
+    let hide = std::iter::once(first)
+        .chain((0..rng.below(3)).map(|_| rule(rng)))
+        .collect();
     let allow = (0..rng.below(2)).map(|_| rule(rng)).collect();
     (hide, allow)
 }
@@ -68,7 +84,11 @@ pub fn random_step(rng: &mut Rng, ix: &mut VolumeIndex, next_frn: &mut u64, ghos
         .filter(|&s| ix.entry(s).flags & flags::DELETED == 0 && s != ix.root_slot().unwrap())
         .collect();
     let dirs: Vec<u64> = std::iter::once(5)
-        .chain(live.iter().filter(|&&s| ix.entry(s).flags & flags::DIR != 0).map(|&s| ix.entry(s).frn))
+        .chain(
+            live.iter()
+                .filter(|&&s| ix.entry(s).flags & flags::DIR != 0)
+                .map(|&s| ix.entry(s).frn),
+        )
         .collect();
     let pick_live = |rng: &mut Rng| (!live.is_empty()).then(|| live[rng.below(live.len())]);
     match rng.below(100) {

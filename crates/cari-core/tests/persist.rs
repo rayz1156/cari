@@ -30,12 +30,26 @@ impl Drop for Temp {
 }
 
 fn raw(frn: u64, parent: u64, name: &str, is_dir: bool) -> RawEntry {
-    RawEntry { frn, parent_frn: parent, name: name.into(), is_dir, size: frn * 10, mtime: 2, ctime: 3, attrs: 0 }
+    RawEntry {
+        frn,
+        parent_frn: parent,
+        name: name.into(),
+        is_dir,
+        size: frn * 10,
+        mtime: 2,
+        ctime: 3,
+        attrs: 0,
+    }
 }
 
 /// Hard link (70), unlinked orphan chain (90 missing), and a few files.
 fn sample() -> VolumeIndex {
-    let info = VolumeInfo { serial: 0xABCD, root: "C:\\".into(), fs: FsKind::Ntfs, root_frn: 5 };
+    let info = VolumeInfo {
+        serial: 0xABCD,
+        root: "C:\\".into(),
+        fs: FsKind::Ntfs,
+        root_frn: 5,
+    };
     let mut v = vec![
         raw(5, 5, ".", true),
         raw(30, 5, "Users", true),
@@ -48,7 +62,10 @@ fn sample() -> VolumeIndex {
     ];
     v.extend((0..30).map(|i| raw(200 + i, 31, &format!("fail{i}.js"), false)));
     let mut ix = VolumeIndex::build(info, v);
-    ix.usn = Some(UsnState { journal_id: 0x1234_5678_9ABC, next_usn: 987_654 });
+    ix.usn = Some(UsnState {
+        journal_id: 0x1234_5678_9ABC,
+        next_usn: 987_654,
+    });
     ix
 }
 
@@ -65,11 +82,22 @@ fn contents(ix: &VolumeIndex) -> Vec<(String, u64, bool)> {
 fn results(ix: &VolumeIndex, query: &str) -> (usize, Vec<String>) {
     let q = parse(query, chrono::Local::now()).unwrap();
     let r = search(&[ix], &q, &SearchOptions::default());
-    (r.total, r.hits.iter().map(|h| ix.full_path(h.idx)).collect())
+    (
+        r.total,
+        r.hits.iter().map(|h| ix.full_path(h.idx)).collect(),
+    )
 }
 
 /// Arena-prefiltered (text, wildcard, ext, OR) and unfiltered queries.
-const QUERIES: [&str; 7] = ["laporan", "école", "*.pdf", "ext:js", "cucu|x.pdf", r"users\", "size:>100"];
+const QUERIES: [&str; 7] = [
+    "laporan",
+    "école",
+    "*.pdf",
+    "ext:js",
+    "cucu|x.pdf",
+    r"users\",
+    "size:>100",
+];
 
 fn assert_same(a: &VolumeIndex, b: &VolumeIndex) {
     assert_eq!(a.info(), b.info());
@@ -132,7 +160,10 @@ fn loaded_index_stays_mutable() {
     assert!(back.remove_link(70, 30, "x.pdf"));
     back.insert(raw(300, 31, "baru.pdf", false));
     assert_eq!(back.live_len(), live - 1);
-    assert_eq!(results(&back, "*.pdf").1, [r"C:\Users\Siti\baru.pdf", r"C:\Users\Siti\y.pdf"]);
+    assert_eq!(
+        results(&back, "*.pdf").1,
+        [r"C:\Users\Siti\baru.pdf", r"C:\Users\Siti\y.pdf"]
+    );
 }
 
 #[test]
@@ -192,7 +223,10 @@ fn save_replaces_and_leaves_no_tmp() {
     std::fs::write(dir.file(), b"old").unwrap();
     save(&sample(), &dir.file()).unwrap();
     save(&sample(), &dir.file()).unwrap();
-    let names: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let names: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     assert_eq!(names, ["index-0000abcd.bin"]);
     assert!(load(&dir.file()).is_ok());
 }
@@ -204,11 +238,20 @@ fn header_errors() {
         std::fs::write(dir.file(), bytes).unwrap();
         load(&dir.file())
     };
-    assert!(matches!(load(&dir.0.join("absent.bin")), Err(PersistError::Io(_))));
-    assert!(matches!(load_bytes(b"NOTANIDX\x01\0\0\0xxxx"), Err(PersistError::BadMagic)));
+    assert!(matches!(
+        load(&dir.0.join("absent.bin")),
+        Err(PersistError::Io(_))
+    ));
+    assert!(matches!(
+        load_bytes(b"NOTANIDX\x01\0\0\0xxxx"),
+        Err(PersistError::BadMagic)
+    ));
     assert!(matches!(load_bytes(b"hi"), Err(PersistError::BadMagic)));
     assert!(matches!(load_bytes(b""), Err(PersistError::Corrupt(_))));
-    assert!(matches!(load_bytes(b"CARIIDX\0\x63\0\0\0"), Err(PersistError::Version { found: 99 })));
+    assert!(matches!(
+        load_bytes(b"CARIIDX\0\x63\0\0\0"),
+        Err(PersistError::Version { found: 99 })
+    ));
 }
 
 #[test]
@@ -218,7 +261,11 @@ fn every_truncation_is_corrupt() {
     let good = std::fs::read(dir.file()).unwrap();
     for len in 0..good.len() {
         std::fs::write(dir.file(), &good[..len]).unwrap();
-        assert!(matches!(load(&dir.file()), Err(PersistError::Corrupt(_))), "length {len} of {}", good.len());
+        assert!(
+            matches!(load(&dir.file()), Err(PersistError::Corrupt(_))),
+            "length {len} of {}",
+            good.len()
+        );
     }
 }
 

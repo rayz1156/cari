@@ -1692,7 +1692,12 @@ mod tests {
         }
 
         fn link_id(&self, parent_frn: u64, name: &str) -> io::Result<u64> {
-            match self.disk.lock().unwrap().get(&(parent_frn, name.to_string())) {
+            match self
+                .disk
+                .lock()
+                .unwrap()
+                .get(&(parent_frn, name.to_string()))
+            {
                 Some(Ok(id)) => Ok(*id),
                 Some(Err(kind)) => Err((*kind).into()),
                 None => Err(io::ErrorKind::NotFound.into()),
@@ -1801,7 +1806,12 @@ mod tests {
     fn hard_link_removal_is_checked_on_disk() {
         // File 70 has three links in the root; file 71 one.
         let mut vol = fast_volume(&[], usn(1, 100));
-        for (frn, name) in [(70, "a.txt"), (70, "b.txt"), (70, "c.txt"), (71, "satu.txt")] {
+        for (frn, name) in [
+            (70, "a.txt"),
+            (70, "b.txt"),
+            (70, "c.txt"),
+            (71, "satu.txt"),
+        ] {
             vol.index.insert(raw(frn, ROOT_FRN, name, false));
         }
         let src = FakeJournal::new(vec![Ok((
@@ -1818,7 +1828,10 @@ mod tests {
         ))]);
         src.disk.lock().unwrap().extend([
             ((ROOT_FRN, "a.txt".to_string()), Ok(70)),
-            ((ROOT_FRN, "c.txt".to_string()), Err(io::ErrorKind::PermissionDenied)),
+            (
+                (ROOT_FRN, "c.txt".to_string()),
+                Err(io::ErrorKind::PermissionDenied),
+            ),
             ((ROOT_FRN, "d.txt".to_string()), Ok(70)),
         ]);
         let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
@@ -1840,14 +1853,22 @@ mod tests {
         }
         let src = FakeJournal::new(vec![Ok((usn(1, 200), vec![link_change(70, "b.txt", 110)]))]);
         // b.txt now names file 99, created after the link was removed.
-        src.disk.lock().unwrap().insert((ROOT_FRN, "b.txt".to_string()), Ok(99));
+        src.disk
+            .lock()
+            .unwrap()
+            .insert((ROOT_FRN, "b.txt".to_string()), Ok(99));
         let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
         assert!(wait_until(
             || read(&r.svc.volumes()[0]).index().usn == Some(usn(1, 200))
         ));
         let set = r.svc.volumes();
         let v = read(&set[0]);
-        let links: Vec<&str> = v.index().find(70).iter().map(|&s| v.index().name(s)).collect();
+        let links: Vec<&str> = v
+            .index()
+            .find(70)
+            .iter()
+            .map(|&s| v.index().name(s))
+            .collect();
         assert_eq!(links, ["a.txt"]);
         drop(v);
         drop(set);
@@ -1863,18 +1884,28 @@ mod tests {
         vol.index.insert(raw(60, ROOT_FRN, "lama", true));
         vol.index.insert(raw(70, 60, "a.txt", false));
         vol.index.insert(raw(70, ROOT_FRN, "b.txt", false));
-        let record = UsnRecord { parent_frn: 60, ..link_change(70, "a.txt", 110) };
+        let record = UsnRecord {
+            parent_frn: 60,
+            ..link_change(70, "a.txt", 110)
+        };
         let src = FakeJournal::new(vec![Ok((usn(1, 200), vec![record]))]);
         // The disk knows the link only under the folder's new name, which
         // a lookup by path from the index (Z:\lama\a.txt) would miss.
-        src.disk.lock().unwrap().insert((60, "a.txt".to_string()), Ok(70));
+        src.disk
+            .lock()
+            .unwrap()
+            .insert((60, "a.txt".to_string()), Ok(70));
         let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
         assert!(wait_until(
             || read(&r.svc.volumes()[0]).index().usn == Some(usn(1, 200))
         ));
         let set = r.svc.volumes();
         let v = read(&set[0]);
-        assert_eq!(v.index().find(70).len(), 2, "a link that still exists was removed");
+        assert_eq!(
+            v.index().find(70).len(),
+            2,
+            "a link that still exists was removed"
+        );
         drop(v);
         drop(set);
         stop(r, &src);
@@ -1886,7 +1917,10 @@ mod tests {
         vol.index.insert(raw(60, ROOT_FRN, "lama", true));
         vol.index.insert(raw(70, 60, "a.txt", false));
         vol.index.insert(raw(70, ROOT_FRN, "b.txt", false));
-        let record = UsnRecord { parent_frn: 60, ..link_change(70, "a.txt", 110) };
+        let record = UsnRecord {
+            parent_frn: 60,
+            ..link_change(70, "a.txt", 110)
+        };
         let src = FakeJournal::new(vec![Ok((usn(1, 200), vec![record]))]);
         let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
         assert!(wait_until(
@@ -1894,7 +1928,12 @@ mod tests {
         ));
         let set = r.svc.volumes();
         let v = read(&set[0]);
-        let links: Vec<&str> = v.index().find(70).iter().map(|&s| v.index().name(s)).collect();
+        let links: Vec<&str> = v
+            .index()
+            .find(70)
+            .iter()
+            .map(|&s| v.index().name(s))
+            .collect();
         assert_eq!(links, ["b.txt"]);
         drop(v);
         drop(set);
@@ -2161,7 +2200,9 @@ mod tests {
         assert!(read(&set[0]).dirty.load(Ordering::Relaxed));
         assert_eq!(
             read(&set[0]).warnings,
-            [LoadWarning::SaveFailed { detail: "disk full".into() }]
+            [LoadWarning::SaveFailed {
+                detail: "disk full".into()
+            }]
         );
     }
 
@@ -2175,7 +2216,9 @@ mod tests {
         read(vol).dirty.store(true, Ordering::Relaxed);
         assert!(saver.save_with(vol, &|ix, path| persist::save_owned(ix, path)));
         assert!(read(vol).warnings.is_empty(), "{:?}", read(vol).warnings);
-        let cari_ipc::proto::Response::Status { volumes } = svc.status() else { panic!() };
+        let cari_ipc::proto::Response::Status { volumes } = svc.status() else {
+            panic!()
+        };
         assert!(volumes[0].warnings.is_empty());
     }
 
