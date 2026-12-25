@@ -261,6 +261,7 @@ name = "cari-ui"
 version = "0.1.0"
 dependencies = [
  "cari-core",
+ "cari-ipc",
  "eframe",
  "windows-sys 0.59.0",
 ]

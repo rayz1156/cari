@@ -12,7 +12,7 @@ pub enum Lang {
 
 /// Message identifiers. Templates may contain placeholders in braces (`{pos}`,
 /// `{detail}`, `{n}`, `{total}`, `{ms}`, `{root}`, `{roots}`, `{age}`,
-/// `{mode}`), which the caller substitutes.
+/// `{mode}`, `{shown}`, `{indexed}`), which the caller substitutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Msg {
     ErrUnclosedQuote,
@@ -73,6 +73,9 @@ pub enum Msg {
     /// The running indexer is an older version that this CLI cannot talk
     /// to; the volumes are loaded here instead.
     WarnOldIndexer,
+    /// Status line of the search window: `{shown}` rows loaded of `{total}`
+    /// hits, `{indexed}` entries searched, `{ms}` milliseconds.
+    UiStatus,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -173,6 +176,12 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         }
         (Lang::En, Msg::WarnOldIndexer) => {
             "The running indexer is an older version; loading the index here instead"
+        }
+        (Lang::Ms, Msg::UiStatus) => {
+            "{shown} daripada {total} hasil · {indexed} fail diindeks · {ms} ms"
+        }
+        (Lang::En, Msg::UiStatus) => {
+            "{shown} of {total} results · {indexed} files indexed · {ms} ms"
         }
     }
 }

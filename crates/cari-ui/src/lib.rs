@@ -2,6 +2,7 @@
 //! results, the backend and shell actions follow in later tasks.
 
 pub mod fonts;
+pub mod state;
 
 use cari_core::i18n::{Lang, Msg, t};
 use eframe::egui;

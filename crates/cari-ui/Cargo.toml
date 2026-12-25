@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 cari-core = { path = "../cari-core" }
+cari-ipc = { path = "../cari-ipc" }
 # No accesskit, clipboard or system font provider: they add size and Cari
 # loads its own fonts (see fonts.rs).
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
