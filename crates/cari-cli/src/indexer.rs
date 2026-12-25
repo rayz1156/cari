@@ -619,9 +619,14 @@ fn connection(ctx: &Ctx, mut conn: PipeConn, client_sid: &str, id: ConnId) {
     let (tx, rx) = mpsc::sync_channel::<(Request, Arc<AtomicBool>)>(QUEUE);
     let reading = {
         let current = Arc::clone(&current);
+        let stopper = Stopper {
+            stop: Arc::clone(&ctx.stop),
+            waker: ctx.waker.clone(),
+            id,
+        };
         thread::Builder::new()
             .name(format!("cari-conn-{}-read", id.0))
-            .spawn(move || read_requests(reader, &current, &tx))
+            .spawn(move || read_requests(reader, &current, &tx, &stopper))
     };
     let reading = match reading {
         Ok(h) => h,
@@ -664,7 +669,8 @@ fn connection(ctx: &Ctx, mut conn: PipeConn, client_sid: &str, id: ConnId) {
             break;
         }
         if stop_after {
-            log(Level::Info, "shutdown requested");
+            // Already asked by the reader; this covers nothing new but
+            // keeps the stop next to its answer.
             ctx.request_stop();
             break;
         }
@@ -674,14 +680,47 @@ fn connection(ctx: &Ctx, mut conn: PipeConn, client_sid: &str, id: ConnId) {
     let _ = reading.join();
 }
 
+/// Stops the indexer from a connection's reader thread.
+struct Stopper {
+    stop: Arc<AtomicBool>,
+    waker: PipeWaker,
+    id: ConnId,
+}
+
+impl Stopper {
+    fn request(&self) {
+        log(
+            Level::Info,
+            &format!("connection {}: shutdown requested", self.id.0),
+        );
+        self.stop.store(true, Ordering::SeqCst);
+        self.waker.wake();
+    }
+}
+
 /// Reads requests into `tx` until the connection ends or a frame is bad. A
 /// search makes the search before it stop.
+///
+/// A `Shutdown` on an accepted connection stops the indexer as soon as it
+/// is read, not when its turn to be answered comes: the answer to a
+/// request queued before it (a search the client gave up on) may fail to
+/// be written, which ends the connection before the `Shutdown` is reached.
 fn read_requests(
     mut reader: PipeConn,
     current: &Current,
     tx: &mpsc::SyncSender<(Request, Arc<AtomicBool>)>,
+    stopper: &Stopper,
 ) {
+    let mut first = true;
+    let mut accepted = false;
     while let Ok(req) = read_frame::<_, Request>(&mut reader, MAX_REQUEST) {
+        if first {
+            first = false;
+            accepted = refuse_first(&req).is_none();
+        }
+        if accepted && matches!(req, Request::Shutdown) {
+            stopper.request();
+        }
         let flag = if matches!(req, Request::Search(_)) {
             let fresh = Arc::new(AtomicBool::new(false));
             let old = std::mem::replace(

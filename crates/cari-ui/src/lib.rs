@@ -306,7 +306,7 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
             .with_min_inner_size([420.0, 240.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let ran = eframe::run_native(
         "Cari",
         native,
         Box::new(move |cc| {
@@ -411,7 +411,11 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // An Exit during an indexer launch finishes stopping it here, with the
+    // window gone.
+    backend::finish_exit();
+    ran
 }
 
 /// The window's `HWND` (0 if it cannot be had).

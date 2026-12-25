@@ -466,6 +466,27 @@ fn session_end_saves_and_exits() {
 }
 
 #[test]
+fn shutdown_behind_an_unwritable_answer_still_stops() {
+    let f = Fixture::new("exitbusy");
+    let mut ix = f.start();
+    let mut c = connect(&f.pipe);
+    assert!(matches!(hello(&mut c), Response::Hello { .. }));
+    // A search in flight, then Shutdown, then the client is gone before
+    // either is answered (the window's Exit): the search's answer cannot be
+    // written, which ends the connection before the Shutdown's turn.
+    write_frame(&mut c, &search_req(1, "laporan", 100), MAX_REQUEST).unwrap();
+    write_frame(&mut c, &Request::Shutdown, MAX_REQUEST).unwrap();
+    drop(c);
+    let status = ix.wait(Duration::from_secs(15));
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(0),
+        "the indexer kept running: {}",
+        f.log()
+    );
+}
+
+#[test]
 fn settings_invalid_file_uses_defaults_and_logs_warning() {
     let f = Fixture::new("badsettings");
     std::fs::write(f.data.0.join("settings.toml"), "hotkey = = = [").unwrap();

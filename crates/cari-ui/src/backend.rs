@@ -41,11 +41,23 @@
 //! [`Event::Ready`] with `restart`, and sends the search on screen again
 //! ([`UiState::restart`](crate::state::UiState::restart)); requests sent in
 //! between are dropped.
+//!
+//! # Exit
+//!
+//! The tray's Exit sends `Shutdown`; when the window then closes, the
+//! worker waits up to [`STOP_REPLY_WAIT`] for its answer before it closes
+//! the connection, so the request is not lost with it. An Exit while an
+//! indexer is being launched (UAC, then up to [`LAUNCH_HELLO_TIMEOUT`] for
+//! its first answer) cannot reach that indexer yet: the launch carries on
+//! after the window has closed, and once the new indexer answers it is told
+//! to stop (`Shutdown`) instead of being used. The process stays (with no
+//! window and no tray) until then, at most the launch's own limits;
+//! [`finish_exit`] is that wait, called once the window is gone.
 
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -81,6 +93,9 @@ pub const PROBE_FAST_FOR: Duration = Duration::from_secs(60);
 pub const PROBE_SLOW: Duration = Duration::from_secs(30);
 /// Longest wait for the worker to stop when the window closes.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
+/// On Exit, how long the window waits for the indexer to answer
+/// `Shutdown` before it closes the connection.
+pub const STOP_REPLY_WAIT: Duration = Duration::from_secs(2);
 /// Local connection id (one window, one connection).
 const LOCAL_CONN: ConnId = ConnId(1);
 
@@ -271,12 +286,45 @@ struct Ports {
     events: Sender<Event>,
     jobs: Sender<Job>,
     wake: WakeFn,
+    /// The window closed: a launch under way stops the indexer it started.
+    quitting: Arc<AtomicBool>,
+    /// Launches under way (UAC or the new indexer's first answer).
+    launches: Arc<AtomicUsize>,
 }
 
 impl Ports {
+    fn new(events: Sender<Event>, jobs: Sender<Job>, wake: WakeFn) -> Ports {
+        Ports {
+            events,
+            jobs,
+            wake,
+            quitting: Arc::new(AtomicBool::new(false)),
+            launches: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
     fn emit(&self, e: Event) {
         let _ = self.events.send(e);
         (self.wake)();
+    }
+
+    fn quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    /// Counts a launch as under way until the guard drops.
+    fn launch_guard(&self) -> LaunchGuard {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        LaunchGuard(Arc::clone(&self.launches))
+    }
+}
+
+/// See [`Ports::launch_guard`].
+struct LaunchGuard(Arc<AtomicUsize>);
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -326,6 +374,7 @@ impl Backend {
             Err(e) => {
                 log(Level::Info, &format!("no indexer: {e}"));
                 if deps.may_launch && (deps.is_admin_member)() {
+                    let _launching = ports.launch_guard();
                     match (deps.launch_indexer_elevated)() {
                         Ok(LaunchOutcome::Started) => {
                             if let Some(link) = launched(deps, ports, generation) {
@@ -337,6 +386,10 @@ impl Backend {
                     }
                 }
             }
+        }
+        if ports.quitting() {
+            // The window closed meanwhile: nothing to load for.
+            return Backend::Local(LocalIndex::empty(deps, ports));
         }
         Backend::Local(LocalIndex::start(settings, deps, ports))
     }
@@ -357,7 +410,8 @@ impl Backend {
     }
 }
 
-/// Connects to an indexer just launched.
+/// Connects to an indexer just launched. When the window closed meanwhile,
+/// the indexer is told to stop instead (see the module notes on Exit).
 fn launched(deps: &BackendDeps, ports: &Ports, generation: u64) -> Option<Link> {
     let conn = match (deps.connect)(&deps.pipe_name, deps.launch_wait) {
         Ok(conn) => conn,
@@ -367,6 +421,14 @@ fn launched(deps: &BackendDeps, ports: &Ports, generation: u64) -> Option<Link> 
         }
     };
     match Link::open(conn, deps, deps.launch_hello_timeout, ports, generation) {
+        Ok(mut link) if ports.quitting() => {
+            log(
+                Level::Info,
+                "Cari exited while the indexer started: stopping it",
+            );
+            link.stop_indexer(STOP_REPLY_WAIT);
+            None
+        }
         Ok(link) => Some(link),
         Err(e) => {
             log(Level::Warn, &format!("launched indexer not usable: {e}"));
@@ -504,6 +566,33 @@ impl Link {
         self.alive.load(Ordering::SeqCst)
     }
 
+    /// Waits up to `limit` for every request sent to be answered; `false`
+    /// when time ran out or the connection broke first.
+    fn drain(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        loop {
+            if lock(&self.sent).is_empty() {
+                return true;
+            }
+            if !self.is_alive() || Instant::now() >= until {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Sends `Shutdown` and waits up to `limit` for the answer.
+    fn stop_indexer(&mut self, limit: Duration) {
+        match self.send(&Request::Shutdown) {
+            Ok(()) => {
+                if !self.drain(limit) {
+                    log(Level::Warn, "the indexer did not answer Shutdown in time");
+                }
+            }
+            Err(e) => log(Level::Warn, &format!("Shutdown not sent: {e}")),
+        }
+    }
+
     fn close(mut self) {
         self.shut();
     }
@@ -541,6 +630,21 @@ pub struct LocalIndex {
 }
 
 impl LocalIndex {
+    /// Nothing loaded (the window closed before there was anything to
+    /// load for).
+    fn empty(deps: &BackendDeps, ports: &Ports) -> LocalIndex {
+        LocalIndex {
+            svc: Service::with_privacy(Vec::new(), std::env::temp_dir(), PrivacyMasks::default()),
+            live: None,
+            sid: deps.client_sid.clone(),
+            load: Arc::clone(&deps.load_local),
+            ports: ports.clone(),
+            reloading: None,
+            pending: None,
+            _hold: None,
+        }
+    }
+
     /// Loads the saved indexes (`rescan` false: the volumes are walked again
     /// only where there is none).
     fn start(settings: &Settings, deps: &BackendDeps, ports: &Ports) -> LocalIndex {
@@ -657,8 +761,12 @@ pub struct BackendHandle {
     events: Receiver<Event>,
     /// Cancel flag of the newest search sent.
     current: Arc<AtomicBool>,
-    done: Receiver<()>,
+    done: Option<Receiver<()>>,
     worker: Option<JoinHandle<()>>,
+    quitting: Arc<AtomicBool>,
+    launches: Arc<AtomicUsize>,
+    /// Longest an exit may wait for a launch under way.
+    launch_limit: Duration,
 }
 
 impl BackendHandle {
@@ -669,11 +777,11 @@ impl BackendHandle {
         let (jobs, job_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let (done_tx, done) = mpsc::channel();
-        let ports = Ports {
-            events: event_tx,
-            jobs: jobs.clone(),
-            wake,
-        };
+        let ports = Ports::new(event_tx, jobs.clone(), wake);
+        let quitting = Arc::clone(&ports.quitting);
+        let launches = Arc::clone(&ports.launches);
+        let launch_limit =
+            deps.launch_wait + deps.launch_hello_timeout + STOP_REPLY_WAIT + QUIT_WAIT;
         let worker = thread::Builder::new()
             .name("cari-ui-backend".into())
             .spawn(move || {
@@ -684,8 +792,11 @@ impl BackendHandle {
             jobs,
             events,
             current: Arc::new(AtomicBool::new(false)),
-            done,
+            done: Some(done),
             worker: Some(worker),
+            quitting,
+            launches,
+            launch_limit,
         })
     }
 
@@ -722,16 +833,45 @@ impl BackendHandle {
 }
 
 impl Drop for BackendHandle {
-    /// Stops the worker (local mode saves its indexes). A worker still busy
+    /// Stops the worker (local mode saves its indexes; a `Shutdown` sent
+    /// last gets [`STOP_REPLY_WAIT`] for its answer). A worker still busy
     /// after [`QUIT_WAIT`] (a load, an indexer that keeps it waiting) is
-    /// left to end with the process.
+    /// left to end with the process. While a launch is under way the wait
+    /// moves to [`finish_exit`], after the window is gone.
     fn drop(&mut self) {
+        self.quitting.store(true, Ordering::SeqCst);
         let _ = self.jobs.send(Job::Quit);
-        if self.done.recv_timeout(QUIT_WAIT).is_ok()
-            && let Some(w) = self.worker.take()
-        {
-            let _ = w.join();
+        let Some(done) = self.done.take() else {
+            return;
+        };
+        let launching = || self.launches.load(Ordering::SeqCst) > 0;
+        if !launching() {
+            if done.recv_timeout(QUIT_WAIT).is_ok() {
+                if let Some(w) = self.worker.take() {
+                    let _ = w.join();
+                }
+                return;
+            }
+            if !launching() {
+                return;
+            }
         }
+        *lock(&PENDING_EXIT) = Some((done, Instant::now() + self.launch_limit));
+    }
+}
+
+/// A worker still finishing a launch when the window closed: its done
+/// signal and the latest time to wait for it.
+static PENDING_EXIT: Mutex<Option<(Receiver<()>, Instant)>> = Mutex::new(None);
+
+/// Waits for a worker that was finishing a launch when the window closed
+/// (see the module notes on Exit). Call once the window is gone; returns at
+/// once when there is none.
+pub fn finish_exit() {
+    let pending = lock(&PENDING_EXIT).take();
+    if let Some((done, until)) = pending {
+        log(Level::Info, "waiting for the indexer launch to finish");
+        let _ = done.recv_timeout(until.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -755,6 +895,9 @@ struct Worker {
     probe_logged: bool,
     /// A launch from the banner is under way.
     launching: bool,
+    /// `Shutdown` was sent to the indexer (Exit): its answer is waited for
+    /// before the connection closes.
+    stop_sent: bool,
     /// The window closed.
     quit: bool,
 }
@@ -774,6 +917,7 @@ impl Worker {
             probe_at: None,
             probe_logged: false,
             launching: false,
+            stop_sent: false,
             quit: false,
         }
     }
@@ -808,8 +952,40 @@ impl Worker {
                 Job::Quit => self.quit = true,
             }
         }
+        if self.launching {
+            self.wait_for_launch();
+        }
         if let Some(b) = self.backend.take() {
+            if self.stop_sent
+                && let Backend::Pipe(link) = &b
+                && !link.drain(STOP_REPLY_WAIT)
+            {
+                log(Level::Warn, "the indexer did not answer Shutdown in time");
+            }
             b.stop();
+        }
+    }
+
+    /// The window closed while the banner's launch runs: waits for it (it
+    /// stops the indexer it started), within the launch's own limits.
+    fn wait_for_launch(&mut self) {
+        let until = Instant::now()
+            + self.deps.launch_wait
+            + self.deps.launch_hello_timeout
+            + STOP_REPLY_WAIT;
+        loop {
+            match self
+                .jobs
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                // Started just before the window closed: stop it too.
+                Ok(Job::Launched(Ok(mut link), _)) => {
+                    link.stop_indexer(STOP_REPLY_WAIT);
+                    return;
+                }
+                Ok(Job::Launched(..)) | Err(_) => return,
+                Ok(_) => {}
+            }
         }
     }
 
@@ -887,6 +1063,9 @@ impl Worker {
         }
         match &mut self.backend {
             Some(Backend::Pipe(link)) => {
+                if matches!(req, Request::Shutdown) {
+                    self.stop_sent = true;
+                }
                 // A failed write is noticed by the reader too (the
                 // connection is shut here), which reports the loss.
                 if let Err(e) = link.send(&req) {
@@ -1007,9 +1186,11 @@ impl Worker {
         let deps = self.deps.clone();
         let ports = self.ports.clone();
         let generation = self.next_gen();
+        let guard = ports.launch_guard();
         let spawned = thread::Builder::new()
             .name("cari-ui-launch".into())
             .spawn(move || {
+                let _launching = guard;
                 let r = match (deps.launch_indexer_elevated)() {
                     Ok(LaunchOutcome::Started) => {
                         launched(&deps, &ports, generation).ok_or(LaunchProblem::NoAnswer)
@@ -1175,11 +1356,7 @@ mod tests {
     fn ports() -> (Ports, Receiver<Event>, Receiver<Job>) {
         let (events, event_rx) = mpsc::channel();
         let (jobs, job_rx) = mpsc::channel();
-        let ports = Ports {
-            events,
-            jobs,
-            wake: Arc::new(|| {}),
-        };
+        let ports = Ports::new(events, jobs, Arc::new(|| {}));
         (ports, event_rx, job_rx)
     }
 
@@ -1310,6 +1487,100 @@ mod tests {
             is_dir: false,
             stale: false,
         }
+    }
+
+    #[test]
+    fn exit_waits_for_the_answer_to_shutdown() {
+        let pipe = pipe_name("exitwait");
+        let (written_tx, written) = mpsc::channel();
+        let server = fake(&pipe, 1, move |_, conn| {
+            while let Ok(req) = read_frame::<_, Request>(conn, MAX_REQUEST) {
+                let resp = match req {
+                    Request::Hello { .. } => hello(true),
+                    Request::Shutdown => {
+                        // A slow answer: the window must still be there.
+                        thread::sleep(Duration::from_millis(300));
+                        let ok = write_frame(conn, &Response::Ok, MAX_RESPONSE).is_ok();
+                        let _ = written_tx.send(ok);
+                        return;
+                    }
+                    _ => Response::Ok,
+                };
+                if write_frame(conn, &resp, MAX_RESPONSE).is_err() {
+                    return;
+                }
+            }
+        });
+        let d = deps(&pipe, Arc::new(|_: &Settings, _| panic!("no local mode")));
+        let mut h = BackendHandle::start(Settings::default(), d, Arc::new(|| {})).unwrap();
+        until(&h, Duration::from_secs(10), |e| {
+            matches!(
+                e,
+                Event::Ready {
+                    mode: Mode::Fast,
+                    ..
+                }
+            )
+        });
+        h.send(Request::Shutdown);
+        drop(h);
+        assert_eq!(
+            written.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the connection closed before the indexer answered Shutdown"
+        );
+        server.join().unwrap();
+    }
+
+    fn launch_started() -> io::Result<LaunchOutcome> {
+        Ok(LaunchOutcome::Started)
+    }
+
+    #[test]
+    fn exit_during_the_launch_wait_stops_the_launched_indexer() {
+        let pipe = pipe_name("exitlaunch");
+        let (got_tx, got) = mpsc::channel();
+        let server = fake(&pipe, 1, move |_, conn| {
+            // A fresh indexer answers Hello only once its volumes are read.
+            let Ok(Request::Hello { .. }) = read_frame::<_, Request>(conn, MAX_REQUEST) else {
+                return;
+            };
+            thread::sleep(Duration::from_millis(800));
+            if write_frame(conn, &hello(true), MAX_RESPONSE).is_err() {
+                return;
+            }
+            if let Ok(req) = read_frame::<_, Request>(conn, MAX_REQUEST) {
+                let _ = write_frame(conn, &Response::Ok, MAX_RESPONSE);
+                let _ = got_tx.send(req);
+            }
+        });
+        let mut d = deps(&pipe, Arc::new(|_: &Settings, _| panic!("no local mode")));
+        d.is_admin_member = admin;
+        d.launch_indexer_elevated = launch_started;
+        // No indexer at first; the launched one opens the pipe.
+        let calls = Arc::new(AtomicU32::new(0));
+        d.connect = Arc::new(move |name: &str, wait: Duration| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(io::Error::new(io::ErrorKind::NotFound, "not running"))
+            } else {
+                PipeClient::connect(name, wait)
+            }
+        });
+        let h = BackendHandle::start(Settings::default(), d, Arc::new(|| {})).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        drop(h);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "closing the window must not wait for the launch"
+        );
+        finish_exit();
+        assert_eq!(
+            got.recv_timeout(Duration::from_secs(5)),
+            Ok(Request::Shutdown),
+            "the launched indexer was not told to stop"
+        );
+        server.join().unwrap();
     }
 
     /// Answers Hello and searches (one fixed row) until the client leaves.
@@ -1698,12 +1969,14 @@ mod tests {
         loop {
             seq += 1;
             h.send(search(seq, "rahsia"));
-            let seen = until(
-                &h,
-                Duration::from_secs(10),
-                |e| matches!(rows_of(e), Some((s, _)) if s == seq),
-            );
-            if !rows_of(seen.last().unwrap()).unwrap().1.is_empty() {
+            // The last reload's volumes may replace the set while this
+            // search runs (the loader counts itself finished just before
+            // they are set): an empty Error then means "search again".
+            let seen = until(&h, Duration::from_secs(10), |e| {
+                matches!(rows_of(e), Some((s, _)) if s == seq)
+                    || matches!(e, Event::Response(Response::Error { seq: s, .. }) if *s == seq)
+            });
+            if rows_of(seen.last().unwrap()).is_some_and(|(_, rows)| !rows.is_empty()) {
                 break;
             }
             assert!(Instant::now() < deadline, "the file was not found again");
