@@ -4,17 +4,22 @@
 //! A mask belongs to one [`Volume::generation`]. When the generation
 //! changes the mask is recomputed on next use; concurrent searches for the
 //! same SID and volume wait for one computation instead of each doing it.
-//! Between a change to the index and the bump of its generation, slots
-//! added since the mask was computed lie beyond its length and count as
-//! hidden (`cari_core::search` fails closed), and moved folders are caught
-//! by the per-row path check that uses [`Mask::rules`].
+//!
+//! Computing a mask has two parts. [`PrivacyMasks::hidden_paths`] reads the
+//! machine (registry ProfileList, `$Recycle.Bin` and `Users` listings, the
+//! `NTUSER.DAT` scan when the profile list is incomplete) and needs no
+//! index, so callers run it before taking any volume lock. Under the
+//! volume's read lock, [`PrivacyMasks::mask`] then only marks the slots
+//! (`hidden_subtrees`).
 
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cari_core::privacy::{PathRules, hidden_subtrees};
+use cari_win::HiddenPaths;
 use fixedbitset::FixedBitSet;
 
 use crate::service::Volume;
@@ -33,10 +38,22 @@ pub struct Mask {
 /// One mask slot, locked while its mask is being computed.
 type Slot = Arc<Mutex<Option<Arc<Mask>>>>;
 
+/// Reads the hide and allow folders of a volume root for a SID from the
+/// machine: `cari_win::default_hidden_prefixes` outside tests.
+pub type PathsFn = dyn Fn(&str, &str) -> HiddenPaths + Send + Sync;
+
 /// Masks keyed by (client SID, volume number).
-#[derive(Default)]
 pub struct PrivacyMasks {
     slots: Mutex<HashMap<(String, usize), Slot>>,
+    paths: Box<PathsFn>,
+    /// Masks computed so far.
+    computed: AtomicUsize,
+}
+
+impl Default for PrivacyMasks {
+    fn default() -> Self {
+        Self::with_paths(cari_win::default_hidden_prefixes)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -48,25 +65,84 @@ impl PrivacyMasks {
         Self::default()
     }
 
+    /// Masks whose folders come from `paths` instead of the machine.
+    pub fn with_paths(paths: impl Fn(&str, &str) -> HiddenPaths + Send + Sync + 'static) -> Self {
+        PrivacyMasks {
+            slots: Mutex::new(HashMap::new()),
+            paths: Box::new(paths),
+            computed: AtomicUsize::new(0),
+        }
+    }
+
+    /// The folders to hide below volume root `root` from `sid`. Reads the
+    /// machine: call it without holding a volume lock.
+    pub fn hidden_paths(&self, root: &str, sid: &str) -> HiddenPaths {
+        let mut p = (self.paths)(root, sid);
+        if p.incomplete {
+            // Plan 1 carry: a profile kept outside `Users` may be missing
+            // from the hide list, so hide every top-level folder that holds
+            // a profile hive, except the client's own.
+            p.hide.extend(profile_folders(Path::new(root), &p.allow));
+        }
+        p
+    }
+
+    /// Whether the mask of volume `vol` for `sid` is that of `generation`.
+    pub fn is_current(&self, sid: &str, vol: usize, generation: u64) -> bool {
+        let slot = lock(&self.slots).get(&key(sid, vol)).map(Arc::clone);
+        slot.is_some_and(|s| {
+            lock(&s)
+                .as_ref()
+                .is_some_and(|m| m.generation == generation)
+        })
+    }
+
     /// The hidden slots of volume `vol` (whose state is `v`) for `sid`.
+    /// May read the machine while the caller holds `v`'s lock; the service
+    /// uses [`PrivacyMasks::mask`] with folders read beforehand.
     pub fn get(&self, sid: &str, vol: usize, v: &Volume) -> Arc<FixedBitSet> {
-        Arc::clone(&self.mask(sid, vol, v).bits)
+        Arc::clone(&self.mask(sid, vol, v, None).bits)
     }
 
     /// The mask of volume `vol` (whose state is `v`) for `sid`, computed now
-    /// if there is none for `v.generation`.
-    pub fn mask(&self, sid: &str, vol: usize, v: &Volume) -> Arc<Mask> {
-        let key = (sid.to_ascii_uppercase(), vol);
-        let slot = Arc::clone(lock(&self.slots).entry(key).or_default());
+    /// if there is none for `v.generation`, from `paths` (the result of
+    /// [`PrivacyMasks::hidden_paths`] for this volume and SID), or from the
+    /// machine if `paths` is `None`.
+    pub fn mask(
+        &self,
+        sid: &str,
+        vol: usize,
+        v: &Volume,
+        paths: Option<&HiddenPaths>,
+    ) -> Arc<Mask> {
+        let slot = Arc::clone(lock(&self.slots).entry(key(sid, vol)).or_default());
         let mut current = lock(&slot);
         if let Some(m) = current.as_ref()
             && m.generation == v.generation
         {
             return Arc::clone(m);
         }
-        let m = Arc::new(compute(sid, v));
+        let read;
+        let p = match paths {
+            Some(p) => p,
+            None => {
+                read = self.hidden_paths(&v.index.info().root, sid);
+                &read
+            }
+        };
+        let m = Arc::new(Mask {
+            generation: v.generation,
+            bits: Arc::new(hidden_subtrees(&v.index, &p.hide, &p.allow)),
+            rules: Arc::new(PathRules::new(&p.hide, &p.allow)),
+        });
+        self.computed.fetch_add(1, Ordering::Relaxed);
         *current = Some(Arc::clone(&m));
         m
+    }
+
+    /// How many masks have been computed, for tests and diagnostics.
+    pub fn computations(&self) -> usize {
+        self.computed.load(Ordering::Relaxed)
     }
 
     /// Forgets every mask, when the set of volumes is replaced.
@@ -75,21 +151,9 @@ impl PrivacyMasks {
     }
 }
 
-/// The mask of `v` for `sid`, from the machine's current state.
-fn compute(sid: &str, v: &Volume) -> Mask {
-    let root = &v.index.info().root;
-    let mut p = cari_win::default_hidden_prefixes(root, sid);
-    if p.incomplete {
-        // Plan 1 carry: a profile kept outside `Users` may be missing from
-        // the hide list, so hide every top-level folder that holds a
-        // profile hive, except the client's own.
-        p.hide.extend(profile_folders(Path::new(root), &p.allow));
-    }
-    Mask {
-        generation: v.generation,
-        bits: Arc::new(hidden_subtrees(&v.index, &p.hide, &p.allow)),
-        rules: Arc::new(PathRules::new(&p.hide, &p.allow)),
-    }
+/// SIDs compare case-insensitively.
+fn key(sid: &str, vol: usize) -> (String, usize) {
+    (sid.to_ascii_uppercase(), vol)
 }
 
 /// The top-level folders of `root` (lowercased, no trailing backslash) that

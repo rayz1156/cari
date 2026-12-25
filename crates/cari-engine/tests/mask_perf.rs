@@ -9,7 +9,7 @@ use std::time::Instant;
 use cari_core::{FsKind, RawEntry, VolumeIndex, VolumeInfo};
 use cari_engine::load::{LoadedVolume, Mode};
 use cari_engine::privacy::PrivacyMasks;
-use cari_engine::service::{Service, Volume};
+use cari_engine::service::{ConnId, Service, Volume};
 use cari_ipc::proto::{Lang, Response, SearchReq, SortKey};
 
 const ENTRIES: u64 = 2_000_000;
@@ -131,7 +131,7 @@ fn mask_recompute_on_2m_entries() {
         "second search (mask reused)",
     ] {
         let t = Instant::now();
-        let r = svc.search(sid, &req, &AtomicBool::new(false));
+        let r = svc.search(sid, ConnId(1), &req, &AtomicBool::new(false));
         let Response::Results { total, .. } = r else {
             panic!("{r:?}")
         };

@@ -4,26 +4,27 @@
 //!
 //! **Volumes.** The set of volumes is fixed until [`Service::set_volumes`]
 //! replaces it (reindex, hotplug). Each volume sits behind its own
-//! `RwLock`; whoever changes an index takes the write lock and then marks
-//! the change, either with [`Service::bump`] after releasing the lock or by
-//! setting `generation` to [`Service::next_generation`] while holding it.
-//! Generations are unique across the service, so a mask is never reused for
-//! a different index state, even across `set_volumes`. Anything that
-//! renumbers slots (`VolumeIndex::compact`) must set a new generation before
-//! releasing the write lock.
+//! `RwLock`. Every change to an index — live updates (Task 6), compaction,
+//! anything else — goes through [`Service::modify`], which gives the volume
+//! a new generation before releasing the write lock, so no search sees a
+//! changed index with an old generation. Generations are unique across the
+//! service, so a mask is never reused for a different index state, even
+//! across `set_volumes`.
 //!
 //! **Privacy.** Unless the request has `show_all`, each volume is searched
 //! with the client's [`PrivacyMasks`] mask, and every row sent is checked
 //! again against the same rules by its full path, which catches folders
 //! moved into hidden ones since the mask was computed. A row failing that
-//! check is dropped and `total` goes down by one (once per row).
+//! check is dropped and `total` goes down by one (once per row). The
+//! machine reads behind a mask happen before any volume lock is taken.
 //!
-//! **Paging.** The full, sorted result of a client's latest search is kept,
-//! one per client SID; [`Service::page`] serves later rows from it, by
-//! position in that result. Rows dropped by the privacy check leave a gap,
-//! so a client asks for pages by position (`offset + count`), not by the
-//! number of rows it received. A newer search by the same SID, from any
-//! connection, replaces the kept result.
+//! **Paging.** The full, sorted result of a connection's latest search is
+//! kept, one per (client SID, [`ConnId`]); [`Service::page`] serves later
+//! rows from it, by position in that result. A page skips positions whose
+//! rows the client may not see and stops early once its paths reach
+//! [`PAGE_BYTES`], so clients ask for the next page at the response's
+//! `next_offset`, never at `offset + rows.len()`. The server calls
+//! [`Service::close`] when a connection ends.
 //!
 //! **Errors.** A query that does not parse gives `Error` with the parse
 //! message in the request's language. A cancelled search, or a page of a
@@ -36,11 +37,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Instant, SystemTime};
 
-use cari_core::fuzzy::suggest;
-use cari_core::query::{self, Node, Query, Term};
+use cari_core::fuzzy::{suggest, suggestion_term};
+use cari_core::query;
 use cari_core::search::{Hit, SearchOptions, search};
 use cari_core::{FsKind, VolumeIndex};
 use cari_ipc::proto::{HitRow, Response, SearchReq, VolumeStatus};
+use cari_win::HiddenPaths;
 use fixedbitset::FixedBitSet;
 
 use crate::load::{LoadedVolume, Mode};
@@ -51,6 +53,9 @@ use crate::privacy::{Mask, PrivacyMasks};
 const MAX_SUGGESTIONS: usize = 5;
 /// Most rows in one response, whatever the request asks for.
 pub const MAX_PAGE: u32 = 5_000;
+/// A page stops adding rows once their paths reach this many bytes, well
+/// under the 64 MiB response limit.
+pub const PAGE_BYTES: usize = 32 << 20;
 
 /// One loaded volume.
 pub struct Volume {
@@ -65,10 +70,16 @@ pub struct Volume {
     pub generation: u64,
 }
 
+/// One client connection, numbered by the pipe server (or the UI's local
+/// backend), so that two connections of the same user keep separate
+/// results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ConnId(pub u64);
+
 /// The volumes, as one set.
 type VolumeSet = Arc<[RwLock<Volume>]>;
 
-/// A client's latest search, for paging.
+/// A connection's latest search, for paging.
 struct Kept {
     seq: u64,
     /// Every hit, sorted.
@@ -86,9 +97,11 @@ pub struct Service {
     volumes: RwLock<VolumeSet>,
     data_dir: PathBuf,
     masks: PrivacyMasks,
-    /// Latest search per client SID (uppercased).
-    kept: Mutex<HashMap<String, Kept>>,
+    /// Latest search per (client SID uppercased, connection).
+    kept: Mutex<HashMap<(String, ConnId), Kept>>,
     generations: AtomicU64,
+    /// [`PAGE_BYTES`]; smaller in tests.
+    page_bytes: usize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -99,11 +112,21 @@ fn read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     l.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A page of rows.
+struct Page {
+    rows: Vec<HitRow>,
+    /// Positions newly found hidden.
+    newly_dropped: u64,
+    /// Position after the last one covered.
+    next: usize,
+}
+
 /// What a page of rows needs from a search.
 struct Rows<'a> {
     guards: &'a [RwLockReadGuard<'a, Volume>],
     /// One per volume; `None` with `show_all`.
     masks: Option<&'a [Arc<Mask>]>,
+    page_bytes: usize,
 }
 
 impl Rows<'_> {
@@ -136,24 +159,34 @@ impl Rows<'_> {
         })
     }
 
-    /// Rows for `hits[start..end]`. Positions that give no row are added to
-    /// `dropped`; the result is how many were new there.
-    fn page(
-        &self,
-        hits: &[Hit],
-        start: usize,
-        end: usize,
-        dropped: &mut HashSet<u32>,
-    ) -> (Vec<HitRow>, u64) {
-        let mut rows = Vec::with_capacity(end - start);
-        let mut newly = 0;
+    /// Rows for `hits[start..end]`, stopping before a row that would take
+    /// the paths past `page_bytes` (a page always gets its first row).
+    /// Positions that give no row are added to `dropped`.
+    fn page(&self, hits: &[Hit], start: usize, end: usize, dropped: &mut HashSet<u32>) -> Page {
+        let mut rows = Vec::with_capacity(end.saturating_sub(start));
+        let mut newly_dropped = 0;
+        let mut bytes = 0usize;
         for (pos, &hit) in hits.iter().enumerate().take(end).skip(start) {
             match self.row(hit) {
-                Some(r) => rows.push(r),
-                None => newly += u64::from(dropped.insert(pos as u32)),
+                Some(r) => {
+                    if !rows.is_empty() && bytes + r.path.len() > self.page_bytes {
+                        return Page {
+                            rows,
+                            newly_dropped,
+                            next: pos,
+                        };
+                    }
+                    bytes += r.path.len();
+                    rows.push(r);
+                }
+                None => newly_dropped += u64::from(dropped.insert(pos as u32)),
             }
         }
-        (rows, newly)
+        Page {
+            rows,
+            newly_dropped,
+            next: end.max(start),
+        }
     }
 }
 
@@ -161,21 +194,46 @@ fn masked(bits: &FixedBitSet, idx: u32) -> bool {
     idx as usize >= bits.len() || bits.contains(idx as usize)
 }
 
+/// A position as sent to the client.
+fn pos32(pos: usize) -> u32 {
+    u32::try_from(pos).unwrap_or(u32::MAX)
+}
+
 impl Service {
     pub fn new(volumes: Vec<LoadedVolume>, data_dir: PathBuf) -> Arc<Service> {
+        Self::with_privacy(volumes, data_dir, PrivacyMasks::new())
+    }
+
+    /// A service whose masks are `masks` (tests give them fake folders).
+    pub fn with_privacy(
+        volumes: Vec<LoadedVolume>,
+        data_dir: PathBuf,
+        masks: PrivacyMasks,
+    ) -> Arc<Service> {
+        Arc::new(Self::build(volumes, data_dir, masks, PAGE_BYTES))
+    }
+
+    fn build(
+        volumes: Vec<LoadedVolume>,
+        data_dir: PathBuf,
+        masks: PrivacyMasks,
+        page_bytes: usize,
+    ) -> Service {
         let svc = Service {
             volumes: RwLock::new(Arc::from(Vec::new())),
             data_dir,
-            masks: PrivacyMasks::new(),
+            masks,
             kept: Mutex::new(HashMap::new()),
             generations: AtomicU64::new(0),
+            page_bytes,
         };
         svc.set_volumes(volumes);
-        Arc::new(svc)
+        svc
     }
 
-    /// The current set of volumes. A later [`Service::set_volumes`] does
-    /// not change a set already returned.
+    /// The current set of volumes, to read. Change an index only through
+    /// [`Service::modify`]. A later [`Service::set_volumes`] does not change
+    /// a set already returned.
     pub fn volumes(&self) -> Arc<[RwLock<Volume>]> {
         Arc::clone(&read(&self.volumes))
     }
@@ -202,23 +260,77 @@ impl Service {
     }
 
     /// A generation no volume has had.
-    pub fn next_generation(&self) -> u64 {
+    fn next_generation(&self) -> u64 {
         self.generations.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Marks volume `vol`'s index as changed. Takes the volume's write lock,
-    /// so call it after releasing yours.
-    pub fn bump(&self, vol: usize) {
+    /// Runs `f` on volume `vol` under its write lock and gives the volume a
+    /// new generation before the lock is released. The only way to change
+    /// an index: live writers and compaction must use it. `None` if there
+    /// is no volume `vol` (`f` is not run).
+    pub fn modify<R>(&self, vol: usize, f: impl FnOnce(&mut Volume) -> R) -> Option<R> {
         let set = self.volumes();
-        if let Some(v) = set.get(vol) {
-            let generation = self.next_generation();
-            v.write().unwrap_or_else(PoisonError::into_inner).generation = generation;
-        }
+        let mut v = set
+            .get(vol)?
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let r = f(&mut v);
+        v.generation = self.next_generation();
+        Some(r)
     }
 
-    /// Runs `req` for the client `client_sid` and returns its first page,
-    /// or `Error` (see the module notes). Stops early when `cancel` is set.
-    pub fn search(&self, client_sid: &str, req: &SearchReq, cancel: &AtomicBool) -> Response {
+    /// Ends connection `conn`: its kept results are dropped.
+    pub fn close(&self, conn: ConnId) {
+        lock(&self.kept).retain(|(_, c), _| *c != conn);
+    }
+
+    /// The folders behind each volume's mask for `sid`, read from the
+    /// machine before any volume lock is taken; `None` where the mask is
+    /// already current.
+    fn prepare(&self, sid: &str, set: &VolumeSet) -> Vec<Option<HiddenPaths>> {
+        set.iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let (root, generation) = {
+                    let v = read(v);
+                    (v.index.info().root.clone(), v.generation)
+                };
+                (!self.masks.is_current(sid, i, generation))
+                    .then(|| self.masks.hidden_paths(&root, sid))
+            })
+            .collect()
+    }
+
+    /// The masks of `guards` for `sid`; `paths` from [`Service::prepare`].
+    /// A volume changed since `prepare` reuses its folders, which depend on
+    /// the machine, not the index; one whose mask was current then but is
+    /// not now reads them under the lock (rare).
+    fn masks_of(
+        &self,
+        sid: &str,
+        guards: &[RwLockReadGuard<Volume>],
+        paths: &[Option<HiddenPaths>],
+    ) -> Vec<Arc<Mask>> {
+        guards
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                self.masks
+                    .mask(sid, i, g, paths.get(i).and_then(Option::as_ref))
+            })
+            .collect()
+    }
+
+    /// Runs `req` for connection `conn` of client `client_sid` and returns
+    /// its first page, or `Error` (see the module notes). Stops early when
+    /// `cancel` is set.
+    pub fn search(
+        &self,
+        client_sid: &str,
+        conn: ConnId,
+        req: &SearchReq,
+        cancel: &AtomicBool,
+    ) -> Response {
         let started = Instant::now();
         let gone = || Response::Error {
             seq: req.seq,
@@ -234,14 +346,13 @@ impl Service {
             }
         };
         let set = self.volumes();
+        let paths = if req.show_all {
+            Vec::new()
+        } else {
+            self.prepare(client_sid, &set)
+        };
         let guards: Vec<RwLockReadGuard<Volume>> = set.iter().map(read).collect();
-        let masks: Option<Vec<Arc<Mask>>> = (!req.show_all).then(|| {
-            guards
-                .iter()
-                .enumerate()
-                .map(|(i, g)| self.masks.mask(client_sid, i, g))
-                .collect()
-        });
+        let masks = (!req.show_all).then(|| self.masks_of(client_sid, &guards, &paths));
         let hidden: Vec<Option<&FixedBitSet>> = match &masks {
             Some(m) => m.iter().map(|m| Some(&*m.bits)).collect(),
             None => Vec::new(),
@@ -263,11 +374,12 @@ impl Service {
         let rows_of = Rows {
             guards: &guards,
             masks: masks.as_deref(),
+            page_bytes: self.page_bytes,
         };
         let end = result.hits.len().min(req.page.min(MAX_PAGE) as usize);
         let mut dropped = HashSet::new();
-        let (rows, newly) = rows_of.page(&result.hits, 0, end, &mut dropped);
-        let total = (result.total as u64).saturating_sub(newly);
+        let page = rows_of.page(&result.hits, 0, end, &mut dropped);
+        let total = (result.total as u64).saturating_sub(page.newly_dropped);
         let suggestions = match suggestion_term(&q) {
             Some(term) if total == 0 => {
                 suggest(&indexes, &term, MAX_SUGGESTIONS, &hidden, req.show_system)
@@ -284,7 +396,7 @@ impl Service {
             return gone();
         }
         kept.insert(
-            client_sid.to_ascii_uppercase(),
+            (client_sid.to_ascii_uppercase(), conn),
             Kept {
                 seq: req.seq,
                 hits: Arc::new(result.hits),
@@ -297,8 +409,9 @@ impl Service {
         Response::Results {
             seq: req.seq,
             offset: 0,
+            next_offset: pos32(page.next),
             total,
-            rows,
+            rows: page.rows,
             suggestions,
             elapsed_ms: elapsed_ms(started),
             indexed,
@@ -306,38 +419,45 @@ impl Service {
         }
     }
 
-    /// Rows `offset..offset + count` (at most [`MAX_PAGE`]) of the client's
-    /// latest search, which must be search `seq`.
-    pub fn page(&self, client_sid: &str, seq: u64, offset: u32, count: u32) -> Response {
+    /// Rows from position `offset`, at most `count` (and [`MAX_PAGE`]) of
+    /// them, of the latest search of connection `conn` of `client_sid`,
+    /// which must be search `seq`.
+    pub fn page(
+        &self,
+        client_sid: &str,
+        conn: ConnId,
+        seq: u64,
+        offset: u32,
+        count: u32,
+    ) -> Response {
         let started = Instant::now();
-        let key = client_sid.to_ascii_uppercase();
+        let gone = || Response::Error {
+            seq,
+            message: String::new(),
+        };
+        let key = (client_sid.to_ascii_uppercase(), conn);
         let (hits, set, show_all) = match lock(&self.kept).get(&key) {
             Some(k) if k.seq == seq => (Arc::clone(&k.hits), Arc::clone(&k.set), k.show_all),
-            _ => {
-                return Response::Error {
-                    seq,
-                    message: String::new(),
-                };
-            }
+            _ => return gone(),
+        };
+        let paths = if show_all {
+            Vec::new()
+        } else {
+            self.prepare(client_sid, &set)
         };
         let guards: Vec<RwLockReadGuard<Volume>> = set.iter().map(read).collect();
-        let masks: Option<Vec<Arc<Mask>>> = (!show_all).then(|| {
-            guards
-                .iter()
-                .enumerate()
-                .map(|(i, g)| self.masks.mask(client_sid, i, g))
-                .collect()
-        });
+        let masks = (!show_all).then(|| self.masks_of(client_sid, &guards, &paths));
         let rows_of = Rows {
             guards: &guards,
             masks: masks.as_deref(),
+            page_bytes: self.page_bytes,
         };
         let start = (offset as usize).min(hits.len());
         let end = start
             .saturating_add(count.min(MAX_PAGE) as usize)
             .min(hits.len());
         let mut dropped = HashSet::new();
-        let (rows, _) = rows_of.page(&hits, start, end, &mut dropped);
+        let page = rows_of.page(&hits, start, end, &mut dropped);
         let indexed = guards.iter().map(|g| g.index.live_len() as u64).sum();
         let stale = guards.iter().any(|g| g.stale);
         drop(guards);
@@ -352,19 +472,15 @@ impl Service {
                 }
                 // Replaced meanwhile: these rows belong to a search the
                 // client no longer wants.
-                _ => {
-                    return Response::Error {
-                        seq,
-                        message: String::new(),
-                    };
-                }
+                _ => return gone(),
             }
         };
         Response::Results {
             seq,
             offset,
+            next_offset: pos32(page.next),
             total,
-            rows,
+            rows: page.rows,
             suggestions: Vec::new(),
             elapsed_ms: elapsed_ms(started),
             indexed,
@@ -413,34 +529,12 @@ fn elapsed_ms(started: Instant) -> u32 {
     u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
-/// The word to base "did you mean" on: the longest plain name term that is
-/// not negated (as the command line does).
-fn suggestion_term(q: &Query) -> Option<String> {
-    fn walk<'a>(n: &'a Node, best: &mut Option<&'a str>) {
-        match n {
-            Node::And(v) | Node::Or(v) => v.iter().for_each(|c| walk(c, best)),
-            Node::Not(_) => {}
-            Node::Term(Term::Text {
-                needle,
-                in_path: false,
-            }) => {
-                if best.is_none_or(|b| needle.chars().count() > b.chars().count()) {
-                    *best = Some(needle);
-                }
-            }
-            Node::Term(_) => {}
-        }
-    }
-    let mut best = None;
-    walk(q.root.as_ref()?, &mut best);
-    best.map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
 
     use cari_core::query::parse;
     use cari_core::{FsKind, RawEntry, VolumeIndex, VolumeInfo};
@@ -453,6 +547,13 @@ mod tests {
     const SID: &str = "S-1-5-21-9-9-9-500";
     /// The owner of the fixture's recycle bin.
     const BIN_SID: &str = "S-1-5-21-1-2-3-1001";
+    /// The connection of most tests.
+    const C: ConnId = ConnId(1);
+
+    /// Marks volume 0 as changed, as a writer using `modify` would.
+    fn bump(svc: &Service) {
+        svc.modify(0, |_| ()).unwrap();
+    }
 
     /// A unique temp directory, removed on drop.
     struct Temp(PathBuf);
@@ -491,6 +592,15 @@ mod tests {
     }
 
     fn fixture(tag: &str, build: impl FnOnce(&Path)) -> Fixture {
+        fixture_with(tag, PrivacyMasks::new(), PAGE_BYTES, build)
+    }
+
+    fn fixture_with(
+        tag: &str,
+        masks: PrivacyMasks,
+        page_bytes: usize,
+        build: impl FnOnce(&Path),
+    ) -> Fixture {
         let root = Temp::new(&format!("{tag}-root"));
         build(&root.0);
         let data = Temp::new(&format!("{tag}-data"));
@@ -498,10 +608,34 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(vols.len(), 1);
         Fixture {
-            svc: Service::new(vols, data.0.clone()),
+            svc: Arc::new(Service::build(vols, data.0.clone(), masks, page_bytes)),
             _root: root,
             _data: data,
         }
+    }
+
+    /// A service over one built volume of `files` files named `f<i>.txt`
+    /// in the root, which is the temp folder `root`.
+    fn synthetic(root: &Temp, data: &Temp, files: u64) -> Arc<Service> {
+        let info = VolumeInfo {
+            serial: 0xCA9CE1,
+            root: format!("{}\\", root.0.display()),
+            fs: FsKind::Other("FAT32".into()),
+            root_frn: 1,
+        };
+        let mut raws = vec![RawEntry {
+            is_dir: true,
+            ..file(1, 1, ".")
+        }];
+        raws.extend((0..files).map(|i| file(10 + i, 1, &format!("f{i}.txt"))));
+        let lv = LoadedVolume {
+            index: VolumeIndex::build(info, raws),
+            mode: Mode::Slow,
+            stale: false,
+            save_error: None,
+            warnings: Vec::new(),
+        };
+        Service::new(vec![lv], data.0.clone())
     }
 
     fn req(seq: u64, query: &str, page: u32) -> SearchReq {
@@ -520,6 +654,7 @@ mod tests {
     struct Found {
         seq: u64,
         offset: u32,
+        next_offset: u32,
         total: u64,
         rows: Vec<HitRow>,
         suggestions: Vec<String>,
@@ -530,6 +665,7 @@ mod tests {
             Response::Results {
                 seq,
                 offset,
+                next_offset,
                 total,
                 rows,
                 suggestions,
@@ -537,6 +673,7 @@ mod tests {
             } => Found {
                 seq,
                 offset,
+                next_offset,
                 total,
                 rows,
                 suggestions,
@@ -553,7 +690,7 @@ mod tests {
     }
 
     fn search(svc: &Service, sid: &str, r: &SearchReq) -> Response {
-        svc.search(sid, r, &AtomicBool::new(false))
+        svc.search(sid, C, r, &AtomicBool::new(false))
     }
 
     fn names(rows: &[HitRow]) -> Vec<&str> {
@@ -620,23 +757,20 @@ mod tests {
         // A change after the search does not alter its pages: they come from
         // the search's results, not a new search.
         let (_, dir) = slot_of(&f.svc, r"\Dokumen");
-        f.svc.volumes()[0]
-            .write()
-            .unwrap()
-            .index
-            .insert(file(9_000_000, dir, "fail0000a.txt"));
-        f.svc.bump(0);
+        f.svc
+            .modify(0, |v| v.index.insert(file(9_000_000, dir, "fail0000a.txt")))
+            .unwrap();
 
-        let second = found(f.svc.page(SID, 2, 100, 100));
+        let second = found(f.svc.page(SID, C, 2, 100, 100));
         assert_eq!((second.seq, second.offset, second.total), (2, 100, 250));
         assert_eq!(second.rows, all.rows[100..200]);
-        let tail = found(f.svc.page(SID, 2, 200, 100));
+        let tail = found(f.svc.page(SID, C, 2, 200, 100));
         assert_eq!(tail.rows, all.rows[200..]);
-        assert!(found(f.svc.page(SID, 2, 400, 100)).rows.is_empty());
+        assert!(found(f.svc.page(SID, C, 2, 400, 100)).rows.is_empty());
 
         // Only the latest search of a client is kept, and only for that client.
-        assert_eq!(error(f.svc.page(SID, 1, 100, 100)), (1, String::new()));
-        assert_eq!(error(f.svc.page(BIN_SID, 2, 100, 100)).0, 2);
+        assert_eq!(error(f.svc.page(SID, C, 1, 100, 100)), (1, String::new()));
+        assert_eq!(error(f.svc.page(BIN_SID, C, 2, 100, 100)).0, 2);
     }
 
     #[test]
@@ -645,33 +779,14 @@ mod tests {
         // message and the search's seq; it keeps no results for paging.
         let root = Temp::new("cancel-root");
         let data = Temp::new("cancel-data");
-        let info = VolumeInfo {
-            serial: 0xCA9CE1,
-            root: format!("{}\\", root.0.display()),
-            fs: FsKind::Other("FAT32".into()),
-            root_frn: 1,
-        };
-        let mut raws = vec![RawEntry {
-            is_dir: true,
-            ..file(1, 1, ".")
-        }];
-        raws.extend((0..200_000u64).map(|i| file(10 + i, 1, &format!("f{i}.txt"))));
-        let index = VolumeIndex::build(info, raws);
-        let lv = LoadedVolume {
-            index,
-            mode: Mode::Slow,
-            stale: false,
-            save_error: None,
-            warnings: Vec::new(),
-        };
-        let svc = Service::new(vec![lv], data.0.clone());
+        let svc = synthetic(&root, &data, 200_000);
 
         let cancel = AtomicBool::new(true);
         assert_eq!(
-            error(svc.search(SID, &req(5, "f", 100), &cancel)),
+            error(svc.search(SID, C, &req(5, "f", 100), &cancel)),
             (5, String::new())
         );
-        assert_eq!(error(svc.page(SID, 5, 0, 10)).0, 5);
+        assert_eq!(error(svc.page(SID, C, 5, 0, 10)).0, 5);
 
         let r = found(search(&svc, SID, &req(6, "f", 100)));
         assert_eq!((r.total, r.rows.len()), (200_000, 100));
@@ -715,7 +830,7 @@ mod tests {
             found(search(&f.svc, SID, &req(2, "baru-rahsia", 100))).total,
             0
         );
-        f.svc.bump(0);
+        bump(&f.svc);
         // Recomputed: hidden by the mask itself now.
         assert_eq!(
             found(search(&f.svc, SID, &req(3, "baru-rahsia", 100))).total,
@@ -732,7 +847,7 @@ mod tests {
             found(search(&f.svc, SID, &req(5, "baru-awam", 100))).total,
             0
         );
-        f.svc.bump(0);
+        bump(&f.svc);
         let r = found(search(&f.svc, SID, &req(6, "baru-awam", 100)));
         assert_eq!((r.total, names(&r.rows)), (1, vec!["baru-awam.txt"]));
     }
@@ -801,10 +916,10 @@ mod tests {
                 ..file(a, bin_dir, "a")
             });
         }
-        let next = found(f.svc.page(SID, 1, 5, 5));
+        let next = found(f.svc.page(SID, C, 1, 5, 5));
         assert_eq!((next.total, next.rows.len()), (15, 0));
         // Asking for the same rows again does not count them again.
-        assert_eq!(found(f.svc.page(SID, 1, 5, 5)).total, 15);
+        assert_eq!(found(f.svc.page(SID, C, 1, 5, 5)).total, 15);
     }
 
     #[test]
@@ -874,8 +989,202 @@ mod tests {
         let (vols, errors) = load_roots_in(&data.0, std::slice::from_ref(&other.0), false);
         assert!(errors.is_empty());
         f.svc.set_volumes(vols);
-        assert_eq!(error(f.svc.page(SID, 1, 10, 10)).0, 1);
+        assert_eq!(error(f.svc.page(SID, C, 1, 10, 10)).0, 1);
         let r = found(search(&f.svc, SID, &req(2, "fail", 10)));
         assert_eq!((r.total, names(&r.rows)), (1, vec!["fail-lain.txt"]));
+    }
+
+    #[test]
+    fn modify_changes_generation_before_unlocking() {
+        let f = fixture("modify", |root| touch(root, r"Dokumen\lama.txt"));
+        assert_eq!(found(search(&f.svc, SID, &req(1, "lama", 100))).total, 1);
+        let (_, docs) = slot_of(&f.svc, r"\Dokumen");
+        let before = f.svc.volumes()[0].read().unwrap().generation;
+        let slot = f
+            .svc
+            .modify(0, |v| v.index.insert(file(9_000_003, docs, "segera.txt")))
+            .unwrap();
+        assert!(f.svc.volumes()[0].read().unwrap().generation > before);
+        // Visible at once: the mask was recomputed for the new generation.
+        let r = found(search(&f.svc, SID, &req(2, "segera", 100)));
+        assert_eq!((r.total, names(&r.rows)), (1, vec!["segera.txt"]));
+        assert!(slot > 0);
+        assert!(f.svc.modify(7, |_| ()).is_none());
+    }
+
+    #[test]
+    fn connections_of_one_user_keep_separate_results() {
+        let f = fixture("conns", |root| {
+            hundreds(root);
+            touch(root, r"Dokumen\lama.txt");
+        });
+        let (c1, c2) = (ConnId(1), ConnId(2));
+        let a = AtomicBool::new(false);
+        found(f.svc.search(SID, c1, &req(1, "fail", 10), &a));
+        found(f.svc.search(SID, c2, &req(1, "lama", 10), &a));
+        let p = found(f.svc.page(SID, c1, 1, 10, 10));
+        assert_eq!(names(&p.rows)[0], "fail0010.txt");
+        assert!(found(f.svc.page(SID, c2, 1, 0, 10)).rows.len() == 1);
+        f.svc.close(c1);
+        assert_eq!(error(f.svc.page(SID, c1, 1, 10, 10)).0, 1);
+        assert_eq!(found(f.svc.page(SID, c2, 1, 0, 10)).total, 1);
+    }
+
+    #[test]
+    fn running_search_stops_when_cancelled() {
+        let root = Temp::new("cancel-run-root");
+        let data = Temp::new("cancel-run-data");
+        let svc = synthetic(&root, &data, 400_000);
+        // A path term builds every entry's path: a slow search.
+        let slow = SearchReq {
+            show_all: true,
+            ..req(1, r"tiada\ada", 100)
+        };
+        // One search thread, so that the 64K-slot chunks run one after
+        // another and a cancel can skip the rest; with a thread per chunk
+        // every chunk would already be running.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let t = Instant::now();
+        assert_eq!(pool.install(|| found(search(&svc, SID, &slow))).total, 0);
+        let full = t.elapsed();
+
+        let cancel = AtomicBool::new(false);
+        let t = Instant::now();
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(full / 10);
+                cancel.store(true, Ordering::Relaxed);
+            });
+            pool.install(|| {
+                svc.search(
+                    SID,
+                    C,
+                    &SearchReq {
+                        seq: 2,
+                        ..slow.clone()
+                    },
+                    &cancel,
+                )
+            })
+        });
+        let took = t.elapsed();
+        assert_eq!(error(r), (2, String::new()));
+        assert!(
+            took < full * 3 / 5,
+            "cancelled after {took:?}; a full search takes {full:?}"
+        );
+    }
+
+    #[test]
+    fn incomplete_profile_list_hides_hive_folders() {
+        let build = |root: &Path| {
+            touch(root, r"Siti\NTUSER.DAT");
+            touch(root, r"Siti\nota-siti.txt");
+            touch(root, r"Data\nota-data.txt");
+        };
+        let paths = |incomplete: bool| {
+            PrivacyMasks::with_paths(move |_, _| HiddenPaths {
+                incomplete,
+                ..HiddenPaths::default()
+            })
+        };
+        let f = fixture_with("incomplete", paths(true), PAGE_BYTES, build);
+        let r = found(search(&f.svc, SID, &req(1, "nota", 100)));
+        assert_eq!(names(&r.rows), ["nota-data.txt"]);
+        let f = fixture_with("complete", paths(false), PAGE_BYTES, build);
+        assert_eq!(found(search(&f.svc, SID, &req(1, "nota", 100))).total, 2);
+    }
+
+    #[test]
+    fn concurrent_searches_compute_one_mask() {
+        let slow_paths = PrivacyMasks::with_paths(|root: &str, sid: &str| {
+            std::thread::sleep(Duration::from_millis(50));
+            cari_win::default_hidden_prefixes(root, sid)
+        });
+        let f = fixture_with("coalesce", slow_paths, PAGE_BYTES, hundreds);
+        let start = Barrier::new(8);
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let (svc, start) = (&f.svc, &start);
+                s.spawn(move || {
+                    start.wait();
+                    let r =
+                        svc.search(SID, ConnId(n), &req(1, "fail", 10), &AtomicBool::new(false));
+                    assert_eq!(found(r).total, 250);
+                });
+            }
+        });
+        assert_eq!(f.svc.masks.computations(), 1);
+        // Another client gets its own mask.
+        found(search(&f.svc, BIN_SID, &req(1, "fail", 10)));
+        assert_eq!(f.svc.masks.computations(), 2);
+    }
+
+    #[test]
+    fn pages_are_capped_at_max_page() {
+        let root = Temp::new("cap-root");
+        let data = Temp::new("cap-data");
+        let svc = synthetic(&root, &data, 6_000);
+        let first = found(search(&svc, SID, &req(1, "f", 10_000)));
+        assert_eq!((first.total, first.rows.len()), (6_000, MAX_PAGE as usize));
+        assert_eq!(first.next_offset, MAX_PAGE);
+        let rest = found(svc.page(SID, C, 1, first.next_offset, 10_000));
+        assert_eq!((rest.rows.len(), rest.next_offset), (1_000, 6_000));
+    }
+
+    #[test]
+    fn show_all_results_page_without_filtering() {
+        let f = fixture("show-all-page", |root| {
+            for i in 0..10 {
+                touch(root, &format!(r"$Recycle.Bin\{BIN_SID}\rahsia{i}.txt"));
+            }
+        });
+        let all = SearchReq {
+            show_all: true,
+            ..req(1, "rahsia", 4)
+        };
+        let first = found(search(&f.svc, SID, &all));
+        assert_eq!((first.total, first.rows.len()), (10, 4));
+        let rest = found(f.svc.page(SID, C, 1, first.next_offset, 10));
+        assert_eq!((rest.total, rest.rows.len()), (10, 6));
+        assert_eq!(names(&rest.rows)[0], "rahsia4.txt");
+    }
+
+    #[test]
+    fn page_stops_at_byte_budget_and_resumes_at_next_offset() {
+        let probe = fixture("budget-probe", hundreds);
+        let all = found(search(&probe.svc, SID, &req(1, "fail", 1000))).rows;
+        let all: Vec<String> = names(&all).into_iter().map(String::from).collect();
+        // The budget fixture's root has a name of the same length.
+        let path_len = probe.svc.volumes()[0]
+            .read()
+            .unwrap()
+            .index
+            .info()
+            .root
+            .len()
+            + r"Dokumen\fail0000.txt".len()
+            + "-budget".len()
+            - "-budget-probe".len();
+        // Room for three paths per page.
+        let f = fixture_with("budget", PrivacyMasks::new(), path_len * 3 + 1, hundreds);
+        let first = found(search(&f.svc, SID, &req(1, "fail", 100)));
+        assert_eq!((first.rows.len(), first.next_offset), (3, 3));
+        let mut got: Vec<String> = names(&first.rows).into_iter().map(String::from).collect();
+        let mut next = first.next_offset;
+        while (next as usize) < all.len() {
+            let p = found(f.svc.page(SID, C, 1, next, 100));
+            assert!(!p.rows.is_empty() && p.rows.len() <= 3);
+            got.extend(names(&p.rows).into_iter().map(String::from));
+            next = p.next_offset;
+        }
+        assert_eq!(got, all);
+        // A page always gets one row, even over budget.
+        let tiny = fixture_with("budget-tiny", PrivacyMasks::new(), 1, hundreds);
+        let r = found(search(&tiny.svc, SID, &req(1, "fail", 100)));
+        assert_eq!((r.rows.len(), r.next_offset), (1, 1));
     }
 }

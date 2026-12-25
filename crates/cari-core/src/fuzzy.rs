@@ -4,6 +4,7 @@ use fixedbitset::FixedBitSet;
 use rayon::prelude::*;
 
 use crate::index::VolumeIndex;
+use crate::query::{Node, Query, Term};
 use crate::search::{is_visible, root_slot};
 
 /// Largest edit distance a suggestion may have from the term.
@@ -60,6 +61,26 @@ pub fn suggest(
 }
 
 /// The name without its last extension. A leading dot does not start one.
+/// The word to base "did you mean" on: the longest plain name term of `q`
+/// that is not negated, or `None` if it has none.
+pub fn suggestion_term(q: &Query) -> Option<String> {
+    fn walk<'a>(n: &'a Node, best: &mut Option<&'a str>) {
+        match n {
+            Node::And(v) | Node::Or(v) => v.iter().for_each(|c| walk(c, best)),
+            Node::Not(_) => {}
+            Node::Term(Term::Text { needle, in_path: false }) => {
+                if best.is_none_or(|b| needle.chars().count() > b.chars().count()) {
+                    *best = Some(needle);
+                }
+            }
+            Node::Term(_) => {}
+        }
+    }
+    let mut best = None;
+    walk(q.root.as_ref()?, &mut best);
+    best.map(str::to_string)
+}
+
 fn stem(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, _)) if !name.starts_with('.') => stem,
@@ -261,6 +282,16 @@ mod tests {
         assert_eq!(suggest(&[&a, &b], "rahsia", 10, &hidden, false), ["rahsia2.txt", "rahsia3.txt"]);
         let hidden = [None, Some(&bits)];
         assert_eq!(suggest(&[&b, &a], "rahsia", 10, &hidden, false), ["rahsia2.txt", "rahsia3.txt"]);
+    }
+
+    #[test]
+    fn suggestion_term_is_longest_plain_name_term() {
+        let term = |s: &str| suggestion_term(&crate::query::parse(s, chrono::Local::now()).unwrap());
+        assert_eq!(term("lap laporan ext:pdf").as_deref(), Some("laporan"));
+        assert_eq!(term("abc !panjangsekali").as_deref(), Some("abc"));
+        assert_eq!(term(r"dokumen\ x").as_deref(), Some("x"));
+        assert_eq!(term("ext:pdf"), None);
+        assert_eq!(term(""), None);
     }
 
     #[test]

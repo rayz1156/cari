@@ -130,10 +130,10 @@ mod app {
 
     use cari_cli::output::{self, Out, err_line, msg};
     use cari_core::VolumeIndex;
-    use cari_core::fuzzy::suggest;
+    use cari_core::fuzzy::{suggest, suggestion_term};
     use cari_core::i18n::{Lang, Msg, t};
     use cari_core::privacy::hidden_subtrees;
-    use cari_core::query::{self, Node, Query, Term};
+    use cari_core::query;
     use cari_core::search::{SearchOptions, SortKey, search as run_search};
     use cari_engine::load::{LoadedVolume, load_all};
     use cari_engine::paths;
@@ -298,28 +298,5 @@ mod app {
             err_line(t(lang, Msg::WarnProfilesIncomplete));
         }
         built.into_iter().map(|(set, _)| set).collect()
-    }
-
-    /// The word to base "did you mean" on: the longest plain name term that
-    /// is not negated.
-    fn suggestion_term(q: &Query) -> Option<String> {
-        fn walk<'a>(n: &'a Node, best: &mut Option<&'a str>) {
-            match n {
-                Node::And(v) | Node::Or(v) => v.iter().for_each(|c| walk(c, best)),
-                Node::Not(_) => {}
-                Node::Term(Term::Text {
-                    needle,
-                    in_path: false,
-                }) => {
-                    if best.is_none_or(|b| needle.chars().count() > b.chars().count()) {
-                        *best = Some(needle);
-                    }
-                }
-                Node::Term(_) => {}
-            }
-        }
-        let mut best = None;
-        walk(q.root.as_ref()?, &mut best);
-        best.map(str::to_string)
     }
 }

@@ -13,7 +13,7 @@ pub use cari_core::i18n::Lang;
 pub use cari_core::search::SortKey;
 
 /// Bumped whenever a message changes shape.
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 /// Largest request payload, in bytes.
 pub const MAX_REQUEST: usize = 1 << 20;
 /// Largest response payload, in bytes.
@@ -68,10 +68,15 @@ pub enum Response {
         elevated: bool,
         pid: u32,
     },
-    /// Rows `offset..offset + rows.len()` of `total` hits of search `seq`.
+    /// Rows of search `seq` from position `offset` of its `total` hits.
+    /// Positions whose row the client may not see are skipped, and a page
+    /// may stop early at a size limit, so `rows.len()` says nothing about
+    /// where the page ended: ask for the next page at `next_offset`.
     Results {
         seq: u64,
         offset: u32,
+        /// Position after the last one this page covered.
+        next_offset: u32,
         total: u64,
         rows: Vec<HitRow>,
         suggestions: Vec<String>,
@@ -259,6 +264,7 @@ mod tests {
             Response::Results {
                 seq: 7,
                 offset: 0,
+                next_offset: 2,
                 total: 2,
                 rows: vec![row(unicode, name_start), row(r"D:\", 3)],
                 suggestions: vec!["laporan".into(), "lapuran".into()],
@@ -269,6 +275,7 @@ mod tests {
             Response::Results {
                 seq: 8,
                 offset: 0,
+                next_offset: 0,
                 total: 0,
                 rows: Vec::new(),
                 suggestions: Vec::new(),
@@ -419,6 +426,7 @@ mod tests {
         let msg = Response::Results {
             seq: 1,
             offset: 0,
+            next_offset: 100,
             total: 100,
             rows,
             suggestions: Vec::new(),
