@@ -311,7 +311,8 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
- "windows-sys 0.59.0",
+ "harfrust",
+ "skrifa",
 ]
 
 [[package]]

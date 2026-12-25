@@ -334,23 +334,8 @@ impl CariApp {
 /// it to (a double-clicked `cari.exe` that could not open its window).
 #[cfg(windows)]
 pub fn error_box(text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    let wide = |s: &str| {
-        s.encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
-    };
-    let text = wide(text);
-    let title = wide("Cari");
-    // SAFETY: both strings are NUL-terminated and outlive the call; no
-    // owner window.
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_OK | MB_ICONERROR,
-        );
+    if let Err(e) = cari_win::ui::error_box("Cari", text) {
+        log(Level::Error, &format!("message box: {e}; {text}"));
     }
 }
 
@@ -382,43 +367,21 @@ mod tests {
     }
 }
 
+/// Windows' app colour mode.
 mod theme {
     /// `true` when Windows apps use the light theme (`AppsUseLightTheme` is
     /// not 0). Light when the value cannot be read, as Windows defaults to.
     #[cfg(windows)]
     pub fn apps_use_light_theme() -> bool {
-        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-        use windows_sys::Win32::System::Registry::{
-            HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
-        };
-
-        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        let value = wide("AppsUseLightTheme");
-        let mut data: u32 = 1;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        // SAFETY: both strings are NUL-terminated; `data` is a u32 whose size
-        // is passed in `size`; the type pointer may be null.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&raw mut data).cast(),
-                &mut size,
-            )
-        };
-        status != ERROR_SUCCESS || data != 0
+        cari_win::ui::user_dword(
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        )
+        .map_or(true, |v| v != 0)
     }
 
     #[cfg(not(windows))]
     pub fn apps_use_light_theme() -> bool {
         true
-    }
-
-    #[cfg(windows)]
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 }

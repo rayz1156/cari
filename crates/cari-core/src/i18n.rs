@@ -111,6 +111,12 @@ pub enum Msg {
     UiLaunchNoAnswer,
     /// The indexer could not be launched: `{detail}`.
     UiLaunchFailed,
+    /// The banner's button launched the indexer; waiting for it.
+    UiLaunching,
+    /// The indexer's pipe is held by another program.
+    UiPipeTaken,
+    /// Local mode could not load the index: `{detail}`.
+    UiLocalLoadFailed,
     /// A shell action failed: `{detail}`.
     UiActionFailed,
     UiSettings,
@@ -287,6 +293,16 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::UiLaunchNoAnswer) => "The indexer did not answer; Cari stays in slow mode",
         (Lang::Ms, Msg::UiLaunchFailed) => "Pengindeks tidak dapat dilancarkan: {detail}",
         (Lang::En, Msg::UiLaunchFailed) => "The indexer could not be launched: {detail}",
+        (Lang::Ms, Msg::UiLaunching) => "Melancarkan pengindeks…",
+        (Lang::En, Msg::UiLaunching) => "Starting indexer…",
+        (Lang::Ms, Msg::UiPipeTaken) => {
+            "Paip pengindeks digunakan oleh program lain; Cari berjalan dalam mod perlahan"
+        }
+        (Lang::En, Msg::UiPipeTaken) => {
+            "Another program holds the indexer's pipe; Cari runs in slow mode"
+        }
+        (Lang::Ms, Msg::UiLocalLoadFailed) => "Indeks tidak dapat dimuatkan: {detail}",
+        (Lang::En, Msg::UiLocalLoadFailed) => "The index could not be loaded: {detail}",
         (Lang::Ms, Msg::UiActionFailed) => "Tindakan gagal: {detail}",
         (Lang::En, Msg::UiActionFailed) => "Action failed: {detail}",
         (Lang::Ms, Msg::UiSettings) => "Tetapan",

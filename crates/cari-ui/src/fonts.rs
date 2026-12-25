@@ -4,6 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
+use eframe::egui::epaint::text::Blob;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
 /// The font files tried, in groups. Within a group only the first file found
@@ -19,7 +22,7 @@ const CANDIDATES: &[&[&str]] = &[
 pub struct FontReport {
     pub loaded: Vec<String>,
     pub missing: Vec<String>,
-    /// Files found but not fonts (egui would panic on them).
+    /// Files found but not fonts egui can parse (it would panic on them).
     pub rejected: Vec<String>,
 }
 
@@ -45,12 +48,13 @@ pub fn install_fonts_from(dir: &Path, ctx: &egui::Context) -> FontReport {
                 report.missing.push(name.to_string());
                 continue;
             };
-            if !looks_like_font(&bytes) {
+            let blob: Blob = Arc::new(bytes);
+            if !parses_as_font(&blob) {
                 report.rejected.push(name.to_string());
                 continue;
             }
             defs.font_data
-                .insert(name.to_string(), FontData::from_owned(bytes).into());
+                .insert(name.to_string(), FontData::from_blob(blob, 0).into());
             for family in [FontFamily::Proportional, FontFamily::Monospace] {
                 let list = defs.families.entry(family.clone()).or_default();
                 // Segoe UI leads proportional text; everything else is a
@@ -75,6 +79,26 @@ pub fn looks_like_font(bytes: &[u8]) -> bool {
         bytes.get(..4),
         Some([0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf")
     )
+}
+
+/// Whether `blob` holds a whole font egui can use: the two parsers egui
+/// runs accept it (egui panics at the first frame on one they refuse), and
+/// every table its directory lists lies inside the file (a cut-short file
+/// passes the parsers but has no glyphs to draw).
+fn parses_as_font(blob: &Blob) -> bool {
+    let bytes: &[u8] = (**blob).as_ref();
+    if !looks_like_font(bytes) {
+        return false;
+    }
+    let Ok(font) = skrifa::FontRef::from_index(bytes, 0) else {
+        return false;
+    };
+    let whole = font.table_directory.table_records().iter().all(|r| {
+        (r.offset() as usize)
+            .checked_add(r.length() as usize)
+            .is_some_and(|end| end <= bytes.len())
+    });
+    whole && harfrust::Font::new(Arc::clone(blob), 0).is_some()
 }
 
 /// `%WINDIR%\Fonts`, or `C:\Windows\Fonts` when `WINDIR` is unset.
@@ -118,6 +142,27 @@ mod tests {
         assert!(report.loaded.is_empty());
         ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.label("Cari ✓ 中文");
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_truncated_font_is_skipped_and_text_still_draws() {
+        // A real font (one of egui's own), cut short after its header.
+        let defs = FontDefinitions::default();
+        let real = defs.font_data.values().next().unwrap();
+        let whole: &[u8] = (*real.font).as_ref();
+        assert!(parses_as_font(&real.font));
+        let dir = std::env::temp_dir().join(format!("cari-ui-cutfont-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("segoeui.ttf"), &whole[..whole.len().min(4096)]).unwrap();
+        let ctx = egui::Context::default();
+        let report = install_fonts_from(&dir, &ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(report.rejected, vec!["segoeui.ttf".to_string()]);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("Cari");
         })
         .drop_without_applying_deltas();
     }

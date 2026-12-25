@@ -61,6 +61,9 @@ fn run_window(mut cmd: Command, limit: Duration) -> (ExitStatus, String, String)
         .spawn()
         .unwrap();
     let mut proc = Proc(child);
+    // Read as it comes, so a full pipe never holds the window up.
+    let out = drain(proc.0.stdout.take().unwrap());
+    let err = drain(proc.0.stderr.take().unwrap());
     let started = Instant::now();
     let status = loop {
         if let Some(s) = proc.0.try_wait().unwrap() {
@@ -72,21 +75,16 @@ fn run_window(mut cmd: Command, limit: Duration) -> (ExitStatus, String, String)
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    let mut out = String::new();
-    proc.0
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_string(&mut out)
-        .unwrap();
-    let mut err = String::new();
-    proc.0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut err)
-        .unwrap();
-    (status, out, err)
+    (status, out.join().unwrap(), err.join().unwrap())
+}
+
+/// Reads `r` to the end on a thread of its own.
+fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = r.read_to_string(&mut s);
+        s
+    })
 }
 
 #[test]

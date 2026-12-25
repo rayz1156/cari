@@ -9,9 +9,9 @@
 //!
 //! While the query box has focus it keeps its editing keys (Delete,
 //! Ctrl+A, Home, End, Shift+arrows, Ctrl+C); only Up/Down, PageUp/PageDown,
-//! Enter, Ctrl+Enter and Esc reach the results. Once the list has focus (a
-//! row was clicked) every results key applies, so Delete recycles only
-//! then. See [`route_key`].
+//! Enter, Ctrl+Enter, Ctrl+Shift+C and Esc reach the results. Once the list
+//! has focus (a row was clicked) every results key applies, so Delete
+//! recycles only then. See [`route_key`].
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use chrono::{DateTime, Datelike, Local};
 use eframe::egui::{self, Key as EKey, Modifiers};
 use egui_extras::{Column, TableBuilder};
 
-use crate::backend::{Event, LaunchProblem, Mode};
+use crate::backend::{Event, LaunchProblem, Mode, Problem};
 use crate::state::{Banner, Command, Key, UiState};
 
 /// FILETIME ticks (100 ns) between 1601-01-01 and 1970-01-01.
@@ -126,6 +126,8 @@ pub struct View {
     mode: Option<Mode>,
     /// A one-line message under the banner (a failed action or launch).
     notice: Option<String>,
+    /// The banner's button launched the indexer; waiting for it.
+    launching: bool,
     /// The results list has the keyboard (a row was clicked since the
     /// query box last had focus).
     list_active: bool,
@@ -146,6 +148,7 @@ impl View {
             state: UiState::new(lang),
             mode: None,
             notice: None,
+            launching: false,
             list_active: false,
             show_created: false,
             refresh_at: None,
@@ -153,6 +156,11 @@ impl View {
             focus_query: true,
             query_id: egui::Id::unique("cari-query"),
         }
+    }
+
+    /// A launch from the banner is under way (its button is disabled).
+    pub fn launching(&self) -> bool {
+        self.launching
     }
 
     /// The backend answering, `None` until one is ready.
@@ -224,13 +232,28 @@ impl View {
             }
             Event::Ready { mode, restart } => {
                 self.mode = Some(mode);
-                self.state.banner = (mode == Mode::Local).then_some(Banner::SlowMode);
+                self.launching = false;
+                // Slow mode: this process's index, or an indexer that is not
+                // elevated (spec §7.3).
+                self.state.banner =
+                    matches!(mode, Mode::Local | Mode::Slow).then_some(Banner::SlowMode);
                 if restart && let Some(c) = self.state.restart() {
                     emit(c, &mut out);
                 }
             }
             Event::Lost => self.state.banner = Some(Banner::IndexerLost),
+            Event::Launching => self.launching = true,
+            Event::Problem(p) => {
+                let lang = self.state.lang;
+                self.notice = Some(match p {
+                    Problem::PipeTaken => t(lang, Msg::UiPipeTaken).to_string(),
+                    Problem::LocalLoadFailed(d) => {
+                        t(lang, Msg::UiLocalLoadFailed).replace("{detail}", &d)
+                    }
+                });
+            }
             Event::LaunchFailed(p) => {
+                self.launching = false;
                 let lang = self.state.lang;
                 self.notice = Some(match p {
                     LaunchProblem::Refused => t(lang, Msg::UiLaunchRefused).to_string(),
@@ -346,8 +369,12 @@ impl View {
             Some(Banner::SlowMode) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(warn, t(lang, Msg::UiSlowMode));
-                    if ui.button(t(lang, Msg::UiRunAsAdmin)).clicked() {
+                    let button = egui::Button::new(t(lang, Msg::UiRunAsAdmin));
+                    if ui.add_enabled(!self.launching, button).clicked() {
                         out.push(Action::LaunchElevated);
+                    }
+                    if self.launching {
+                        ui.label(t(lang, Msg::UiLaunching));
                     }
                 });
             }
@@ -548,6 +575,8 @@ pub fn route_key(key: EKey, m: Modifiers, query_focused: bool) -> Option<Key> {
         EKey::ArrowDown if !m.shift => Some(Key::Down),
         EKey::PageUp => Some(Key::PageUp),
         EKey::PageDown => Some(Key::PageDown),
+        // Copying the paths as text is not a text-box key.
+        EKey::C if m.command && m.shift => Some(Key::CtrlShiftC),
         EKey::Enter if m.command => Some(Key::CtrlEnter),
         EKey::Enter => Some(Key::Enter),
         EKey::Escape => Some(Key::Esc),
@@ -563,7 +592,6 @@ pub fn route_key(key: EKey, m: Modifiers, query_focused: bool) -> Option<Key> {
         EKey::End => Some(Key::End),
         EKey::Delete => Some(Key::Delete),
         EKey::A if m.command => Some(Key::CtrlA),
-        EKey::C if m.command && m.shift => Some(Key::CtrlShiftC),
         EKey::C if m.command => Some(Key::CtrlC),
         _ => None,
     }
@@ -588,10 +616,13 @@ fn take_keys(ctx: &egui::Context, query_focused: bool, list_active: bool) -> Vec
                 }
                 None => true,
             },
-            // The list's Ctrl+C copies files, not text.
-            egui::Event::Copy => !list,
             _ => true,
         });
+        // The list's Ctrl+C copies files and Ctrl+Shift+C paths, never the
+        // query box's text.
+        if list || keys.contains(&Key::CtrlShiftC) {
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+        }
         keys
     })
 }
@@ -654,9 +685,9 @@ mod window_tests {
     use eframe::egui::{self, Key as EKey, Modifiers, PointerButton, Pos2, Rect, vec2};
 
     use super::{Action, View, route_key, split_path};
-    use crate::backend::{Event, Mode};
+    use crate::backend::{Event, LaunchProblem, Mode, Problem};
     use crate::state::{Banner, Command, DEBOUNCE, Key};
-    use cari_core::i18n::Lang;
+    use cari_core::i18n::{Lang, Msg, t};
 
     fn hit(i: usize) -> HitRow {
         HitRow {
@@ -802,6 +833,10 @@ mod window_tests {
             assert_eq!(route_key(EKey::Enter, none, focused), Some(Key::Enter));
             assert_eq!(route_key(EKey::Enter, ctrl, focused), Some(Key::CtrlEnter));
             assert_eq!(route_key(EKey::Escape, none, focused), Some(Key::Esc));
+            assert_eq!(
+                route_key(EKey::C, ctrl | shift, focused),
+                Some(Key::CtrlShiftC)
+            );
             assert_eq!(route_key(EKey::Enter, Modifiers::ALT, focused), None);
             assert_eq!(route_key(EKey::X, none, focused), None);
         }
@@ -901,6 +936,42 @@ mod window_tests {
         });
         assert!(out.is_empty());
         assert_eq!(view.state.banner, None);
+        // An indexer that is not elevated is slow mode too (spec §7.3).
+        view.on_event(Event::Ready {
+            mode: Mode::Slow,
+            restart: false,
+        });
+        assert_eq!(view.state.banner, Some(Banner::SlowMode));
+    }
+
+    #[test]
+    fn a_launch_disables_the_button_until_it_ends() {
+        let mut view = loaded(1, 1);
+        view.on_event(Event::Ready {
+            mode: Mode::Local,
+            restart: false,
+        });
+        assert!(!view.launching());
+        view.on_event(Event::Launching);
+        assert!(view.launching());
+        view.on_event(Event::LaunchFailed(LaunchProblem::Refused));
+        assert!(!view.launching());
+        assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiLaunchRefused)));
+        view.on_event(Event::Launching);
+        view.on_event(Event::Ready {
+            mode: Mode::Fast,
+            restart: true,
+        });
+        assert!(!view.launching());
+    }
+
+    #[test]
+    fn backend_problems_become_notices() {
+        let mut view = View::new(Lang::En);
+        view.on_event(Event::Problem(Problem::PipeTaken));
+        assert_eq!(view.notice(), Some(t(Lang::En, Msg::UiPipeTaken)));
+        view.on_event(Event::Problem(Problem::LocalLoadFailed("x".into())));
+        assert_eq!(view.notice(), Some("The index could not be loaded: x"));
     }
 
     #[test]

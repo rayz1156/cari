@@ -3,6 +3,8 @@
 #[cfg(windows)]
 pub mod device;
 pub mod secure_dir;
+#[cfg(windows)]
+pub mod ui;
 
 use std::path::Path;
 
