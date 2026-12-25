@@ -213,7 +213,7 @@ fn same(a: &OsStr, b: &OsStr) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs;
@@ -223,23 +223,23 @@ mod tests {
 
     use super::*;
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> TempDir {
+        pub(crate) fn new(name: &str) -> TempDir {
             let dir = std::env::temp_dir().join(format!("cari-swap-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
 
-        fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        pub(crate) fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
             let path = self.0.join(name);
             fs::write(&path, bytes).unwrap();
             path
         }
 
-        fn names(&self) -> Vec<String> {
+        pub(crate) fn names(&self) -> Vec<String> {
             let mut names: Vec<String> = fs::read_dir(&self.0)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -465,10 +465,10 @@ mod tests {
     }
 
     /// Denies the current user creating files in `0` until dropped.
-    struct DenyWrite(PathBuf, String);
+    pub(crate) struct DenyWrite(PathBuf, String);
 
     impl DenyWrite {
-        fn new(dir: &Path) -> DenyWrite {
+        pub(crate) fn new(dir: &Path) -> DenyWrite {
             let user = format!(
                 "{}\\{}",
                 std::env::var("USERDOMAIN").unwrap(),

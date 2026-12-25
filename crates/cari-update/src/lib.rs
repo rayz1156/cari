@@ -1,10 +1,14 @@
 //! Cari's self-update: versions, GitHub release JSON and minisign
-//! verification bound to the offered version. Only [`swap`] writes to
-//! the disk, and nothing here touches the network.
+//! verification bound to the offered version, and the rate-limited check
+//! that puts them together. Only [`swap`] and [`UpdateState`] write to the
+//! disk, and the network is reached only through [`Fetch`].
 
 mod release;
+mod state;
 #[cfg(windows)]
 pub mod swap;
+#[cfg(windows)]
+mod updater;
 mod verify;
 mod version;
 
@@ -12,6 +16,12 @@ mod version;
 pub mod testing;
 
 pub use release::{MAX_EXE, Release, parse_latest};
+pub use state::{CHECK_EVERY_S, RETRY_AFTER_FAIL_S, UpdateState};
+#[cfg(windows)]
+pub use updater::{
+    API_BASE, MAX_JSON, MAX_SIG, Outcome, SkipReason, UpdateConfig, UpdateThread, embedded_config,
+    run_check, spawn_loop,
+};
 pub use verify::{TARGET, trusted_comment, verify_release};
 pub use version::Version;
 
