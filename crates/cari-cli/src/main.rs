@@ -270,6 +270,11 @@ mod app {
     /// Loads every volume and reports problems on stderr. `None` (after an
     /// error message) when no volume loaded.
     fn load(lang: Lang, rescan: bool) -> Option<Vec<LoadedVolume>> {
+        // The settings' exclusions apply here too. An unusable settings
+        // file means the defaults; the indexer logs why.
+        if let Ok(dir) = paths::data_dir() {
+            let _ = cari_engine::load::apply_settings(&dir);
+        }
         let (volumes, errors) = load_all(rescan);
         for line in output::load_problems(lang, &volumes, &errors) {
             err_line(&line);
@@ -297,7 +302,7 @@ mod app {
         let built: Vec<(FixedBitSet, bool)> = volumes
             .par_iter()
             .map(|v| {
-                let p = cari_win::default_hidden_prefixes(&v.index.info().root, &sid);
+                let p = cari_engine::privacy::default_paths(&v.index.info().root, &sid);
                 (hidden_subtrees(&v.index, &p.hide, &p.allow), p.incomplete)
             })
             .collect();

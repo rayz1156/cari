@@ -1,9 +1,15 @@
-//! The local log, `cari.log` in the data folder. It never leaves the
-//! machine.
+//! The local logs. They never leave the machine.
 //!
-//! When a line would take the file past [`MAX_BYTES`], `cari.log.1` becomes
-//! `cari.log.2` (replacing it), `cari.log` becomes `cari.log.1`, and a new
-//! `cari.log` is started, so at most three files of about 1 MB are kept.
+//! Each role writes its own file, so no two processes share one: the
+//! indexer writes [`LOG_FILE`] in its own folder (`<data>\indexer`), the UI
+//! writes [`UI_LOG_FILE`] in the data folder, and the CLI does not log.
+//!
+//! When a line would take the file past [`MAX_BYTES`], `<file>.1` becomes
+//! `<file>.2` (replacing it), the file becomes `<file>.1`, and a new file
+//! is started, so at most three files of about 1 MB are kept. Rotation
+//! runs under the logger's lock. Before each line the open file is checked
+//! against the path: if the path now names another file (or none), the
+//! log is opened again.
 //!
 //! Logging never fails the caller: a log that cannot be written is
 //! skipped. Before [`init_log`], [`log`] does nothing.
@@ -13,8 +19,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-/// File name of the log, in the data folder.
+/// File name of the indexer's log, in its own folder.
 pub const LOG_FILE: &str = "cari.log";
+/// File name of the UI's log, in the data folder.
+pub const UI_LOG_FILE: &str = "cari-ui.log";
 /// Size at which the log is rotated.
 pub const MAX_BYTES: u64 = 1 << 20;
 
@@ -37,7 +45,7 @@ impl Level {
 
 /// Writes lines to one log file, rotating it.
 pub struct Logger {
-    dir: PathBuf,
+    file_path: PathBuf,
     /// Written on every line: which part of Cari, and its process id.
     tag: String,
     max_bytes: u64,
@@ -45,11 +53,11 @@ pub struct Logger {
 }
 
 impl Logger {
-    /// A logger for `cari.log` in `dir`, for the role `role` ("indexer",
+    /// A logger writing to `file_path`, for the role `role` ("indexer",
     /// "ui", ...). The file is opened on the first line.
-    pub fn new(dir: &Path, role: &str) -> Logger {
+    pub fn new(file_path: &Path, role: &str) -> Logger {
         Logger {
-            dir: dir.to_path_buf(),
+            file_path: file_path.to_path_buf(),
             tag: format!("{role} {}", std::process::id()),
             max_bytes: MAX_BYTES,
             file: None,
@@ -58,8 +66,12 @@ impl Logger {
 
     fn path(&self, n: u32) -> PathBuf {
         match n {
-            0 => self.dir.join(LOG_FILE),
-            n => self.dir.join(format!("{LOG_FILE}.{n}")),
+            0 => self.file_path.clone(),
+            n => {
+                let mut name = self.file_path.clone().into_os_string();
+                name.push(format!(".{n}"));
+                PathBuf::from(name)
+            }
         }
     }
 
@@ -73,8 +85,9 @@ impl Logger {
             self.tag,
             level.label()
         );
-        // The size is read from the file each time: another process (the UI
-        // and the indexer share the folder) may have written or rotated it.
+        if !self.still_at_path() {
+            self.file = None;
+        }
         let len = match self.file()?.metadata() {
             Ok(m) => m.len(),
             Err(_) => 0,
@@ -85,13 +98,43 @@ impl Logger {
         self.file()?.write_all(line.as_bytes())
     }
 
+    /// Whether the open file (if any) is still the one at the path.
+    #[cfg(windows)]
+    fn still_at_path(&self) -> bool {
+        use cari_win::secure_dir::{file_identity, path_identity};
+        let Some(open) = &self.file else {
+            return true;
+        };
+        match (file_identity(open), path_identity(&self.file_path)) {
+            (Ok(a), Ok(b)) => (a.volume, a.index) == (b.volume, b.index),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn still_at_path(&self) -> bool {
+        true
+    }
+
     fn file(&mut self) -> io::Result<&mut File> {
         if self.file.is_none() {
-            std::fs::create_dir_all(&self.dir)?;
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.path(0))?;
+            if let Some(dir) = self.file_path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(cari_win::secure_dir::FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let f = options.open(self.path(0))?;
+            // A second name means someone linked the log elsewhere: do not
+            // write through it.
+            #[cfg(windows)]
+            if cari_win::secure_dir::file_identity(&f)?.links != 1 {
+                return Err(io::Error::other("log file has more than one name"));
+            }
             self.file = Some(f);
         }
         // Set just above.
@@ -100,7 +143,7 @@ impl Logger {
             .ok_or_else(|| io::Error::other("log file not open"))
     }
 
-    /// Shifts the files by one. A failed rename (another process holds the
+    /// Shifts the files by one. A failed rename (another program holds the
     /// file without sharing) leaves things as they are: the file then grows
     /// a little past the limit until the next try.
     fn rotate(&mut self) {
@@ -112,10 +155,10 @@ impl Logger {
 
 static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
 
-/// Starts logging to `cari.log` in `dir` for role `role`; replaces an
-/// earlier start.
-pub fn init_log(dir: &Path, role: &str) {
-    *LOGGER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Logger::new(dir, role));
+/// Starts logging to `file_path` for role `role`; replaces an earlier
+/// start.
+pub fn init_log(file_path: &Path, role: &str) {
+    *LOGGER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Logger::new(file_path, role));
 }
 
 /// Writes one line to the log started by [`init_log`].
@@ -157,7 +200,7 @@ mod tests {
     #[test]
     fn log_rotates_at_1mb() {
         let dir = Temp::new("rotate");
-        let mut l = Logger::new(&dir.0, "test");
+        let mut l = Logger::new(&dir.0.join("cari.log"), "test");
         let filler = "x".repeat(1000);
         let log0 = dir.0.join("cari.log");
         let log1 = dir.0.join("cari.log.1");
@@ -211,7 +254,7 @@ mod tests {
     #[test]
     fn one_call_is_one_line() {
         let dir = Temp::new("line");
-        let mut l = Logger::new(&dir.0, "indexer");
+        let mut l = Logger::new(&dir.0.join("cari.log"), "indexer");
         l.write(Level::Warn, "a\r\nb\nc").unwrap();
         let text = std::fs::read_to_string(dir.0.join("cari.log")).unwrap();
         assert_eq!(text.lines().count(), 1);
@@ -227,7 +270,38 @@ mod tests {
         let dir = Temp::new("bad");
         let file = dir.0.join("not-a-folder");
         std::fs::write(&file, b"x").unwrap();
-        let mut l = Logger::new(&file, "test");
+        let mut l = Logger::new(&file.join("cari.log"), "test");
         assert!(l.write(Level::Info, "lost").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_log_is_opened_again() {
+        let dir = Temp::new("reopen");
+        let path = dir.0.join("cari.log");
+        let mut l = Logger::new(&path, "test");
+        l.write(Level::Info, "before").unwrap();
+        // Another writer moved the file away and started a new one.
+        std::fs::rename(&path, dir.0.join("old.log")).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        l.write(Level::Info, "after").unwrap();
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            now.contains("INFO after") && !now.contains("before"),
+            "{now}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hard_linked_log_is_not_written() {
+        let dir = Temp::new("hardlink");
+        let victim = dir.0.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let path = dir.0.join("cari.log");
+        std::fs::hard_link(&victim, &path).unwrap();
+        let mut l = Logger::new(&path, "test");
+        assert!(l.write(Level::Info, "x").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 }

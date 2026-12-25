@@ -89,7 +89,8 @@ pub use cari_win::device::DeviceEvent;
 use rayon::prelude::*;
 
 use crate::load::{
-    LoadError, LoadedVolume, Mode, excluded_folders, load_root_with, mounted_roots, ntfs_open_root,
+    LoadError, LoadedVolume, Mode, excluded_folders, is_path_excluded, load_root_with, mounted_roots,
+    ntfs_open_root,
 };
 use crate::paths;
 use crate::refresh::refresh_dir_with;
@@ -861,9 +862,12 @@ impl Manager {
             };
             self.loading.remove(&key);
             let still_listed = self.listed.as_ref().is_none_or(|l| l.contains(&key));
+            // A reindex may have loaded the same root meanwhile.
+            let present = self.present().iter().any(|p| root_key(&p.root) == key);
             match result {
-                Ok(Ok(v)) if still_listed => {
-                    self.svc().add_volume(v);
+                Ok(Ok(v)) if still_listed && !present => {
+                    // `None` (refused) if it appeared since the check.
+                    let _ = self.svc().add_volume(v);
                 }
                 Ok(Ok(_)) => {}
                 _ => {
@@ -1417,10 +1421,16 @@ fn refresh_one(
     next_frn: &mut u64,
 ) -> Option<Option<Duration>> {
     let dir: PathBuf = Path::new(&ctx.root).join(rel);
+    // An excluded folder is never listed, and never enters the index from
+    // its parent's listing either.
+    if is_path_excluded(&dir) {
+        return Some(None);
+    }
     // Gone already: its parent was reported too.
-    let Ok(listing) = cari_fallback::list_dir(&dir) else {
+    let Ok(mut listing) = cari_fallback::list_dir(&dir) else {
         return Some(None);
     };
+    listing.retain(|r| !is_path_excluded(&dir.join(&r.name)));
     let mut walked: HashMap<String, Vec<RawEntry>> = listing
         .iter()
         .filter(|r| r.is_dir && !kids.get(&r.name.to_lowercase()).is_some_and(|k| k.1))

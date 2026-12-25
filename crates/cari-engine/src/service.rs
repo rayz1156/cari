@@ -217,6 +217,12 @@ fn masked(bits: &FixedBitSet, idx: u32) -> bool {
     idx as usize >= bits.len() || bits.contains(idx as usize)
 }
 
+/// Comparison form of a volume root: lowercase, without trailing
+/// backslashes.
+fn root_key(root: &str) -> String {
+    root.trim_end_matches('\\').to_lowercase()
+}
+
 /// A position as sent to the client.
 fn pos32(pos: usize) -> u32 {
     u32::try_from(pos).unwrap_or(u32::MAX)
@@ -301,12 +307,27 @@ impl Service {
         self.edit_set(|set| *set = fresh);
     }
 
-    /// Adds a volume (plugged in) and returns its [`Volume::id`].
-    pub fn add_volume(&self, v: LoadedVolume) -> u64 {
+    /// Adds a volume (plugged in) and returns its [`Volume::id`]. `None`,
+    /// and nothing changed, when the service already has a volume at the
+    /// same root (a reindex may have loaded it meanwhile): a root is never
+    /// in the set twice.
+    pub fn add_volume(&self, v: LoadedVolume) -> Option<u64> {
+        let key = root_key(&v.index.info().root);
+        let has_root =
+            |set: &[Arc<RwLock<Volume>>]| set.iter().any(|v| root_key(&read(v).index.info().root) == key);
+        if has_root(&self.volumes()) {
+            return None;
+        }
         let vol = self.volume(v);
         let id = read(&vol).id;
-        self.edit_set(|set| set.push(vol));
-        id
+        // Checked again under the set's lock, against a concurrent change.
+        self.edit_set(|set| {
+            if has_root(set) {
+                return None;
+            }
+            set.push(vol);
+            Some(id)
+        })
     }
 
     /// Replaces the index of the volume with [`Volume::id`] `id` by `l` (a
@@ -823,6 +844,23 @@ mod tests {
         for i in 0..250 {
             touch(root, &format!(r"Dokumen\fail{i:04}.txt"));
         }
+    }
+
+    #[test]
+    fn add_volume_refuses_a_root_already_present() {
+        let f = fixture("dup-root", hundreds);
+        let root = f._root.0.clone();
+        let (mut again, errors) = load_roots_in(&f._data.0, std::slice::from_ref(&root), false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(f.svc.add_volume(again.pop().unwrap()), None);
+        assert_eq!(f.svc.volumes().len(), 1);
+        assert_eq!(root_key(r"C:\Data\"), root_key(r"c:\data"));
+        // A new root is added.
+        let other_root = Temp::new("dup-root-other");
+        touch(&other_root.0, "x.txt");
+        let (mut fresh, _) = load_roots_in(&f._data.0, std::slice::from_ref(&other_root.0), false);
+        assert!(f.svc.add_volume(fresh.pop().unwrap()).is_some());
+        assert_eq!(f.svc.volumes().len(), 2);
     }
 
     #[test]

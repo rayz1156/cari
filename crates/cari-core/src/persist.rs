@@ -69,8 +69,32 @@ fn write_payload(payload: &[u8], path: &Path) -> io::Result<()> {
     done
 }
 
+/// Creates `path` as a new file. A file, link or junction left at `path` is
+/// removed first (a link itself, never its target), and the file is then
+/// created only if nothing is there, without following a reparse point: a
+/// freshly created file has exactly one name, so a planted hard link or
+/// symbolic link cannot redirect the write.
+fn create_fresh(path: &Path) -> io::Result<File> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            let _ = fs::remove_dir(path); // a directory link
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
 fn write_synced(payload: &[u8], path: &Path) -> io::Result<()> {
-    let mut file = File::create(path)?;
+    let mut file = create_fresh(path)?;
     file.write_all(MAGIC)?;
     file.write_all(&VERSION.to_le_bytes())?;
     let frame = FrameInfo::new()
@@ -308,6 +332,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_hard_link_at_the_tmp_path_is_not_written_through() {
+        let dir = Temp::new("tmplink");
+        let path = dir.0.join("ix.bin");
+        let victim = dir.0.join("victim.txt");
+        std::fs::write(&victim, b"keep me").unwrap();
+        std::fs::hard_link(&victim, path.with_extension("tmp")).unwrap();
+        save(&sample(), &path).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert!(load(&path).is_ok());
     }
 
     #[test]

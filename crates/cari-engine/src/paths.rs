@@ -56,6 +56,10 @@ pub fn index_path(serial: u32) -> io::Result<PathBuf> {
     Ok(index_path_in(&data_dir()?, serial))
 }
 
+/// The indexer's own folder inside the data folder: its log, and (when
+/// elevated, protected) its index files.
+pub const INDEXER_DIR: &str = "indexer";
+
 /// [`index_path`] inside a given folder.
 pub fn index_path_in(dir: &Path, serial: u32) -> PathBuf {
     dir.join(format!("index-{serial:08X}.bin"))

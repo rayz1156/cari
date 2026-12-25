@@ -41,6 +41,7 @@ use cari_ntfs::volume::{NtfsVolume, VolumeDesc, list_volumes};
 use rayon::prelude::*;
 
 use crate::paths;
+use crate::settings::Settings;
 
 /// Frn of the root of a walked volume (`cari_fallback::walk`).
 const WALK_ROOT_FRN: u64 = 1;
@@ -219,6 +220,72 @@ pub fn is_volume_excluded(root: &str) -> bool {
         .any(|v| key(v) == root)
 }
 
+/// Whether `path` is `base` or lies below it: whole components, ignoring
+/// case and trailing backslashes (`C:\data` is not below `C:\dat`).
+pub fn path_at_or_under(path: &str, base: &str) -> bool {
+    let p = path.trim_end_matches('\\').to_lowercase();
+    let b = base.trim_end_matches('\\').to_lowercase();
+    p == b || p.strip_prefix(&b).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Whether `path` is an excluded folder or lies below one.
+pub fn is_path_excluded(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    EXCLUSIONS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .folders
+        .iter()
+        .any(|f| path_at_or_under(&path, &f.to_string_lossy()))
+}
+
+/// Reads the settings in `data_dir` and makes their exclusions the
+/// process's (every role calls this before loading: indexer, UI local
+/// mode, command line). Returns the settings and the warning of an
+/// unusable file (the defaults are used then).
+pub fn apply_settings(data_dir: &Path) -> (Settings, Option<String>) {
+    let (settings, warning) = Settings::load(data_dir);
+    set_exclusions(exclusions_of(&settings));
+    (settings, warning)
+}
+
+/// The exclusions of `s`. Folders are resolved to their full long names
+/// (an 8.3 or relative path would otherwise match nothing); one that does
+/// not exist is kept as an absolute path.
+pub fn exclusions_of(s: &Settings) -> Exclusions {
+    let folders = s
+        .excluded_folder_paths()
+        .iter()
+        .filter_map(|p| resolve_folder(p))
+        .collect();
+    let volumes = s
+        .excluded_volumes
+        .iter()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+    Exclusions { volumes, folders }
+}
+
+fn resolve_folder(p: &Path) -> Option<PathBuf> {
+    match std::fs::canonicalize(p) {
+        Ok(full) => Some(strip_verbatim(&full)),
+        Err(_) => std::path::absolute(p).ok(),
+    }
+}
+
+/// `\\?\C:\x` → `C:\x`, `\\?\UNC\srv\share` → `\\srv\share`.
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
 /// Loads every mounted volume in parallel, or the folders in
 /// [`ROOTS_ENV`] when it is set, less the excluded ones
 /// ([`set_exclusions`]). A volume that fails is reported with its root and
@@ -244,6 +311,26 @@ fn load_all_with(
     }
 }
 
+/// [`load_all`] with index files in `data_dir`, giving up with
+/// [`LoadError::Cancelled`] (saving nothing) once `cancel` is set, and
+/// writing index files only when `save` (the indexer's reindex leaves the
+/// writing to the live saver, so one writer owns the files).
+pub fn load_all_at(
+    data_dir: &Path,
+    force_rescan: bool,
+    cancel: &AtomicBool,
+    save: bool,
+) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
+    let ctl = Ctl { cancel, save };
+    match std::env::var_os(ROOTS_ENV) {
+        Some(env) => load_roots_ctl(data_dir, &roots_from(&env), force_rescan, ctl),
+        None => match list_volumes() {
+            Ok(v) => load_each(data_dir, &v, cari_win::is_elevated(), force_rescan, ctl),
+            Err(e) => (Vec::new(), vec![("volumes".to_string(), e.into())]),
+        },
+    }
+}
+
 /// The folders named in a [`ROOTS_ENV`] value, without empty or blank
 /// entries (`"X;"` splits into `X` and an empty path, which would resolve
 /// to the current drive's root).
@@ -262,7 +349,7 @@ pub fn load_all_in(
         Ok(v) => v,
         Err(e) => return (Vec::new(), vec![("volumes".to_string(), e.into())]),
     };
-    load_each(data_dir, &volumes, cari_win::is_elevated(), force_rescan)
+    load_each(data_dir, &volumes, cari_win::is_elevated(), force_rescan, Ctl::PLAIN)
 }
 
 /// Loads the one volume indexed under `root` (as [`LoadedVolume::index`]
@@ -342,6 +429,15 @@ pub fn load_roots_in(
     roots: &[PathBuf],
     force_rescan: bool,
 ) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
+    load_roots_ctl(data_dir, roots, force_rescan, Ctl::PLAIN)
+}
+
+fn load_roots_ctl(
+    data_dir: &Path,
+    roots: &[PathBuf],
+    force_rescan: bool,
+    ctl: Ctl,
+) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
     if roots.is_empty() {
         let e = io::Error::new(io::ErrorKind::InvalidInput, "names no folder");
         return (Vec::new(), vec![(ROOTS_ENV.to_string(), e.into())]);
@@ -354,7 +450,7 @@ pub fn load_roots_in(
             Err(e) => bad.push((r.display().to_string(), e.into())),
         }
     }
-    let (loaded, mut errors) = load_each(data_dir, &volumes, false, force_rescan);
+    let (loaded, mut errors) = load_each(data_dir, &volumes, false, force_rescan, ctl);
     errors.append(&mut bad);
     (loaded, errors)
 }
@@ -364,12 +460,13 @@ fn load_each(
     volumes: &[VolumeDesc],
     elevated: bool,
     force_rescan: bool,
+    ctl: Ctl,
 ) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
     let results: Vec<(String, Result<LoadedVolume, LoadError>)> = volumes
         .par_iter()
         .filter(|d| !is_volume_excluded(&volume_root(d)))
         .map(|d| {
-            let r = load_volume_in(d, data_dir, elevated, force_rescan);
+            let r = load_volume_ctl(d, data_dir, elevated, force_rescan, ctl);
             (volume_root(d), r)
         })
         .collect();
@@ -744,6 +841,37 @@ mod tests {
 
     const FILE_CREATE: u32 = 0x100;
     const CLOSE: u32 = 0x8000_0000;
+
+    #[test]
+    fn path_at_or_under_is_component_aware() {
+        assert!(path_at_or_under(r"C:\data", r"C:\data"));
+        assert!(path_at_or_under(r"c:\DATA\x\y.txt", r"C:\data\"));
+        assert!(path_at_or_under(r"C:\x", r"C:\"));
+        assert!(!path_at_or_under(r"C:\database", r"C:\data"));
+        assert!(!path_at_or_under(r"C:\dat", r"C:\data"));
+        assert!(!path_at_or_under(r"D:\data", r"C:\data"));
+    }
+
+    #[test]
+    fn exclusions_of_settings() {
+        let s = Settings {
+            excluded_volumes: vec![" E:\\ ".into(), "  ".into()],
+            excluded_folders: vec![r"C:\no\such\cari-folder".into(), String::new()],
+            ..Settings::default()
+        };
+        let e = exclusions_of(&s);
+        assert_eq!(e.volumes, vec![r"E:\".to_string()]);
+        assert_eq!(e.folders, vec![PathBuf::from(r"C:\no\such\cari-folder")]);
+        // An existing folder gets its full long name, no `\\?\`.
+        let tmp = std::env::temp_dir();
+        let e = exclusions_of(&Settings {
+            excluded_folders: vec![tmp.display().to_string()],
+            ..Settings::default()
+        });
+        assert!(!e.folders[0].to_string_lossy().starts_with(r"\\?\"));
+        assert!(e.folders[0].is_absolute());
+        assert_eq!(strip_verbatim(Path::new(r"\\?\UNC\s\h\d")), PathBuf::from(r"\\s\h\d"));
+    }
 
     /// A unique temp directory, removed on drop.
     struct Temp(PathBuf);

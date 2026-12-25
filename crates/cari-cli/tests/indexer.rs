@@ -93,8 +93,17 @@ impl Fixture {
         Indexer(self.command(&["--indexer"]).spawn().unwrap())
     }
 
+    fn start_with(&self, key: &str, value: &str) -> Indexer {
+        Indexer(
+            self.command(&["--indexer"])
+                .env(key, value)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
     fn log(&self) -> String {
-        std::fs::read_to_string(self.data.0.join("cari.log")).unwrap_or_default()
+        std::fs::read_to_string(self.data.0.join("indexer").join("cari.log")).unwrap_or_default()
     }
 }
 
@@ -132,6 +141,7 @@ fn connect(name: &str) -> PipeConn {
             Ok(c) => return c,
             Err(e) if started.elapsed() < Duration::from_secs(30) => {
                 assert_ne!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => panic!("no indexer on {name}: {e}"),
         }
@@ -279,6 +289,7 @@ fn indexer_answers_hello_and_search() {
 
     // A second connection keeps results of its own.
     let mut c2 = connect(&f.pipe);
+    assert!(matches!(hello(&mut c2), Response::Hello { .. }));
     assert_eq!(search(&mut c2, 2, "resit", 10).0, 1);
     match ask(
         &mut c,
@@ -448,6 +459,7 @@ fn garbage_frame_drops_only_that_connection() {
 
     assert_eq!(search(&mut good, 1, "nota", 10).0, 1);
     let mut fresh = connect(&f.pipe);
+    assert!(matches!(hello(&mut fresh), Response::Hello { .. }));
     assert_eq!(search(&mut fresh, 1, "laporan", 10).0, 4);
     shutdown(&mut ix, &mut good);
 }
@@ -482,4 +494,153 @@ fn newer_search_answers_every_request() {
         }
     }
     shutdown(&mut ix, &mut c);
+}
+
+/// Whether the indexer has hung up on `c`: a read gives end of file or an
+/// error, never a reply.
+fn hung_up(c: &mut PipeConn) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 1];
+    c.read(&mut buf).unwrap_or(0) == 0
+}
+
+#[test]
+fn excluded_folder_stays_out_through_live_changes_even_with_show_all() {
+    let f = Fixture::new("leak");
+    let dokumen = f.root.0.join("Dokumen");
+    std::fs::write(
+        f.data.0.join("settings.toml"),
+        format!("excluded_folders = [{:?}]\n", dokumen.display().to_string()),
+    )
+    .unwrap();
+    let mut ix = f.start();
+    let mut c = connect(&f.pipe);
+    assert!(matches!(hello(&mut c), Response::Hello { .. }));
+    search_until(&mut c, "laporan", 2);
+
+    // A change inside the excluded folder, then one in the root: the root's
+    // refresh lists `Dokumen` again.
+    std::fs::write(dokumen.join("rahsia-zq9.txt"), b"x").unwrap();
+    std::fs::write(f.root.0.join("luar-zq9.txt"), b"x").unwrap();
+    search_until(&mut c, "luar-zq9", 1);
+    std::thread::sleep(Duration::from_millis(500));
+
+    for query in ["rahsia-zq9", "laporan_lama", "Dokumen"] {
+        let mut req = search_req(7, query, 10);
+        if let Request::Search(r) = &mut req {
+            r.show_all = true;
+        }
+        match ask(&mut c, &req) {
+            Response::Results { total, rows, .. } => assert_eq!(
+                total,
+                0,
+                "{query}: {:?}",
+                rows.iter().map(|r| &r.path).collect::<Vec<_>>()
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    shutdown(&mut ix, &mut c);
+}
+
+#[test]
+fn first_request_must_be_hello() {
+    let f = Fixture::new("nohello");
+    let mut ix = f.start();
+    let mut c = connect(&f.pipe);
+    match ask(&mut c, &Request::Status) {
+        Response::Error { seq: 0, message } => assert!(!message.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    assert!(hung_up(&mut c));
+    let mut good = connect(&f.pipe);
+    assert!(matches!(hello(&mut good), Response::Hello { .. }));
+    shutdown(&mut ix, &mut good);
+}
+
+#[test]
+fn hello_with_another_version_is_refused() {
+    let f = Fixture::new("version");
+    let mut ix = f.start();
+    let mut c = connect(&f.pipe);
+    match ask(
+        &mut c,
+        &Request::Hello {
+            version: PROTO_VERSION + 1,
+        },
+    ) {
+        Response::Error { seq: 0, message } => {
+            assert!(message.contains("restart"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(hung_up(&mut c));
+    let mut good = connect(&f.pipe);
+    assert!(matches!(hello(&mut good), Response::Hello { .. }));
+    shutdown(&mut ix, &mut good);
+}
+
+#[test]
+fn connection_past_the_limit_is_closed_at_once() {
+    let f = Fixture::new("limit");
+    let mut ix = f.start();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let mut c = connect(&f.pipe);
+        assert!(matches!(hello(&mut c), Response::Hello { .. }));
+        held.push(c);
+    }
+    let mut extra = connect(&f.pipe);
+    // The request may or may not be written before the hang-up.
+    let _ = write_frame(
+        &mut extra,
+        &Request::Hello {
+            version: PROTO_VERSION,
+        },
+        MAX_REQUEST,
+    );
+    assert!(hung_up(&mut extra));
+    assert!(
+        f.log().contains("connections; closing extras"),
+        "{}",
+        f.log()
+    );
+
+    // A place given back is usable again.
+    drop(held.pop());
+    let started = Instant::now();
+    let mut c = loop {
+        let mut c = connect(&f.pipe);
+        if write_frame(
+            &mut c,
+            &Request::Hello {
+                version: PROTO_VERSION,
+            },
+            MAX_REQUEST,
+        )
+        .is_ok()
+            && let Ok(Response::Hello { .. }) = read_frame::<_, Response>(&mut c, MAX_RESPONSE)
+        {
+            break c;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "no place freed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    shutdown(&mut ix, &mut c);
+}
+
+#[test]
+fn idle_connection_is_closed() {
+    let f = Fixture::new("idle");
+    let mut ix = f.start_with("CARI_TEST_IDLE_MS", "300");
+    let mut c = connect(&f.pipe);
+    assert!(matches!(hello(&mut c), Response::Hello { .. }));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(hung_up(&mut c));
+    let mut fresh = connect(&f.pipe);
+    assert!(matches!(hello(&mut fresh), Response::Hello { .. }));
+    shutdown(&mut ix, &mut fresh);
 }

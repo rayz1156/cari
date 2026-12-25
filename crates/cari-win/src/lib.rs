@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 pub mod device;
+pub mod secure_dir;
 
 use std::path::Path;
 

@@ -52,8 +52,24 @@ pub struct PrivacyMasks {
 
 impl Default for PrivacyMasks {
     fn default() -> Self {
-        Self::with_paths(cari_win::default_hidden_prefixes)
+        Self::with_paths(default_paths)
     }
+}
+
+/// What a client's mask hides below volume root `root`:
+/// `cari_win::default_hidden_prefixes` for `sid`, plus the excluded folders
+/// on that volume ([`crate::load::set_exclusions`]), which every client
+/// has hidden. On volumes read from the `$MFT` the mask is what keeps
+/// excluded folders out of results.
+pub fn default_paths(root: &str, sid: &str) -> HiddenPaths {
+    let mut p = cari_win::default_hidden_prefixes(root, sid);
+    p.hide.extend(
+        crate::load::excluded_folders()
+            .iter()
+            .map(|f| f.display().to_string())
+            .filter(|f| crate::load::path_at_or_under(f, root)),
+    );
+    p
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

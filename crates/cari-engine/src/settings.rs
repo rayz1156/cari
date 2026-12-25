@@ -50,12 +50,48 @@ impl Default for Settings {
     }
 }
 
+/// Largest settings file read; a larger one is ignored (defaults used).
+pub const MAX_FILE_BYTES: u64 = 1 << 20;
+/// Most entries kept in each list; the rest are ignored.
+pub const MAX_LIST: usize = 256;
+
+/// The text of `path`, refusing a file over [`MAX_FILE_BYTES`].
+fn read_capped(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::other(format!(
+            "too large (over {MAX_FILE_BYTES} bytes)"
+        )));
+    }
+    Ok(text)
+}
+
 impl Settings {
+    /// Cuts each list to [`MAX_LIST`] entries; returns the names of the
+    /// lists that were cut.
+    fn cap_lists(&mut self) -> Vec<&'static str> {
+        let mut cut = Vec::new();
+        for (name, list) in [
+            ("excluded_volumes", &mut self.excluded_volumes),
+            ("excluded_folders", &mut self.excluded_folders),
+        ] {
+            if list.len() > MAX_LIST {
+                list.truncate(MAX_LIST);
+                cut.push(name);
+            }
+        }
+        cut
+    }
+
     /// The settings in `dir`, and a warning when the file was there but
     /// could not be used (the defaults are returned then).
     pub fn load(dir: &Path) -> (Settings, Option<String>) {
         let path = dir.join(SETTINGS_FILE);
-        let text = match std::fs::read_to_string(&path) {
+        let text = match read_capped(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
             Err(e) => {
@@ -63,8 +99,18 @@ impl Settings {
                 return (Settings::default(), Some(warning));
             }
         };
-        match toml::from_str(&text) {
-            Ok(s) => (s, None),
+        match toml::from_str::<Settings>(&text) {
+            Ok(mut s) => {
+                let cut = s.cap_lists();
+                let warning = (!cut.is_empty()).then(|| {
+                    format!(
+                        "{}: {} longer than {MAX_LIST} entries; the rest ignored",
+                        path.display(),
+                        cut.join(", ")
+                    )
+                });
+                (s, warning)
+            }
             Err(e) => {
                 let detail = e.message().trim().to_string();
                 let warning = format!("{}: not valid ({detail}); defaults used", path.display());
@@ -150,6 +196,33 @@ mod tests {
         assert_eq!(s.hotkey, "Ctrl+Alt+Space");
         assert!(s.auto_update);
         assert!(warning.is_none());
+    }
+
+    #[test]
+    fn oversized_file_is_defaults_with_warning() {
+        let dir = Temp::new("big");
+        let mut text = String::from("hotkey = \"Ctrl+Q\"\n");
+        text.push_str(&"#".repeat(MAX_FILE_BYTES as usize));
+        std::fs::write(dir.0.join(SETTINGS_FILE), text).unwrap();
+        let (s, warning) = Settings::load(&dir.0);
+        assert_eq!(s, Settings::default());
+        assert!(warning.expect("a warning").contains("too large"));
+    }
+
+    #[test]
+    fn long_lists_are_cut_with_warning() {
+        let dir = Temp::new("long");
+        let folders: Vec<String> = (0..300).map(|i| format!("\"C:\\\\d{i}\"")).collect();
+        let text = format!(
+            "excluded_folders = [{}]\nexcluded_volumes = [\"E:\\\\\"]",
+            folders.join(",")
+        );
+        std::fs::write(dir.0.join(SETTINGS_FILE), text).unwrap();
+        let (s, warning) = Settings::load(&dir.0);
+        assert_eq!(s.excluded_folders.len(), MAX_LIST);
+        assert_eq!(s.excluded_folders[0], r"C:\d0");
+        assert_eq!(s.excluded_volumes, vec![r"E:\".to_string()]);
+        assert!(warning.expect("a warning").contains("excluded_folders"));
     }
 
     #[test]
