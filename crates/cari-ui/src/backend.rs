@@ -85,12 +85,7 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 const LOCAL_CONN: ConnId = ConnId(1);
 
 /// What launching the elevated indexer gave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchOutcome {
-    Started,
-    /// The user said no to UAC.
-    Refused,
-}
+pub use cari_shell::LaunchOutcome;
 
 /// Opens a connection to the pipe `name`, waiting at most the given time.
 pub type ConnectFn = Arc<dyn Fn(&str, Duration) -> io::Result<PipeConn> + Send + Sync>;
@@ -117,9 +112,9 @@ pub struct LocalParts {
 /// in for it. [`BackendDeps::real`] is the real thing.
 #[derive(Clone)]
 pub struct BackendDeps {
-    /// Task 11: `cari_shell::elevate::is_admin_member`.
+    /// `cari_shell::is_admin_member` for real.
     pub is_admin_member: fn() -> bool,
-    /// Task 11: `cari_shell::elevate::launch_indexer_elevated`.
+    /// `cari_shell::launch_indexer_elevated` for real.
     pub launch_indexer_elevated: fn() -> io::Result<LaunchOutcome>,
     pub connect: ConnectFn,
     pub load_local: LoadLocalFn,
@@ -140,12 +135,14 @@ pub struct BackendDeps {
     pub probe_slow: Duration,
 }
 
-/// Until Task 11 brings `cari_shell::elevate`: nobody counts as an
-/// administrator, so the window never launches the indexer itself.
+/// For the tests: nobody counts as an administrator, so no UAC.
+#[cfg(test)]
 fn not_admin() -> bool {
     false
 }
 
+/// For the tests: launching always fails.
+#[cfg(test)]
 fn cannot_launch() -> io::Result<LaunchOutcome> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -161,8 +158,8 @@ impl BackendDeps {
             String::new()
         });
         BackendDeps {
-            is_admin_member: not_admin,
-            launch_indexer_elevated: cannot_launch,
+            is_admin_member: cari_shell::is_admin_member,
+            launch_indexer_elevated: cari_shell::launch_indexer_elevated,
             connect: Arc::new(PipeClient::connect),
             load_local: Arc::new(load_local_real),
             pipe_name: indexer_pipe_name(&sid),

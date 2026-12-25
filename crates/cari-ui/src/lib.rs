@@ -1,10 +1,11 @@
 //! The Cari search window (egui): the view, its backend (the indexer over
 //! the pipe, or this process's own index in slow mode) and the settings.
 //!
-//! Shell actions (open, copy files, Recycle Bin, context menu, elevating
-//! the indexer) are [`ShellHooks`] and [`backend::BackendDeps`] function
-//! pointers; the shell task fills them. The tray and the global hotkey
-//! (which show and hide this window) come later too.
+//! Shell actions (open, copy files, Recycle Bin, context menu, drag-out,
+//! icons, elevating the indexer) are [`ShellHooks`] and
+//! [`backend::BackendDeps`] function pointers, filled from `cari-shell`
+//! ([`ShellHooks::real`]) and replaceable in tests. The tray and the global
+//! hotkey (which show and hide this window) come later.
 
 pub mod backend;
 pub mod fonts;
@@ -52,11 +53,20 @@ pub struct ShellHooks {
     /// Puts the files on the clipboard, as Explorer's Copy does.
     pub copy_files: fn(&[String]) -> io::Result<()>,
     pub recycle: fn(&[String]) -> io::Result<()>,
+    /// Explorer's context menu for the files, at the mouse pointer.
     pub context_menu: fn(&[String]) -> io::Result<()>,
+    /// Drags the files out of the window while the button is held;
+    /// `Ok(true)` when they were dropped somewhere.
+    pub drag_out: fn(&[String]) -> io::Result<bool>,
+    /// The shell's icon for an extension or a folder.
+    pub icon: view::IconFn,
 }
 
+/// The most files Enter opens at once (Explorer asks beyond about this).
+pub const OPEN_MAX: usize = 16;
+
 impl ShellHooks {
-    /// Hooks that do nothing but fail, until the shell task fills them.
+    /// Hooks that do nothing but fail (for tests without a shell).
     pub fn unsupported() -> ShellHooks {
         fn many(_: &[String]) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
@@ -64,14 +74,66 @@ impl ShellHooks {
         fn one(_: &str) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
+        fn drag(_: &[String]) -> io::Result<bool> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn no_icon(_: &str, _: bool) -> Option<(u32, u32, Vec<u8>)> {
+            None
+        }
         ShellHooks {
             open: many,
             open_folder: one,
             copy_files: many,
             recycle: many,
             context_menu: many,
+            drag_out: drag,
+            icon: no_icon,
         }
     }
+
+    /// The Windows shell's actions (`cari-shell`). Call them on the
+    /// window's thread: the menu and the drag run modal loops there.
+    #[cfg(windows)]
+    pub fn real() -> ShellHooks {
+        ShellHooks {
+            open: open_some,
+            open_folder: cari_shell::open_folder_select,
+            copy_files: cari_shell::copy_files,
+            recycle: cari_shell::recycle,
+            context_menu: menu_at_pointer,
+            drag_out: drag_files,
+            icon: cari_shell::icon_rgba,
+        }
+    }
+}
+
+/// Drags the files out; `true` unless the drag was cancelled.
+#[cfg(windows)]
+fn drag_files(paths: &[String]) -> io::Result<bool> {
+    Ok(cari_shell::drag_out(paths)? != cari_shell::DropResult::Cancelled)
+}
+
+/// Opens the first [`OPEN_MAX`] files; says so when there were more.
+#[cfg(windows)]
+fn open_some(paths: &[String]) -> io::Result<()> {
+    for p in paths.iter().take(OPEN_MAX) {
+        cari_shell::open(p)?;
+    }
+    if paths.len() > OPEN_MAX {
+        return Err(io::Error::other(format!(
+            "{OPEN_MAX} / {} dibuka / opened",
+            paths.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Explorer's context menu at the mouse pointer, owned by this thread's
+/// active window (the search window).
+#[cfg(windows)]
+fn menu_at_pointer(paths: &[String]) -> io::Result<()> {
+    let (x, y) = cari_shell::cursor_pos()?;
+    cari_shell::show_context_menu(cari_shell::active_window(), paths, x, y)
 }
 
 /// The window's language: the settings' if they name one, else `os`.
@@ -143,11 +205,12 @@ pub fn run_ui(opts: UiOptions) -> eframe::Result<()> {
                 os_lang: opts.lang,
                 settings,
                 data_dir,
-                shell: ShellHooks::unsupported(),
+                shell: ShellHooks::real(),
                 hotkey_check: settings_view::hotkey_not_empty,
                 editing: None,
                 smoke,
             };
+            app.view.set_icons(app.shell.icon);
             app.view.state.show_all = app.settings.show_all_files;
             app.view.state.show_system = app.settings.show_hidden_system;
             if let Some(Smoke { query: Some(q), .. }) = &app.smoke {
@@ -235,6 +298,14 @@ impl CariApp {
                     self.view.action_failed(&e.to_string());
                 }
             }
+            // Blocks until the drop: DoDragDrop runs its own loop.
+            Action::DragOut(paths) => match (self.shell.drag_out)(&paths) {
+                Ok(dropped) => self.view.drag_ended(dropped, Instant::now()),
+                Err(e) => {
+                    log(Level::Warn, &format!("drag failed: {e}"));
+                    self.view.action_failed(&e.to_string());
+                }
+            },
         }
     }
 
@@ -257,7 +328,12 @@ impl CariApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 Ok(())
             }
-            Command::ContextMenu(p) => (self.shell.context_menu)(&p),
+            // The menu may rename, delete or move: search again after it.
+            Command::ContextMenu(p) => {
+                (self.shell.context_menu)(&p)?;
+                self.view.refresh_soon(now);
+                Ok(())
+            }
             // The view sends these to the backend itself.
             Command::Search(_) | Command::Page { .. } => Ok(()),
         }
@@ -364,6 +440,8 @@ mod tests {
         assert!((h.copy_files)(&paths).is_err());
         assert!((h.recycle)(&paths).is_err());
         assert!((h.context_menu)(&paths).is_err());
+        assert!((h.drag_out)(&paths).is_err());
+        assert!((h.icon)("txt", false).is_none());
     }
 }
 

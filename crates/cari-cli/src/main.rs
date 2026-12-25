@@ -78,6 +78,10 @@ fn main() -> std::process::ExitCode {
     match (args.next(), args.next()) {
         (None, _) => return ui(cari_win::ui_lang()),
         (Some(a), None) if a == "--indexer" => {
+            // Started by the window through UAC the indexer has a console
+            // of its own (hidden by SW_HIDE); let go of it so no console
+            // window can show. From a terminal the terminal keeps it.
+            let _ = console::detach_if_sole_process();
             let code = cari_cli::indexer::run_indexer();
             return std::process::ExitCode::from(u8::try_from(code).unwrap_or(app::ERROR));
         }

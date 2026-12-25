@@ -12,7 +12,14 @@
 //! Enter, Ctrl+Enter, Ctrl+Shift+C and Esc reach the results. Once the list
 //! has focus (a row was clicked) every results key applies, so Delete
 //! recycles only then. See [`route_key`].
+//!
+//! # Mouse
+//!
+//! A right-click asks for Explorer's context menu; pressing on a row and
+//! moving more than [`DRAG_START`] drags the selected rows out of the
+//! window ([`Action::DragOut`]).
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -106,6 +113,22 @@ fn from_filetime(filetime: i64) -> Option<DateTime<Local>> {
 /// searched again (the indexer needs a moment to see the change).
 pub const REFRESH_AFTER_RECYCLE: Duration = Duration::from_secs(1);
 
+/// How far (points) the pointer moves, button held on a row, before the
+/// rows are dragged out of the window.
+pub const DRAG_START: f32 = 6.0;
+
+/// The shell's icon for an extension (no dot, lower case; empty for none)
+/// or a folder, as (width, height, RGBA).
+pub type IconFn = fn(&str, bool) -> Option<(u32, u32, Vec<u8>)>;
+
+/// The longest extension with an icon of its own; others share the
+/// plain file icon.
+const MAX_ICON_EXT: usize = 16;
+/// Icons kept before the cache starts over.
+const MAX_ICONS: usize = 512;
+/// Shown size of a row icon, in points.
+const ICON_SIZE: f32 = 16.0;
+
 /// Something the window asks of the rest of the program.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -117,6 +140,8 @@ pub enum Action {
     LaunchElevated,
     /// The ⚙ button.
     OpenSettings,
+    /// Drag these files out of the window (the button is held now).
+    DragOut(Vec<String>),
 }
 
 /// The search window, minus the backend and the shell.
@@ -140,6 +165,14 @@ pub struct View {
     /// Give the query box focus on the next frame.
     focus_query: bool,
     query_id: egui::Id,
+    /// Where row icons come from; glyphs without.
+    icons: Option<IconFn>,
+    /// Icon textures by (extension, is folder); `None` when the shell had
+    /// none.
+    icon_cache: HashMap<(String, bool), Option<egui::TextureHandle>>,
+    /// A drag may start: false from a drag's start until the pointer is
+    /// seen released (DoDragDrop swallows the release egui would see).
+    drag_armed: bool,
 }
 
 impl View {
@@ -155,6 +188,24 @@ impl View {
             scroll_to: None,
             focus_query: true,
             query_id: egui::Id::unique("cari-query"),
+            icons: None,
+            icon_cache: HashMap::new(),
+            drag_armed: true,
+        }
+    }
+
+    /// Rows show the shell's icons from `f` (cached per extension).
+    pub fn set_icons(&mut self, f: IconFn) {
+        self.icons = Some(f);
+        self.icon_cache.clear();
+    }
+
+    /// A drag out of the window ended; `dropped` when files went
+    /// somewhere, so the results are searched again shortly (a move takes
+    /// them away).
+    pub fn drag_ended(&mut self, dropped: bool, now: Instant) {
+        if dropped {
+            self.refresh_soon(now);
         }
     }
 
@@ -411,7 +462,7 @@ impl View {
             .id_salt("cari-results")
             .striped(true)
             .resizable(true)
-            .sense(egui::Sense::click())
+            .sense(egui::Sense::click_and_drag())
             .auto_shrink(false)
             // Keyboard jumps land at once.
             .animate_scrolling(false)
@@ -432,8 +483,11 @@ impl View {
         let mut clicked = None;
         let mut double = None;
         let mut context = None;
+        let mut dragged = None;
         let mut visible: Option<Range<usize>> = None;
         let state = &self.state;
+        let icons = self.icons;
+        let icon_cache = &mut self.icon_cache;
 
         table
             .header(row_h, |mut header| {
@@ -469,8 +523,28 @@ impl View {
                     let hit = &state.rows[i];
                     let (name, dir) = split_path(hit);
                     row.set_selected(state.selected.contains(&i));
-                    let icon = if hit.is_dir { "🗀" } else { "🗋" };
-                    cell(&mut row, format!("{icon} {name}"));
+                    row.col(|ui| {
+                        let icon = icons.and_then(|f| {
+                            icon_texture(icon_cache, f, ui.ctx(), icon_ext(name), hit.is_dir)
+                        });
+                        match icon {
+                            Some(tex) => {
+                                ui.add(egui::Image::new((
+                                    tex.id(),
+                                    egui::vec2(ICON_SIZE, ICON_SIZE),
+                                )));
+                                ui.add(egui::Label::new(name).truncate().selectable(false));
+                            }
+                            None => {
+                                let glyph = if hit.is_dir { "🗀" } else { "🗋" };
+                                ui.add(
+                                    egui::Label::new(format!("{glyph} {name}"))
+                                        .truncate()
+                                        .selectable(false),
+                                );
+                            }
+                        }
+                    });
                     cell(&mut row, dir.to_string());
                     cell(
                         &mut row,
@@ -492,6 +566,9 @@ impl View {
                     }
                     if r.secondary_clicked() {
                         context = Some(i);
+                    }
+                    if r.dragged_by(egui::PointerButton::Primary) {
+                        dragged = Some(i);
                     }
                 });
             });
@@ -518,6 +595,7 @@ impl View {
         {
             emit(c, out);
         }
+        self.drag_out(ui, dragged, out);
         if let Some(v) = visible {
             self.state.page_rows = v.len().max(1);
             if let Some(c) = self.state.need_rows(v) {
@@ -525,6 +603,79 @@ impl View {
             }
         }
     }
+}
+
+impl View {
+    /// Starts dragging rows out once the pointer, held on row `dragged`,
+    /// has moved [`DRAG_START`] from where it was pressed. A row that is
+    /// not selected becomes the selection first, as in Explorer.
+    fn drag_out(&mut self, ui: &egui::Ui, dragged: Option<usize>, out: &mut Vec<Action>) {
+        let (down, origin, at) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.latest_pos(),
+            )
+        });
+        if !down {
+            self.drag_armed = true;
+            return;
+        }
+        let (Some(row), true, Some(origin), Some(at)) = (dragged, self.drag_armed, origin, at)
+        else {
+            return;
+        };
+        if origin.distance(at) <= DRAG_START || row >= self.state.rows.len() {
+            return;
+        }
+        self.drag_armed = false;
+        if !self.state.selected.contains(&row) {
+            self.state.click(row, false, false);
+        }
+        self.list_active = true;
+        ui.memory_mut(|m| m.surrender_focus(self.query_id));
+        let paths = self.state.selected_paths();
+        if !paths.is_empty() {
+            out.push(Action::DragOut(paths));
+        }
+    }
+}
+
+/// The extension a name's icon is chosen by: after the last dot, lower
+/// case; empty for none or one longer than [`MAX_ICON_EXT`].
+pub fn icon_ext(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= MAX_ICON_EXT => ext.to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// The texture for (ext, is_dir), made from `f` the first time.
+fn icon_texture(
+    cache: &mut HashMap<(String, bool), Option<egui::TextureHandle>>,
+    f: IconFn,
+    ctx: &egui::Context,
+    ext: String,
+    is_dir: bool,
+) -> Option<egui::TextureHandle> {
+    // Folders all look alike.
+    let key = (if is_dir { String::new() } else { ext }, is_dir);
+    if let Some(t) = cache.get(&key) {
+        return t.clone();
+    }
+    if cache.len() >= MAX_ICONS {
+        cache.clear();
+    }
+    let tex = f(&key.0, is_dir).and_then(|(w, h, rgba)| {
+        let size = [w as usize, h as usize];
+        (rgba.len() == size[0] * size[1] * 4).then(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+            let name = format!("cari-icon-{}-{is_dir}", key.0);
+            ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+        })
+    });
+    cache.insert(key, tex.clone());
+    tex
 }
 
 /// One table cell of plain, unselectable text, cut short when too wide.
@@ -765,8 +916,9 @@ mod window_tests {
         view
     }
 
-    /// Clicks down the left edge of the table until a row is selected.
-    fn click_a_row(ctx: &egui::Context, view: &mut View, now: Instant) {
+    /// Clicks down the left edge of the table until a row is selected;
+    /// returns where.
+    fn click_a_row(ctx: &egui::Context, view: &mut View, now: Instant) -> Pos2 {
         for y in (30..300).step_by(6) {
             let pos = Pos2::new(60.0, y as f32);
             let press = |pressed| egui::Event::PointerButton {
@@ -783,10 +935,138 @@ mod window_tests {
             );
             frame(ctx, view, vec![press(false)], now);
             if !view.state.selected.is_empty() {
-                return;
+                return pos;
             }
         }
         panic!("no row could be clicked");
+    }
+
+    fn drags(actions: &[Action]) -> Vec<Vec<String>> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::DragOut(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dragging_selected_rows_past_6px_drags_them_out() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mut view = loaded(5, 5);
+        let pos = click_a_row(&ctx, &mut view, now);
+        let selected = view.state.selected_paths();
+        assert_eq!(selected.len(), 1);
+
+        let mut out = frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerMoved(pos), button(pos, true)],
+            now,
+        );
+        out.extend(frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerMoved(pos + vec2(4.0, 0.0))],
+            now,
+        ));
+        assert!(drags(&out).is_empty(), "4 px is not a drag");
+        let out = frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerMoved(pos + vec2(12.0, 0.0))],
+            now,
+        );
+        assert_eq!(drags(&out), vec![selected.clone()]);
+        // One drag per press, even while egui still thinks the button is
+        // down (DoDragDrop took the release).
+        let out = frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerMoved(pos + vec2(30.0, 0.0))],
+            now,
+        );
+        assert!(drags(&out).is_empty());
+        frame(
+            &ctx,
+            &mut view,
+            vec![button(pos + vec2(30.0, 0.0), false)],
+            now,
+        );
+
+        // Dragging a row that is not selected selects it and drags it alone.
+        let other = pos + vec2(0.0, 40.0);
+        frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerMoved(other), button(other, true)],
+            now,
+        );
+        let out = frame(
+            &ctx,
+            &mut view,
+            vec![egui::Event::PointerMoved(other + vec2(12.0, 0.0))],
+            now,
+        );
+        let dragged = drags(&out);
+        assert_eq!(dragged.len(), 1);
+        assert_eq!(dragged[0], view.state.selected_paths());
+        assert_ne!(dragged[0], selected);
+    }
+
+    #[test]
+    fn a_drop_searches_again_and_a_cancel_does_not() {
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        let mut view = loaded(5, 5);
+        view.drag_ended(false, t0);
+        let later = t0 + Duration::from_millis(1001);
+        assert!(searches(&frame(&ctx, &mut view, vec![], later)).is_empty());
+        view.drag_ended(true, later);
+        let out = frame(&ctx, &mut view, vec![], later + Duration::from_millis(1001));
+        assert_eq!(searches(&out), vec![2]);
+    }
+
+    static ICON_CALLS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+    fn counting_icon(ext: &str, is_dir: bool) -> Option<(u32, u32, Vec<u8>)> {
+        ICON_CALLS.lock().unwrap().push((ext.to_string(), is_dir));
+        Some((2, 2, vec![255; 16]))
+    }
+
+    #[test]
+    fn row_icons_come_from_the_shell_once_per_extension() {
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let mut view = loaded(5, 5);
+        view.set_icons(counting_icon);
+        frame(&ctx, &mut view, vec![], now);
+        frame(&ctx, &mut view, vec![], now);
+        assert_eq!(
+            *ICON_CALLS.lock().unwrap(),
+            vec![("txt".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn extensions_for_icons() {
+        use super::icon_ext;
+        assert_eq!(icon_ext("Laporan.DOCX"), "docx");
+        assert_eq!(icon_ext("README"), "");
+        assert_eq!(icon_ext(".gitignore"), "gitignore");
+        assert_eq!(icon_ext("a.tar.gz"), "gz");
+        assert_eq!(icon_ext(&format!("x.{}", "e".repeat(40))), "");
     }
 
     #[test]
