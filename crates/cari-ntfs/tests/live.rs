@@ -146,6 +146,13 @@ fn scan_time_and_count() {
     println!("scan of C: took {elapsed:?}: {} entries", entries.len());
     println!("{stats:#?}");
     println!("skipped: {}", stats.skipped());
+    // Plan 2 Task 13: pipelined reads should be >= 1.5x faster than the
+    // sequential scan's 39 s on Boss's C: (7.8M entries). Recorded only;
+    // the budget below is the rule.
+    println!(
+        "speed-up over the 39 s sequential baseline: {:.2}x (target >= 1.5x)",
+        39.0 / elapsed.as_secs_f64()
+    );
     assert_eq!(last.get().0, last.get().1, "progress must end at the total");
     assert_eq!(stats.records, last.get().1);
     // Spec §8: < 10 s for a C: of 1–2 million files. Scale the budget

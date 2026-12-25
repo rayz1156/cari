@@ -14,7 +14,7 @@ use std::time::Duration;
 use cari_core::VolumeIndex;
 use cari_core::i18n::{Lang, Msg, t};
 use cari_core::model::{FsKind, flags};
-use cari_engine::load::{LoadError, LoadedVolume, Mode};
+use cari_engine::load::{LoadError, LoadWarning, LoadedVolume, Mode};
 use cari_ipc::proto::{HitRow, VolumeStatus};
 use chrono::{DateTime, Datelike, SecondsFormat};
 
@@ -77,6 +77,15 @@ impl<W: Write> Out<W> {
 /// One line on stderr. A failure to write it is ignored.
 pub fn err_line(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+/// A warning that belongs to no volume, on stderr.
+pub fn warning_line(lang: Lang, w: &LoadWarning) {
+    err_line(&msg(
+        lang,
+        Msg::WarningLine,
+        &[("detail", &w.message(lang))],
+    ));
 }
 
 /// `t(lang, m)` with each `(placeholder, value)` substituted; placeholders
@@ -372,7 +381,12 @@ pub fn load_problems(
     for v in volumes {
         let root = v.index.info().root.as_str();
         for w in &v.warnings {
-            lines.push(msg(lang, Msg::Warning, &[("root", root), ("detail", w)]));
+            let detail = w.message(lang);
+            lines.push(msg(
+                lang,
+                Msg::Warning,
+                &[("root", root), ("detail", &detail)],
+            ));
         }
         if let Some(e) = &v.save_error {
             lines.push(msg(

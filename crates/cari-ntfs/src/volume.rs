@@ -9,6 +9,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{NonNull, null, null_mut};
+use std::sync::mpsc;
 
 use cari_core::model::{FsKind, Meta, RawEntry, VolumeInfo};
 use windows_sys::Win32::Foundation::{
@@ -17,10 +18,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo, FileIdType,
-    FileStandardInfo, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDriveTypeW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileBasicInfo,
+    FileIdType, FileStandardInfo, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
+    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationW,
     GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, OpenFileById, ReadFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, OVERLAPPED};
@@ -34,6 +35,19 @@ use crate::record::{FIXUP_STRIDE, MftRecord, ROOT_REC_NO, RecordError, apply_fix
 use crate::runlist::Run;
 use crate::scan::{ScanStats, parse_block, take_mft_extents};
 use crate::usn::{UsnEnumError, UsnEnumeration};
+
+/// What a scan does with one block: its first record number and record
+/// count, and the bytes of its whole records.
+type BlockFn<'a> = dyn FnMut(&Block, &mut [u8]) -> Result<(), ScanError> + 'a;
+
+/// Reads a pass of blocks of the given buffer size and parses each in
+/// order: [`NtfsVolume::read_pass`], or the sequential one in tests.
+type ReadPass = fn(&NtfsVolume, &[Block], usize, &mut BlockFn<'_>) -> Result<(), ScanError>;
+
+/// The reader thread ended without sending a block: it panicked.
+fn reader_gone() -> io::Error {
+    io::Error::other("the $MFT reader thread stopped")
+}
 
 /// Largest single read of the `$MFT`.
 const MAX_BLOCK: u64 = 8 << 20;
@@ -156,6 +170,10 @@ impl AlignedBuf {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
     }
 }
+
+// SAFETY: the buffer owns its allocation outright and hands out access only
+// through `&mut self`, so moving it to another thread shares nothing.
+unsafe impl Send for AlignedBuf {}
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
@@ -405,6 +423,25 @@ fn describe_volume(guid_path: &str) -> Option<VolumeDesc> {
     })
 }
 
+/// The file reference (64 bits, with the sequence number) of what `path`
+/// names now. A final symbolic link or junction is not followed. Fails with
+/// `NotFound` when nothing has that path.
+pub fn file_id_of_path(path: &str) -> io::Result<u64> {
+    // Extended-length form, so long paths open too.
+    let long = if path.starts_with(r"\\") {
+        path.to_string()
+    } else {
+        format!(r"\\?\{path}")
+    };
+    let h = open_path(
+        &long,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    file_reference(&h)
+}
+
 // ---------------------------------------------------------------- NtfsVolume
 
 /// An NTFS volume opened for raw reading. Needs an elevated process.
@@ -562,9 +599,21 @@ impl NtfsVolume {
     /// [`NtfsVolume::scan_mft`], also returning what was skipped.
     ///
     /// `progress(records_done, total_records)` is called after each block.
+    /// Reads are pipelined: a reader thread fills the next block while this
+    /// one parses the current one (see [`NtfsVolume::read_pass`]).
     pub fn scan_mft_with_stats(
         &self,
         progress: &dyn Fn(u64, u64),
+    ) -> Result<(Vec<RawEntry>, ScanStats), ScanError> {
+        self.scan_with(progress, MAX_BLOCK, NtfsVolume::read_pass)
+    }
+
+    /// The scan, in blocks of at most `max_block` bytes read by `read`.
+    fn scan_with(
+        &self,
+        progress: &dyn Fn(u64, u64),
+        max_block: u64,
+        read: ReadPass,
     ) -> Result<(Vec<RawEntry>, ScanStats), ScanError> {
         let header = self.read_mft_header()?;
         let rl = self.geo.record();
@@ -572,7 +621,7 @@ impl NtfsVolume {
         let mut map = MftMap::default();
         map.add(0, header.runs)?;
 
-        let mut buf = AlignedBuf::new(self.block_buf_len())?;
+        let buf_len = self.block_buf_len(max_block);
         let mut records: Vec<MftRecord> = Vec::new();
         // At most one record each; a bogus total just fails to reserve.
         let _ = records.try_reserve_exact(usize::try_from(total).unwrap_or(usize::MAX));
@@ -586,18 +635,88 @@ impl NtfsVolume {
                 // The rest of the $MFT lives in extents not found so far.
                 return Err(LayoutError::Incomplete.into());
             }
-            for block in plan_blocks(&segments, &self.geo, next, end, MAX_BLOCK)? {
-                let bytes = self.read_block(&block, &mut buf)?;
+            // The blocks of one pass are fixed: extents found while parsing
+            // it only widen the mapping for the next pass.
+            let blocks = plan_blocks(&segments, &self.geo, next, end, max_block)?;
+            read(self, &blocks, buf_len, &mut |block, bytes| {
                 let mut recs = parse_block(bytes, block.first_record, rl as usize, &mut stats);
                 for (vcn, runs) in take_mft_extents(&mut recs, header.seq) {
                     map.add(vcn, runs)?;
                 }
                 records.append(&mut recs);
                 progress(block.first_record + block.records, total);
-            }
+                Ok(())
+            })?;
             next = end;
         }
+        // Records arrive in block order, so ascending record numbers.
         Ok((assemble(records), stats))
+    }
+
+    /// Reads `blocks` in order and hands each one's records to `parse`, in
+    /// order. A reader thread reads the next block into the second of two
+    /// buffers (`buf_len` bytes each) while `parse` runs on this thread;
+    /// they meet through a channel of capacity 1. Stops at the first error,
+    /// from either side.
+    fn read_pass(
+        &self,
+        blocks: &[Block],
+        buf_len: usize,
+        parse: &mut BlockFn<'_>,
+    ) -> Result<(), ScanError> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let (free_tx, free_rx) = mpsc::channel::<AlignedBuf>();
+        for _ in 0..2 {
+            // Cannot fail: the receiver is alive.
+            let _ = free_tx.send(AlignedBuf::new(buf_len)?);
+        }
+        let (full_tx, full_rx) = mpsc::sync_channel::<io::Result<AlignedBuf>>(1);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for block in blocks {
+                    // Either channel closing means this thread stopped
+                    // consuming: stop reading.
+                    let Ok(mut buf) = free_rx.recv() else { return };
+                    let read = self.fill_block(block, &mut buf).map(|()| buf);
+                    let failed = read.is_err();
+                    if full_tx.send(read).is_err() || failed {
+                        return;
+                    }
+                }
+            });
+            // Owns both ends this side holds, so returning (also early, on
+            // an error) closes them and the reader stops; the scope then
+            // joins it.
+            let mut consume = move || -> Result<(), ScanError> {
+                for block in blocks {
+                    let mut buf = full_rx.recv().map_err(|_| reader_gone())??;
+                    parse(block, self.block_records(block, &mut buf)?)?;
+                    // The reader may have finished: nothing more to fill.
+                    let _ = free_tx.send(buf);
+                }
+                Ok(())
+            };
+            consume()
+        })
+    }
+
+    /// [`NtfsVolume::read_pass`] without the reader thread, to check that
+    /// pipelining changes nothing.
+    #[cfg(test)]
+    fn read_pass_sequential(
+        &self,
+        blocks: &[Block],
+        buf_len: usize,
+        parse: &mut BlockFn<'_>,
+    ) -> Result<(), ScanError> {
+        let mut buf = AlignedBuf::new(buf_len)?;
+        for block in blocks {
+            self.fill_block(block, &mut buf)?;
+            parse(block, self.block_records(block, &mut buf)?)?;
+        }
+        Ok(())
     }
 
     /// Every file and directory through `FSCTL_ENUM_USN_DATA`: names and
@@ -668,31 +787,59 @@ impl NtfsVolume {
 
     // ------------------------------------------------------------ internals
 
-    /// Room for one block of [`plan_blocks`], plus a sector on each side.
-    fn block_buf_len(&self) -> usize {
-        // At most 8 MiB + 128 KiB: fits any usize.
-        (MAX_BLOCK + 2 * self.geo.sector()) as usize
+    /// Room for one block of [`plan_blocks`] of at most `max_block` bytes,
+    /// plus a sector on each side.
+    fn block_buf_len(&self, max_block: u64) -> usize {
+        // At most 8 MiB + 128 KiB in production: fits any usize.
+        usize::try_from(max_block + 2 * self.geo.sector()).unwrap_or(usize::MAX)
     }
 
-    /// Reads one block and returns its whole records.
-    fn read_block<'b>(&self, block: &Block, buf: &'b mut AlignedBuf) -> io::Result<&'b mut [u8]> {
-        let buf = buf.as_mut_slice();
+    /// The span of `buf` a block's reads fill, and that of its whole
+    /// records, checked against the buffer.
+    fn block_spans(
+        &self,
+        block: &Block,
+        buf: &AlignedBuf,
+    ) -> io::Result<(usize, std::ops::Range<usize>)> {
         let len = usize::try_from(block.buf_len()).unwrap_or(usize::MAX);
         let skip = block.skip as usize;
         let records = (block.records * self.geo.record()) as usize;
-        if len > buf.len() || skip + records > len {
+        if len > buf.layout.size() || skip + records > len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "MFT block too large",
             ));
         }
+        Ok((len, skip..skip + records))
+    }
+
+    /// Reads one block into `buf`.
+    fn fill_block(&self, block: &Block, buf: &mut AlignedBuf) -> io::Result<()> {
+        self.block_spans(block, buf)?;
+        let buf = buf.as_mut_slice();
         let mut pos = 0;
         for piece in &block.pieces {
             let n = piece.len as usize;
             read_exact_at(&self.volume, piece.pbyte, &mut buf[pos..pos + n])?;
             pos += n;
         }
-        Ok(&mut buf[skip..skip + records])
+        Ok(())
+    }
+
+    /// The whole records of a block [`NtfsVolume::fill_block`] read.
+    fn block_records<'b>(
+        &self,
+        block: &Block,
+        buf: &'b mut AlignedBuf,
+    ) -> io::Result<&'b mut [u8]> {
+        let (_, records) = self.block_spans(block, buf)?;
+        Ok(&mut buf.as_mut_slice()[records])
+    }
+
+    /// Reads one block and returns its whole records.
+    fn read_block<'b>(&self, block: &Block, buf: &'b mut AlignedBuf) -> io::Result<&'b mut [u8]> {
+        self.fill_block(block, buf)?;
+        self.block_records(block, buf)
     }
 
     /// Reads and parses one record through `segments`.
@@ -905,6 +1052,90 @@ mod tests {
         assert!(calls.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
+    /// A 256-record `$MFT` in three fragments: VCNs 0-31 at LCN 100, 32-47
+    /// at LCN 200 and 48-63 at LCN 150, the last mapped only by extension
+    /// record 3. Most records hold a file; some are damaged or zero.
+    fn many_records(scratch: &Scratch) -> NtfsVolume {
+        let lcns: Vec<u64> = (100..132).chain(200..216).chain(150..166).collect();
+        let ext = RecordBuilder::new(3, 1)
+            .base(u64::from(MFT_SEQ) << 48)
+            .data_extent(48, 0, &[0x21, 0x10, 0x96, 0x00]);
+        let mut recs = vec![
+            // Runs: (len 32, LCN 100), (len 16, LCN +100).
+            mft_record(256 * RL as u64, &[0x11, 0x20, 0x64, 0x11, 0x10, 0x64, 0x00]),
+            root_dir(),
+            (3, ext.build(RL, SECTOR as usize)),
+        ];
+        for rec_no in 16..256 {
+            let mut f = file(rec_no, &format!("f{rec_no}.txt"), rec_no);
+            match rec_no % 17 {
+                0 => f.1[..4].copy_from_slice(b"BAAD"),
+                1 => f.1[1023] ^= 0xFF,
+                2 => continue,
+                _ => {}
+            }
+            recs.push(f);
+        }
+        image(scratch, 216, &lcns, recs)
+    }
+
+    #[test]
+    fn pipelined_scan_equals_sequential() {
+        let scratch = Scratch::new("pipelined");
+        let vol = many_records(&scratch);
+        let run = |max_block: u64, read: ReadPass| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let (entries, stats) = vol
+                .scan_with(
+                    &|done, total| calls.borrow_mut().push((done, total)),
+                    max_block,
+                    read,
+                )
+                .unwrap();
+            (entries, stats, calls.into_inner())
+        };
+        // Blocks of three records: many blocks in each pass, and a second
+        // pass for the fragment the extension record maps.
+        let small = 3 * RL as u64;
+        let piped = run(small, NtfsVolume::read_pass);
+        let sequential = run(small, NtfsVolume::read_pass_sequential);
+        assert_eq!(piped, sequential);
+        let names: Vec<&str> = piped.0.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"f254.txt"), "last fragment not read");
+        let files = (16..256).filter(|r| r % 17 > 2).count();
+        assert_eq!(names.len(), files + 2); // and $MFT and the root
+        assert_eq!(piped.1.records, 256);
+        assert_eq!(piped.2.last(), Some(&(256, 256)));
+
+        // One block per pass gives the same records too.
+        let whole = run(MAX_BLOCK, NtfsVolume::read_pass);
+        assert_eq!((&whole.0, &whole.1), (&piped.0, &piped.1));
+    }
+
+    #[test]
+    fn a_read_error_mid_pipeline_stops_the_scan() {
+        let scratch = Scratch::new("pipeline-eof");
+        // 64 records mapped at LCN 10.., but the image ends after 16
+        // clusters: blocks after the first few fail to read.
+        let lcns: Vec<u64> = (10..26).collect();
+        let vol = image(
+            &scratch,
+            16,
+            &lcns,
+            vec![
+                mft_record(64 * RL as u64, &[0x11, 0x10, 0x0A, 0x00]),
+                root_dir(),
+            ],
+        );
+        let err = vol
+            .scan_with(&|_, _| {}, 2 * RL as u64, NtfsVolume::read_pass)
+            .unwrap_err();
+        match err {
+            ScanError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("{other}"),
+        }
+    }
+
     #[test]
     fn root_frn_comes_from_record_5() {
         let scratch = Scratch::new("root");
@@ -995,6 +1226,33 @@ mod tests {
         assert_eq!(vol.stat_by_frn(stale), None);
         // A record number far past any real $MFT.
         assert_eq!(vol.stat_by_frn(0x0001_0000_FFFF_FFF0), None);
+    }
+
+    #[test]
+    fn file_id_of_path_names_hard_links_alike_and_misses_cleanly() {
+        let scratch = Scratch::new("file-id");
+        let a = scratch.0.join("a.txt");
+        std::fs::write(&a, b"x").unwrap();
+        let b = scratch.0.join("b.txt");
+        std::fs::hard_link(&a, &b).unwrap();
+        let id = |p: &std::path::Path| file_id_of_path(p.to_str().unwrap());
+        let first = id(&a).unwrap();
+        assert_ne!(first, 0);
+        assert_eq!(id(&b).unwrap(), first);
+        std::fs::remove_file(&b).unwrap();
+        assert_eq!(id(&b).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let in_missing_dir = scratch.0.join("tiada").join("c.txt");
+        assert_eq!(
+            id(&in_missing_dir).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // Past MAX_PATH.
+        let deep = scratch.0.join("d".repeat(200)).join("e".repeat(200));
+        std::fs::create_dir_all(format!(r"\\?\{}", deep.display())).unwrap();
+        let long = deep.join("f.txt");
+        std::fs::write(format!(r"\\?\{}", long.display()), b"y").unwrap();
+        assert_ne!(id(&long).unwrap(), first);
+        let _ = std::fs::remove_dir_all(format!(r"\\?\{}", scratch.0.display()));
     }
 
     #[test]

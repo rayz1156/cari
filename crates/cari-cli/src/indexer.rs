@@ -72,7 +72,7 @@ use cari_engine::privacy::PrivacyMasks;
 use cari_engine::service::{ConnId, Service};
 use cari_ipc::pipe::{PIPE_ENV, PipeConn, PipeServer, PipeWaker, indexer_pipe_name};
 use cari_ipc::proto::{
-    MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
+    Lang, MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
 };
 use cari_win::secure_dir::{ProtectedDir, on_console_event};
 
@@ -366,7 +366,7 @@ fn log_load(volumes: &[LoadedVolume], errors: &[(String, LoadError)]) {
             ),
         );
         for w in &v.warnings {
-            log(Level::Warn, &format!("{root}: {w}"));
+            log(Level::Warn, &format!("{root}: {}", w.message(Lang::En)));
         }
         if let Some(e) = &v.save_error {
             log(Level::Warn, &format!("{root}: index not saved: {e}"));

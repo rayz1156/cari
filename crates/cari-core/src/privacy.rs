@@ -134,40 +134,115 @@ pub fn hidden_subtrees(
     };
     let trie = PrefixTrie::new(prefixes, allow);
     let mut state = vec![UNKNOWN; slots as usize];
-    // The root's path is the volume root, e.g. `C:\`.
-    let volume = ix.info().root.to_lowercase();
-    state[root as usize] = volume
-        .trim_end_matches('\\')
-        .split('\\')
-        .fold(trie.state(0, false), |s, part| trie.step(s, part));
-
-    // Each slot is put on `chain` once, so this is linear in `slots` even
-    // for deep trees, and ends on parent cycles.
-    let mut chain: Vec<u32> = Vec::new();
+    state[root as usize] = root_state(ix, &trie);
+    let mut chain = Vec::new();
     for start in 0..slots {
-        let mut cur = start;
-        let mut above = loop {
-            match state[cur as usize] {
-                UNKNOWN => {}
-                PENDING => break SHOWN,
-                known => break known,
-            }
-            state[cur as usize] = PENDING;
-            chain.push(cur);
-            cur = ix.entry(cur).parent;
-            if cur == NO_PARENT {
-                break SHOWN;
-            }
-        };
-        while let Some(slot) = chain.pop() {
-            above = trie.step(above, ix.lower_name(slot));
-            state[slot as usize] = above;
-        }
-        if is_hidden(state[start as usize]) {
+        if is_hidden(resolve(ix, &trie, &mut state, &mut chain, start)) {
             hidden.insert(start as usize);
         }
     }
     hidden
+}
+
+/// [`hidden_subtrees`] for an index that only gained slots since `old` was
+/// computed from it with the same rules: `old`'s bits, and the new slots'
+/// worked out from their own paths, in time linear in the new slots (and
+/// their depth), not in the whole index.
+///
+/// Right only while no slot `old` covers changed its parent or became
+/// reachable ([`VolumeIndex::relinks`] unchanged), so that each old slot
+/// keeps its path. A smaller index than `old` gets a full recompute.
+pub fn extend_hidden_subtrees(
+    ix: &VolumeIndex,
+    prefixes: &[String],
+    allow: &[String],
+    old: &FixedBitSet,
+) -> FixedBitSet {
+    let slots = ix.slots() as usize;
+    if old.len() > slots {
+        return hidden_subtrees(ix, prefixes, allow);
+    }
+    let mut hidden = old.clone();
+    hidden.grow(slots);
+    let (false, Some(root)) = (prefixes.is_empty(), ix.root_slot()) else {
+        return hidden;
+    };
+    let trie = PrefixTrie::new(prefixes, allow);
+    // Only the new slots and their ancestors are resolved.
+    let mut state: HashMap<u32, u32> = HashMap::from([(root, root_state(ix, &trie))]);
+    let mut chain = Vec::new();
+    for start in old.len() as u32..slots as u32 {
+        if is_hidden(resolve(ix, &trie, &mut state, &mut chain, start)) {
+            hidden.insert(start as usize);
+        }
+    }
+    hidden
+}
+
+/// The state of the root, whose path is the volume root, e.g. `C:\`.
+fn root_state(ix: &VolumeIndex, trie: &PrefixTrie) -> u32 {
+    let volume = ix.info().root.to_lowercase();
+    volume
+        .trim_end_matches('\\')
+        .split('\\')
+        .fold(trie.state(0, false), |s, part| trie.step(s, part))
+}
+
+/// Per-slot states, all of them or only those looked at.
+trait Memo {
+    fn get(&self, slot: u32) -> u32;
+    fn set(&mut self, slot: u32, state: u32);
+}
+
+impl Memo for Vec<u32> {
+    fn get(&self, slot: u32) -> u32 {
+        self[slot as usize]
+    }
+
+    fn set(&mut self, slot: u32, state: u32) {
+        self[slot as usize] = state;
+    }
+}
+
+impl Memo for HashMap<u32, u32> {
+    fn get(&self, slot: u32) -> u32 {
+        self.get(&slot).copied().unwrap_or(UNKNOWN)
+    }
+
+    fn set(&mut self, slot: u32, state: u32) {
+        self.insert(slot, state);
+    }
+}
+
+/// The state of `start`, resolving its unknown ancestors on the way.
+/// Each slot is put on `chain` once, so resolving every slot is linear in
+/// their number even for deep trees, and ends on parent cycles.
+fn resolve(
+    ix: &VolumeIndex,
+    trie: &PrefixTrie,
+    state: &mut impl Memo,
+    chain: &mut Vec<u32>,
+    start: u32,
+) -> u32 {
+    let mut cur = start;
+    let mut above = loop {
+        match state.get(cur) {
+            UNKNOWN => {}
+            PENDING => break SHOWN,
+            known => break known,
+        }
+        state.set(cur, PENDING);
+        chain.push(cur);
+        cur = ix.entry(cur).parent;
+        if cur == NO_PARENT {
+            break SHOWN;
+        }
+    };
+    while let Some(slot) = chain.pop() {
+        above = trie.step(above, ix.lower_name(slot));
+        state.set(slot, above);
+    }
+    state.get(start)
 }
 
 #[cfg(test)]
@@ -217,6 +292,64 @@ mod tests {
         let mut out: Vec<String> = set.ones().map(|i| ix.full_path(i as u32)).collect();
         out.sort();
         out
+    }
+
+    /// The searchable slots of `bits`.
+    fn searchable_ones(ix: &VolumeIndex, bits: &FixedBitSet) -> Vec<u32> {
+        (0..ix.slots())
+            .filter(|&s| ix.is_searchable(s) && bits.contains(s as usize))
+            .collect()
+    }
+
+    #[test]
+    fn extending_a_mask_matches_recomputing_it() {
+        let hide = vec![r"c:\users\ali".to_string(), r"c:\users".to_string()];
+        let allow = vec![r"c:\users\élise".to_string()];
+        let mut ix = users();
+        let old = hidden_subtrees(&ix, &hide, &allow);
+        let relinks = ix.relinks();
+        // New entries in hidden, allowed and plain folders, a new folder
+        // with a child, a new orphan, and removed entries.
+        let added = [
+            raw(30, 12, "baru.txt", false),
+            raw(31, 17, "élise.txt", false),
+            raw(32, 5, "Data", true),
+            raw(33, 32, "d.txt", false),
+            raw(34, 10, "Abu", true),
+            raw(35, 34, "e.txt", false),
+            raw(36, 999, "yatim.txt", false),
+            raw(37, 17, "Projek", true),
+            raw(38, 37, "f.txt", false),
+        ];
+        for r in added {
+            ix.insert(r);
+        }
+        ix.remove_frn(15);
+        ix.remove_frn(33);
+        assert_eq!(ix.relinks(), relinks, "nothing moved");
+        let extended = extend_hidden_subtrees(&ix, &hide, &allow, &old);
+        let fresh = hidden_subtrees(&ix, &hide, &allow);
+        assert_eq!(extended.len(), ix.slots() as usize);
+        assert_eq!(searchable_ones(&ix, &extended), searchable_ones(&ix, &fresh));
+        // Old slots keep their bits.
+        assert!(old.ones().all(|s| extended.contains(s)));
+        // Hidden: everything in Users but Élise's folder.
+        let paths: Vec<String> = searchable_ones(&ix, &extended)
+            .into_iter()
+            .map(|s| ix.full_path(s))
+            .collect();
+        assert!(paths.contains(&r"C:\Users\Abu\e.txt".to_string()), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("lise")), "{paths:?}");
+        assert!(!paths.contains(&r"C:\Data".to_string()));
+    }
+
+    #[test]
+    fn extending_with_nothing_new_keeps_the_mask() {
+        let hide = vec![r"c:\users\ali".to_string()];
+        let ix = users();
+        let old = hidden_subtrees(&ix, &hide, &[]);
+        assert_eq!(extend_hidden_subtrees(&ix, &hide, &[], &old), old);
+        assert_eq!(extend_hidden_subtrees(&ix, &[], &[], &FixedBitSet::new()).count_ones(..), 0);
     }
 
     const ALI: [&str; 3] = [r"C:\Users\Ali", r"C:\Users\Ali\Doc", r"C:\Users\Ali\Doc\a.txt"];

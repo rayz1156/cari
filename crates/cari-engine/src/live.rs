@@ -83,7 +83,9 @@ use cari_core::model::{Meta, RawEntry, UsnState, flags};
 use cari_core::persist;
 use cari_fallback::watch::{DirWatcher, Watch};
 use cari_ntfs::journal::{self, UsnError};
-use cari_ntfs::usn::{FILE_DELETE, PendingRenames, UsnRecord, apply_usn};
+use cari_ntfs::usn::{
+    FILE_DELETE, HARD_LINK_CHANGE, PendingRenames, RENAME_OLD_NAME, UsnRecord, apply_usn,
+};
 use cari_ntfs::volume::NtfsVolume;
 pub use cari_win::device::DeviceEvent;
 use rayon::prelude::*;
@@ -1003,6 +1005,9 @@ trait Journal: Send + Sync {
     fn stat(&self, frn: u64) -> Option<Meta>;
     /// Makes a blocked [`Journal::read_wait`] return an error.
     fn cancel(&self);
+    /// The file reference of what `path` names now, without following a
+    /// final symbolic link.
+    fn file_id(&self, path: &str) -> io::Result<u64>;
 }
 
 impl Journal for NtfsVolume {
@@ -1016,6 +1021,10 @@ impl Journal for NtfsVolume {
 
     fn cancel(&self) {
         let _ = self.cancel_io();
+    }
+
+    fn file_id(&self, path: &str) -> io::Result<u64> {
+        cari_ntfs::volume::file_id_of_path(path)
     }
 }
 
@@ -1114,7 +1123,58 @@ fn apply_batch(
             return false;
         }
     }
-    true
+    remove_gone_links(ctx, src, records)
+}
+
+/// A hard link removed while others remain gives only `HARD_LINK_CHANGE`
+/// with the removed name, the same record as a link added, so
+/// [`apply_usn`] keeps the link (Plan 1 ruling, Task 10). Here each such
+/// link of a file with several links is looked up on disk, outside the
+/// lock: one that is gone, or now names another file, is removed. One that
+/// cannot be checked stays. `false` when the volume left the service.
+fn remove_gone_links(ctx: &VolCtx, src: &dyn Journal, records: &[UsnRecord]) -> bool {
+    let changed: BTreeSet<(u64, u64, &str)> = records
+        .iter()
+        .filter(|r| {
+            r.reason & HARD_LINK_CHANGE != 0 && r.reason & (FILE_DELETE | RENAME_OLD_NAME) == 0
+        })
+        .map(|r| (r.frn, r.parent_frn, r.name.as_str()))
+        .collect();
+    if changed.is_empty() {
+        return true;
+    }
+    let Some(candidates) = ctx.read(|v| {
+        changed
+            .iter()
+            .filter(|(frn, ..)| v.index.find(*frn).len() > 1)
+            .filter_map(|&(frn, parent, name)| {
+                let slot = v.index.find_link(frn, parent, name)?;
+                Some((frn, parent, name, v.index.full_path(slot)))
+            })
+            .collect::<Vec<_>>()
+    }) else {
+        return false;
+    };
+    let gone: Vec<(u64, u64, &str)> = candidates
+        .into_par_iter()
+        .filter(|(frn, _, _, path)| match src.file_id(path) {
+            Ok(id) => id != *frn,
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        })
+        .map(|(frn, parent, name, _)| (frn, parent, name))
+        .collect();
+    if gone.is_empty() {
+        return true;
+    }
+    ctx.modify(|v| {
+        for &(frn, parent, name) in &gone {
+            // Never the last link: that goes with FILE_DELETE.
+            if v.index.find(frn).len() > 1 && v.index.remove_link(frn, parent, name) {
+                v.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+    })
+    .is_some()
 }
 
 /// Folder changes, for the slow thread. Implemented by [`DirWatcher`];
@@ -1567,6 +1627,9 @@ mod tests {
         froms: Mutex<Vec<UsnState>>,
         cancelled: Mutex<bool>,
         wake: Condvar,
+        /// What each path on disk is: a file id, or an error. Paths not
+        /// listed are not found.
+        disk: Mutex<HashMap<String, Result<u64, io::ErrorKind>>>,
     }
 
     impl FakeJournal {
@@ -1605,6 +1668,14 @@ mod tests {
         fn cancel(&self) {
             *self.cancelled.lock().unwrap() = true;
             self.wake.notify_all();
+        }
+
+        fn file_id(&self, path: &str) -> io::Result<u64> {
+            match self.disk.lock().unwrap().get(path) {
+                Some(Ok(id)) => Ok(*id),
+                Some(Err(kind)) => Err((*kind).into()),
+                None => Err(io::ErrorKind::NotFound.into()),
+            }
         }
     }
 
@@ -1695,6 +1766,71 @@ mod tests {
         let (end, took) = stop(r, &src);
         assert_eq!(end, End::Stopped);
         assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    /// A record of a link of file `frn` in the root added or removed.
+    fn link_change(frn: u64, name: &str, at: i64) -> UsnRecord {
+        UsnRecord {
+            reason: HARD_LINK_CHANGE | CLOSE,
+            ..create(frn, name, at)
+        }
+    }
+
+    #[test]
+    fn hard_link_removal_is_checked_on_disk() {
+        // File 70 has three links in the root; file 71 one.
+        let mut vol = fast_volume(&[], usn(1, 100));
+        for (frn, name) in [(70, "a.txt"), (70, "b.txt"), (70, "c.txt"), (71, "satu.txt")] {
+            vol.index.insert(raw(frn, ROOT_FRN, name, false));
+        }
+        let src = FakeJournal::new(vec![Ok((
+            usn(1, 200),
+            vec![
+                // b.txt was removed; a.txt still is file 70; c.txt cannot be
+                // checked; d.txt is a new link; satu.txt is the only link.
+                link_change(70, "b.txt", 110),
+                link_change(70, "a.txt", 120),
+                link_change(70, "c.txt", 130),
+                link_change(70, "d.txt", 140),
+                link_change(71, "satu.txt", 150),
+            ],
+        ))]);
+        src.disk.lock().unwrap().extend([
+            (r"Z:\a.txt".to_string(), Ok(70)),
+            (r"Z:\c.txt".to_string(), Err(io::ErrorKind::PermissionDenied)),
+            (r"Z:\d.txt".to_string(), Ok(70)),
+        ]);
+        let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
+        assert!(wait_until(
+            || read(&r.svc.volumes()[0]).index.usn == Some(usn(1, 200))
+        ));
+        assert!(!has_name(&r.svc, "b.txt"), "removed link still indexed");
+        for kept in ["a.txt", "c.txt", "d.txt", "satu.txt"] {
+            assert!(has_name(&r.svc, kept), "{kept}");
+        }
+        stop(r, &src);
+    }
+
+    #[test]
+    fn a_link_name_reused_by_another_file_is_removed() {
+        let mut vol = fast_volume(&[], usn(1, 100));
+        for name in ["a.txt", "b.txt"] {
+            vol.index.insert(raw(70, ROOT_FRN, name, false));
+        }
+        let src = FakeJournal::new(vec![Ok((usn(1, 200), vec![link_change(70, "b.txt", 110)]))]);
+        // b.txt now names file 99, created after the link was removed.
+        src.disk.lock().unwrap().insert(r"Z:\b.txt".to_string(), Ok(99));
+        let r = run_fast_on(vol, Arc::clone(&src), never_rescan());
+        assert!(wait_until(
+            || read(&r.svc.volumes()[0]).index.usn == Some(usn(1, 200))
+        ));
+        let set = r.svc.volumes();
+        let v = read(&set[0]);
+        let links: Vec<&str> = v.index.find(70).iter().map(|&s| v.index.name(s)).collect();
+        assert_eq!(links, ["a.txt"]);
+        drop(v);
+        drop(set);
+        stop(r, &src);
     }
 
     #[test]

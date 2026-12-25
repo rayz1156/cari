@@ -49,7 +49,7 @@ use cari_ipc::proto::{HitRow, Response, SearchReq, VolumeStatus};
 use cari_win::HiddenPaths;
 use fixedbitset::FixedBitSet;
 
-use crate::load::{LoadedVolume, Mode};
+use crate::load::{LoadWarning, LoadedVolume, Mode};
 use crate::paths;
 use crate::privacy::{Mask, PrivacyMasks};
 
@@ -69,9 +69,13 @@ pub struct Volume {
     pub stale: bool,
     /// Kept current by a live thread.
     pub live: bool,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<LoadWarning>,
     /// Changes whenever the index does; see the module notes.
     pub generation: u64,
+    /// Names the index object: new when the index is replaced (loaded,
+    /// swapped in), kept while [`Service::modify`] edits it in place. A
+    /// privacy mask is extended, not recomputed, only within one.
+    pub index_id: u64,
     /// Unique in the service, never reused.
     pub id: u64,
     /// Changed since it was last saved. Writers set it under the write
@@ -268,6 +272,11 @@ impl Service {
         Arc::clone(&read(&self.volumes))
     }
 
+    /// The clients' privacy masks, for diagnostics.
+    pub fn masks(&self) -> &PrivacyMasks {
+        &self.masks
+    }
+
     /// The folder holding the index files.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
@@ -275,13 +284,16 @@ impl Service {
 
     fn volume(&self, mut l: LoadedVolume) -> Arc<RwLock<Volume>> {
         reserve_headroom(&mut l.index);
+        let warnings = warnings_of(&mut l);
+        let generation = self.next_generation();
         Arc::new(RwLock::new(Volume {
             index: l.index,
             mode: l.mode,
             stale: l.stale,
             live: false,
-            warnings: l.warnings,
-            generation: self.next_generation(),
+            warnings,
+            generation,
+            index_id: generation,
             id: self.ids.fetch_add(1, Ordering::Relaxed) + 1,
             dirty: AtomicBool::new(false),
         }))
@@ -338,6 +350,7 @@ impl Service {
     /// yet. Returns whether there was such a volume.
     pub fn swap_index(&self, id: u64, mut l: LoadedVolume) -> bool {
         reserve_headroom(&mut l.index);
+        let warnings = warnings_of(&mut l);
         let generation = self.next_generation();
         self.edit_set(|set| {
             let Some(pos) = set.iter().position(|v| read(v).id == id) else {
@@ -349,8 +362,9 @@ impl Service {
                 mode: l.mode,
                 stale: l.stale,
                 live,
-                warnings: l.warnings,
+                warnings,
                 generation,
+                index_id: generation,
                 id,
                 dirty: AtomicBool::new(true),
             }));
@@ -639,6 +653,17 @@ impl Service {
             .collect();
         Response::Status { volumes }
     }
+}
+
+/// A loaded volume's warnings, with its save error as one more.
+fn warnings_of(l: &mut LoadedVolume) -> Vec<LoadWarning> {
+    let mut warnings = std::mem::take(&mut l.warnings);
+    if let Some(e) = &l.save_error {
+        warnings.push(LoadWarning::SaveFailed {
+            detail: e.to_string(),
+        });
+    }
+    warnings
 }
 
 fn elapsed_ms(started: Instant) -> u32 {
@@ -1188,6 +1213,59 @@ mod tests {
     }
 
     #[test]
+    fn new_entries_extend_the_mask_and_moves_recompute_it() {
+        let f = fixture("extend", |root| {
+            touch(root, r"Dokumen\lama.txt");
+            touch(root, r"Kongsi\x.txt");
+            bin(root);
+        });
+        let masks = &f.svc.masks;
+        assert_eq!(found(search(&f.svc, SID, &req(1, "txt", 100))).total, 2);
+        assert_eq!((masks.computations(), masks.extensions()), (1, 0));
+        let (_, docs) = slot_of(&f.svc, r"\Dokumen");
+        let (_, bin_dir) = slot_of(&f.svc, &format!(r"\$Recycle.Bin\{BIN_SID}"));
+        f.svc
+            .modify(0, |v| {
+                v.index.insert(file(9_000_010, docs, "baru.txt"));
+                v.index.insert(file(9_000_011, bin_dir, "rahsia-baru.txt"));
+            })
+            .unwrap();
+        // Only the new slots were worked out, and the other user's new file
+        // is hidden like the old one.
+        let r = found(search(&f.svc, SID, &req(2, "txt", 100)));
+        assert_eq!(names(&r.rows), ["baru.txt", "lama.txt", "x.txt"]);
+        assert_eq!((masks.computations(), masks.extensions()), (2, 1));
+        // The other user sees both of their own files.
+        let r = found(search(&f.svc, BIN_SID, &req(3, "rahsia", 100)));
+        assert_eq!(r.total, 2);
+
+        // Removing a folder with files in it moves them: a full recompute.
+        let before = masks.extensions();
+        let (_, kongsi) = slot_of(&f.svc, r"\Kongsi");
+        f.svc.modify(0, |v| v.index.remove_frn(kongsi)).unwrap();
+        let r = found(search(&f.svc, SID, &req(4, "txt", 100)));
+        assert_eq!(names(&r.rows), ["baru.txt", "lama.txt"]);
+        assert_eq!(masks.extensions(), before);
+    }
+
+    #[test]
+    fn a_swapped_in_index_gets_a_full_mask() {
+        let f = fixture("extend-swap", |root| touch(root, r"Dokumen\lama.txt"));
+        found(search(&f.svc, SID, &req(1, "lama", 100)));
+        let (id, root) = {
+            let set = f.svc.volumes();
+            let v = set[0].read().unwrap();
+            (v.id, PathBuf::from(&v.index.info().root))
+        };
+        let (mut again, errors) = load_roots_in(&f._data.0, std::slice::from_ref(&root), true);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(f.svc.swap_index(id, again.pop().unwrap()));
+        found(search(&f.svc, SID, &req(2, "lama", 100)));
+        assert_eq!(f.svc.masks.extensions(), 0);
+        assert_eq!(f.svc.masks.computations(), 2);
+    }
+
+    #[test]
     fn connections_of_one_user_keep_separate_results() {
         let f = fixture("conns", |root| {
             hundreds(root);
@@ -1260,10 +1338,11 @@ mod tests {
             touch(root, r"Siti\nota-siti.txt");
             touch(root, r"Data\nota-data.txt");
         };
+        // The real rules, with ProfileList read in full or not.
         let paths = |incomplete: bool| {
-            PrivacyMasks::with_paths(move |_, _| HiddenPaths {
-                incomplete,
-                ..HiddenPaths::default()
+            PrivacyMasks::with_paths(move |root: &str, sid: &str| {
+                let list = if incomplete { Err(Vec::new()) } else { Ok(Vec::new()) };
+                cari_win::default_hidden_prefixes_with(root, sid, list)
             })
         };
         let f = fixture_with("incomplete", paths(true), PAGE_BYTES, build);

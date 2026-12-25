@@ -162,7 +162,7 @@ fn main() {
 mod app {
     use std::time::{Duration, Instant, SystemTime};
 
-    use cari_cli::output::{self, Offer, Out, Printed, err_line, msg};
+    use cari_cli::output::{self, Offer, Out, Printed, err_line, msg, warning_line};
     use cari_cli::remote::{Failure, Remote};
     use cari_core::VolumeIndex;
     use cari_core::fuzzy::{suggest, suggestion_term};
@@ -170,7 +170,7 @@ mod app {
     use cari_core::privacy::hidden_subtrees;
     use cari_core::query::{self, Query};
     use cari_core::search::{SearchOptions, SortKey, search as run_search};
-    use cari_engine::load::{self, LoadedVolume};
+    use cari_engine::load::{self, LoadWarning, LoadedVolume};
     use cari_engine::paths;
     use cari_ipc::proto::{SearchReq, VolumeStatus};
     use fixedbitset::FixedBitSet;
@@ -458,7 +458,7 @@ mod app {
                 err_line(&msg(
                     lang,
                     Msg::Warning,
-                    &[("root", &v.root), ("detail", w)],
+                    &[("root", &v.root), ("detail", &w.message(lang))],
                 ));
             }
         }
@@ -568,12 +568,12 @@ mod app {
     ///
     /// When the current account is unknown, the filter is built for no
     /// account, which hides every user's folders. When the registry's
-    /// profile list could only be read in part, a profile kept outside a
-    /// `Users` folder may escape the filter; a warning says so. Folders that
-    /// cannot be listed are already hidden whole by `default_hidden_prefixes`.
+    /// profile list could only be read in part, top-level folders holding a
+    /// profile hive are hidden too; a warning says so. Folders that cannot
+    /// be listed are already hidden whole by `default_hidden_prefixes`.
     fn hidden_sets(lang: Lang, volumes: &[LoadedVolume]) -> Vec<FixedBitSet> {
         let sid = cari_win::current_user_sid().unwrap_or_else(|_| {
-            err_line(t(lang, Msg::WarnUnknownUser));
+            warning_line(lang, &LoadWarning::SidUnknown);
             String::new()
         });
         let built: Vec<(FixedBitSet, bool)> = volumes
@@ -584,7 +584,7 @@ mod app {
             })
             .collect();
         if built.iter().any(|(_, incomplete)| *incomplete) {
-            err_line(t(lang, Msg::WarnProfilesIncomplete));
+            warning_line(lang, &LoadWarning::PrivacyIncomplete);
         }
         built.into_iter().map(|(set, _)| set).collect()
     }

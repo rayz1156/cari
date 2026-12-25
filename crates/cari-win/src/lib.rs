@@ -104,13 +104,38 @@ pub fn other_profile_dirs(current_sid: &str) -> Vec<String> {
 /// drive every other folder in `<root>Users` is hidden too. The user's own
 /// profile and bin are never hidden.
 ///
-/// Reads the registry and lists two folders, so call it once per volume, not
-/// per search. A folder that exists but cannot be listed is hidden whole.
+/// When ProfileList cannot be read in full ([`HiddenPaths::incomplete`]), a
+/// profile kept outside `<root>Users` may be unknown, so every top-level
+/// folder of `root` that holds an `NTUSER.DAT` (or may: it cannot be
+/// checked) is hidden too, except the user's own.
+///
+/// Reads the registry and lists a few folders, so call it once per volume,
+/// not per search. A folder that exists but cannot be listed is hidden
+/// whole.
 pub fn default_hidden_prefixes(root: &str, current_sid: &str) -> HiddenPaths {
+    let (profiles, complete) = profile_list();
+    let profiles = if complete { Ok(profiles) } else { Err(profiles) };
+    default_hidden_prefixes_with(root, current_sid, profiles)
+}
+
+/// ProfileList as `(SID key, profile folder)` pairs.
+pub type ProfileEntries = Vec<(String, String)>;
+
+/// [`default_hidden_prefixes`] with ProfileList given: `Ok` with every
+/// `(SID, profile folder)` entry, or `Err` with those read before the
+/// enumeration failed.
+pub fn default_hidden_prefixes_with(
+    root: &str,
+    current_sid: &str,
+    profile_list: Result<ProfileEntries, ProfileEntries>,
+) -> HiddenPaths {
     // USERPROFILE describes this process, so it says nothing about the
     // folder of any other SID.
     let is_me = current_user_sid().is_ok_and(|me| me.eq_ignore_ascii_case(current_sid));
-    let (profiles, complete) = profile_list();
+    let (profiles, enumeration_failed) = match profile_list {
+        Ok(profiles) => (profiles, false),
+        Err(profiles) => (profiles, true),
+    };
     let own_profile = std::env::var_os("USERPROFILE")
         .filter(|_| is_me)
         .map(|p| p.to_string_lossy().into_owned());
@@ -119,10 +144,48 @@ pub fn default_hidden_prefixes(root: &str, current_sid: &str) -> HiddenPaths {
         recycle_bins: list(&Path::new(root).join("$Recycle.Bin")),
         users: list(&Path::new(root).join("Users")),
         own_profile,
-        enumeration_failed: !complete,
+        enumeration_failed,
         system_drive: system_drive(),
     };
-    hidden_prefixes_from(root, current_sid, &machine)
+    let mut p = hidden_prefixes_from(root, current_sid, &machine);
+    if p.incomplete {
+        // Plan 1 Task 14 carry: the indexer serves other users, so it must
+        // fail closed when a profile outside `Users` may be unknown.
+        p.hide.extend(profile_hive_folders(Path::new(root), &p.allow));
+        p.hide.sort_unstable();
+        p.hide.dedup();
+    }
+    p
+}
+
+/// The top-level folders of `root` (folded) that may be someone's profile:
+/// they hold `NTUSER.DAT`, or whether they do cannot be told. Folders in
+/// `allow` (the user's own) are left out. If `root` cannot be listed, the
+/// root itself, so that only `allow` stays visible.
+fn profile_hive_folders(root: &Path, allow: &[String]) -> Vec<String> {
+    let whole_root = || vec![folded(&root.to_string_lossy())];
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return whole_root();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return whole_root();
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        let maybe_profile = match std::fs::symlink_metadata(dir.join("NTUSER.DAT")) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+        let name = folded(&dir.to_string_lossy());
+        if maybe_profile && !allow.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// Whether the ProfileList key `key` belongs to `sid`. Windows renames the
@@ -170,7 +233,7 @@ fn other_dirs(current_sid: &str, profiles: &[(String, String)]) -> Vec<String> {
 
 /// What to hide from one user, for `cari_core::privacy::hidden_subtrees`.
 /// All paths are lowercased, without a trailing backslash.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct HiddenPaths {
     /// Folders to hide, with everything below them.
     pub hide: Vec<String>,
@@ -829,6 +892,66 @@ mod tests {
         assert!(hidden_prefixes_from("C:\\", ME, &m).incomplete);
         let m = machine(profiles(&[(ME, ""), (OTHER, r"c:\users\abu")]));
         assert!(!hidden_prefixes_from("C:\\", ME, &m).incomplete);
+    }
+
+    /// A scratch folder standing for a volume root, removed on drop.
+    struct TempRoot(std::path::PathBuf);
+
+    impl TempRoot {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("cari-win-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempRoot(dir)
+        }
+
+        fn touch(&self, rel: &str) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+
+        fn folded(&self, rel: &str) -> String {
+            folded(&self.0.join(rel).to_string_lossy())
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ntuser_dirs_hidden_when_incomplete() {
+        let x = TempRoot::new("ntuser");
+        x.touch(r"Data\NTUSER.DAT");
+        x.touch(r"Data\nota.txt");
+        x.touch(r"Saya\NTUSER.DAT");
+        x.touch(r"Kerja\laporan.docx");
+        x.touch("NTUSER.DAT"); // a file, not a folder
+        let root = format!("{}\\", x.0.display());
+        let own = vec![(ME.to_string(), x.0.join("Saya").display().to_string())];
+
+        let p = default_hidden_prefixes_with(&root, ME, Err(own.clone()));
+        assert!(p.incomplete);
+        assert!(p.hide.contains(&x.folded("Data")), "{:?}", p.hide);
+        // The user's own profile and plain folders stay visible.
+        assert!(!p.hide.contains(&x.folded("Saya")), "{:?}", p.hide);
+        assert!(p.allow.contains(&x.folded("Saya")), "{:?}", p.allow);
+        assert!(!p.hide.contains(&x.folded("Kerja")), "{:?}", p.hide);
+
+        // A complete profile list names every profile: no scan.
+        let p = default_hidden_prefixes_with(&root, ME, Ok(own));
+        assert!(!p.incomplete);
+        assert!(!p.hide.contains(&x.folded("Data")), "{:?}", p.hide);
+    }
+
+    #[test]
+    fn an_unlistable_root_hides_the_root() {
+        let x = TempRoot::new("hive-missing");
+        let missing = x.0.join("tiada");
+        assert_eq!(profile_hive_folders(&missing, &[]), [folded(&missing.to_string_lossy())]);
     }
 
     #[test]

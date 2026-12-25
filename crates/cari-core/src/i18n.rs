@@ -54,10 +54,20 @@ pub enum Msg {
     ErrNoVolumes,
     /// Writing the results failed: `{detail}`.
     ErrOutput,
-    /// The registry's profile list was read only in part.
-    WarnProfilesIncomplete,
-    /// The current account's SID is unknown, so every user folder is hidden.
-    WarnUnknownUser,
+    /// A warning that belongs to no volume: `{detail}` is its text.
+    WarningLine,
+    /// [`LoadWarning::FastModeUnavailable`]: `{detail}` from the OS.
+    WarnFastModeUnavailable,
+    /// [`LoadWarning::JournalUnavailable`]: `{detail}` from the OS.
+    WarnJournalUnavailable,
+    /// [`LoadWarning::RootUnreadable`]: `{detail}` from the OS.
+    WarnRootUnreadable,
+    /// [`LoadWarning::SaveFailed`]: `{detail}` from the OS.
+    WarnSaveFailed,
+    /// [`LoadWarning::PrivacyIncomplete`].
+    WarnPrivacyIncomplete,
+    /// [`LoadWarning::SidUnknown`].
+    WarnSidUnknown,
     /// Placeholder text of the search window's search box.
     UiSearchHint,
     /// First line of `status` when the indexer answered: `{mode}` is
@@ -217,17 +227,39 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::ErrNoVolumes) => "No volume could be loaded",
         (Lang::Ms, Msg::ErrOutput) => "Hasil tidak dapat ditulis: {detail}",
         (Lang::En, Msg::ErrOutput) => "Could not write the results: {detail}",
-        (Lang::Ms, Msg::WarnProfilesIncomplete) => {
-            "Amaran: senarai profil pengguna tidak dapat dibaca sepenuhnya; profil yang disimpan di luar folder Users mungkin tidak disembunyikan"
+        (Lang::Ms, Msg::WarningLine) => "Amaran: {detail}",
+        (Lang::En, Msg::WarningLine) => "Warning: {detail}",
+        (Lang::Ms, Msg::WarnFastModeUnavailable) => {
+            "mod pantas tidak tersedia ({detail}); folder diimbas satu demi satu"
         }
-        (Lang::En, Msg::WarnProfilesIncomplete) => {
-            "Warning: the list of user profiles could not be read in full; profiles kept outside the Users folder may not be hidden"
+        (Lang::En, Msg::WarnFastModeUnavailable) => {
+            "fast mode unavailable ({detail}); folders walked"
         }
-        (Lang::Ms, Msg::WarnUnknownUser) => {
-            "Amaran: akaun semasa tidak dapat dikenal pasti; semua folder pengguna disembunyikan"
+        (Lang::Ms, Msg::WarnJournalUnavailable) => {
+            "jurnal USN tidak tersedia ({detail}); setiap larian akan mengimbas semula"
         }
-        (Lang::En, Msg::WarnUnknownUser) => {
-            "Warning: the current account could not be identified; every user folder is hidden"
+        (Lang::En, Msg::WarnJournalUnavailable) => {
+            "USN journal unavailable ({detail}); every run will rescan"
+        }
+        (Lang::Ms, Msg::WarnRootUnreadable) => {
+            "akar volum tidak dapat dibaca ({detail}); indeks tersimpan dikekalkan"
+        }
+        (Lang::En, Msg::WarnRootUnreadable) => {
+            "the root could not be read ({detail}); saved index kept"
+        }
+        (Lang::Ms, Msg::WarnSaveFailed) => "indeks tidak dapat disimpan ({detail})",
+        (Lang::En, Msg::WarnSaveFailed) => "the index could not be saved ({detail})",
+        (Lang::Ms, Msg::WarnPrivacyIncomplete) => {
+            "senarai profil pengguna tidak dapat dibaca sepenuhnya; folder peringkat atas yang mengandungi profil pengguna turut disembunyikan"
+        }
+        (Lang::En, Msg::WarnPrivacyIncomplete) => {
+            "the list of user profiles could not be read in full; top-level folders that hold a user profile are hidden too"
+        }
+        (Lang::Ms, Msg::WarnSidUnknown) => {
+            "akaun semasa tidak dapat dikenal pasti; semua folder pengguna disembunyikan"
+        }
+        (Lang::En, Msg::WarnSidUnknown) => {
+            "the current account could not be identified; every user folder is hidden"
         }
         (Lang::Ms, Msg::UiSearchHint) => "Cari fail dan folder",
         (Lang::En, Msg::UiSearchHint) => "Search files and folders",
@@ -360,6 +392,45 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
     }
 }
 
+/// Something that degraded loading a volume, or filtering it, without
+/// stopping it. Shown with [`LoadWarning::message`]; an OS error `detail`
+/// stays as the OS gave it.
+///
+/// Sent over the pipe in `Status`: variant order is part of the IPC wire
+/// format; bump `cari_ipc::proto::PROTO_VERSION` if it changes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LoadWarning {
+    /// The volume could not be opened for the `$MFT` path; it was walked.
+    FastModeUnavailable { detail: String },
+    /// The USN journal could not be read, so every run rescans.
+    JournalUnavailable { detail: String },
+    /// The root could not be listed; the saved index was kept.
+    RootUnreadable { detail: String },
+    /// The index could not be saved; the file keeps its older contents.
+    SaveFailed { detail: String },
+    /// The registry's profile list was read only in part, so top-level
+    /// folders holding a profile hive are hidden as well.
+    PrivacyIncomplete,
+    /// The account's SID is unknown, so every user folder is hidden.
+    SidUnknown,
+}
+
+impl LoadWarning {
+    /// The warning in `lang`, without the volume's root.
+    pub fn message(&self, lang: Lang) -> String {
+        let (m, detail) = match self {
+            LoadWarning::FastModeUnavailable { detail } => (Msg::WarnFastModeUnavailable, detail),
+            LoadWarning::JournalUnavailable { detail } => (Msg::WarnJournalUnavailable, detail),
+            LoadWarning::RootUnreadable { detail } => (Msg::WarnRootUnreadable, detail),
+            LoadWarning::SaveFailed { detail } => (Msg::WarnSaveFailed, detail),
+            LoadWarning::PrivacyIncomplete => return t(lang, Msg::WarnPrivacyIncomplete).into(),
+            LoadWarning::SidUnknown => return t(lang, Msg::WarnSidUnknown).into(),
+        };
+        // One substitution into the template: braces in the detail stay.
+        t(lang, m).replacen("{detail}", detail, 1)
+    }
+}
+
 /// The short name of `month` (1 = January) in `lang`: "Dis" / "Dec".
 /// Empty for a number outside 1..=12.
 pub fn month_short(lang: Lang, month: u32) -> &'static str {
@@ -378,4 +449,52 @@ pub fn month_short(lang: Lang, month: u32) -> &'static str {
         .and_then(|i| names.get(i as usize))
         .copied()
         .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_warning_messages_bm_en() {
+        let detail = "Access is denied. (os error 5) {detail}";
+        let all = [
+            LoadWarning::FastModeUnavailable {
+                detail: detail.into(),
+            },
+            LoadWarning::JournalUnavailable {
+                detail: detail.into(),
+            },
+            LoadWarning::RootUnreadable {
+                detail: detail.into(),
+            },
+            LoadWarning::SaveFailed {
+                detail: detail.into(),
+            },
+            LoadWarning::PrivacyIncomplete,
+            LoadWarning::SidUnknown,
+        ];
+        for w in &all {
+            let (ms, en) = (w.message(Lang::Ms), w.message(Lang::En));
+            assert!(!ms.is_empty() && !en.is_empty(), "{w:?}");
+            assert_ne!(ms, en, "{w:?}");
+            for text in [&ms, &en] {
+                if matches!(w, LoadWarning::PrivacyIncomplete | LoadWarning::SidUnknown) {
+                    assert!(!text.contains('{'), "{text}");
+                } else {
+                    // The OS detail is kept as given, braces and all, once.
+                    assert_eq!(text.matches(detail).count(), 1, "{text}");
+                }
+            }
+        }
+        let journal = LoadWarning::JournalUnavailable { detail: "x".into() };
+        assert_eq!(
+            journal.message(Lang::En),
+            "USN journal unavailable (x); every run will rescan"
+        );
+        assert_eq!(
+            journal.message(Lang::Ms),
+            "jurnal USN tidak tersedia (x); setiap larian akan mengimbas semula"
+        );
+    }
 }

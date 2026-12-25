@@ -40,6 +40,8 @@ use cari_ntfs::usn::{PendingRenames, UsnRecord, apply_usn};
 use cari_ntfs::volume::{NtfsVolume, VolumeDesc, list_volumes};
 use rayon::prelude::*;
 
+pub use cari_core::i18n::LoadWarning;
+
 use crate::paths;
 use crate::settings::Settings;
 
@@ -69,9 +71,10 @@ pub struct LoadedVolume {
     /// up from the older file or rescans.
     pub save_error: Option<io::Error>,
     /// Problems that did not stop loading but degrade it, for the user: the
-    /// journal could not be read (every run will rescan), or the volume
-    /// could not be opened for the fast path (it was walked instead).
-    pub warnings: Vec<String>,
+    /// journal could not be read (every run will rescan), the volume could
+    /// not be opened for the fast path (it was walked instead), or the root
+    /// could not be listed (the saved index was kept).
+    pub warnings: Vec<LoadWarning>,
     /// The index file this index was read from, or saved to; `None` when
     /// neither (not saved, or the save failed).
     pub index_file: Option<PathBuf>,
@@ -631,7 +634,9 @@ fn load_volume_with_ctl(
                 return load_fast_ctl(vol.as_ref(), info, &path, force_rescan, ctl);
             }
             // Locked, or access refused: the walk still works.
-            Err(e) => warnings.push(format!("fast mode unavailable ({e}); folders walked")),
+            Err(e) => warnings.push(LoadWarning::FastModeUnavailable {
+                detail: e.to_string(),
+            }),
         }
     }
     let info = walk_info(desc);
@@ -755,9 +760,9 @@ fn rescan(
     let usn = match src.journal() {
         Ok(j) => Some(j.position()),
         Err(e) => {
-            warnings.push(format!(
-                "USN journal unavailable ({e}); every run will rescan"
-            ));
+            warnings.push(LoadWarning::JournalUnavailable {
+                detail: e.to_string(),
+            });
             None
         }
     };
@@ -838,7 +843,9 @@ fn load_slow_ctl(
         Ok(raws) => raws,
         // Never replace a good index with an empty one.
         Err(e) => {
-            let warning = format!("the root could not be read ({e}); saved index kept");
+            let warning = LoadWarning::RootUnreadable {
+                detail: e.to_string(),
+            };
             return saved
                 .map(|found| stale(found, vec![warning]))
                 .ok_or(LoadError::RootUnreadable(e));
@@ -1241,7 +1248,9 @@ mod tests {
         assert!(searchable(&v.index, 40));
         assert_eq!(v.index.usn, None);
         assert!(
-            v.warnings.iter().any(|w| w.contains("journal")),
+            v.warnings
+                .iter()
+                .any(|w| matches!(w, LoadWarning::JournalUnavailable { .. })),
             "{:?}",
             v.warnings
         );
@@ -1798,7 +1807,9 @@ mod tests {
         assert_eq!(opened.len(), 1);
         assert_eq!(walked.len(), 1);
         assert!(
-            v.warnings.iter().any(|w| w.contains("fast mode")),
+            v.warnings
+                .iter()
+                .any(|w| matches!(w, LoadWarning::FastModeUnavailable { .. })),
             "{:?}",
             v.warnings
         );

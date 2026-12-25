@@ -36,6 +36,8 @@ pub struct VolumeIndex {
     /// removal skip the O(n) search for orphaned children when it has none.
     /// Not persisted; derived from `parent`.
     child_count: Vec<u32>,
+    /// See [`VolumeIndex::relinks`]. Not persisted.
+    relinks: u64,
 }
 
 impl VolumeIndex {
@@ -56,6 +58,7 @@ impl VolumeIndex {
             live: 0,
             pending_children: HashMap::new(),
             child_count: Vec::with_capacity(raws.len()),
+            relinks: 0,
         };
         let mut parent_frns: Vec<u64> = Vec::with_capacity(raws.len());
         for raw in raws {
@@ -101,6 +104,7 @@ impl VolumeIndex {
             root,
             pending_children,
             child_count: Vec::new(),
+            relinks: 0,
         };
         ix.recount_children();
         ix
@@ -324,6 +328,17 @@ impl VolumeIndex {
         out
     }
 
+    /// How many times entries already in the index changed parent or
+    /// reachability (a folder removed with entries below it, orphans
+    /// adopted), or every slot was renumbered (`compact`). Inserting
+    /// entries (always in new slots) and removing files or empty folders
+    /// leave it alone: then every old slot keeps its path, so a table
+    /// derived per slot (a privacy mask) stays right for the old slots and
+    /// needs computing only for the new ones. Starts at 0; not persisted.
+    pub fn relinks(&self) -> u64 {
+        self.relinks
+    }
+
     /// False for deleted entries, orphans, and the root itself.
     pub fn is_searchable(&self, idx: u32) -> bool {
         Some(idx) != self.root && self.entry(idx).flags & (flags::DELETED | flags::ORPHAN) == 0
@@ -488,6 +503,7 @@ impl VolumeIndex {
         // entries (and descendants) can no longer reach the root.
         self.flag_unreachable();
         self.rebuild_pending(&parent_frns);
+        self.relinks += 1;
     }
 
     /// Slot of the volume root entry (possibly a tombstone).
@@ -563,6 +579,7 @@ impl VolumeIndex {
             let hi = links.partition_point(|l| l.0 <= p);
             links[lo..hi].iter().map(|l| l.1).collect::<Vec<u32>>()
         };
+        self.relinks += 1;
         let direct = kids_of(dead);
         let mut descend: Vec<(u32, Vec<u32>)> = Vec::new();
         let mut stack: Vec<u32> = direct.clone();
@@ -604,6 +621,7 @@ impl VolumeIndex {
             .unwrap_or_default();
         for k in relink {
             self.set_parent(k, dir);
+            self.relinks += 1;
         }
         if !self.is_reachable(dir) {
             return; // the kids stay pending until `dir`'s own parent arrives
@@ -622,6 +640,7 @@ impl VolumeIndex {
                 }
                 self.set_parent(k, s);
                 self.entries[k as usize].flags &= !flags::ORPHAN;
+                self.relinks += 1;
                 queue.push(k);
             }
         }
@@ -713,6 +732,34 @@ mod tests {
         VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(30,5,"A",true), raw(31,5,"B",true), raw(70,30,"x.txt",false), raw(70,31,"y.txt",false)])
     }
 
+    #[test] fn relinks_count_moves_of_existing_entries_only() {
+        let mut ix = base();
+        let r0 = ix.relinks();
+        // New files and folders, and removing files or empty folders, move
+        // nothing that was there.
+        ix.insert(raw(80, 31, "baru.pdf", false));
+        ix.insert(raw(81, 30, "Kosong", true));
+        ix.remove_frn(80);
+        ix.remove_frn(81);
+        ix.insert(raw(82, 999, "yatim.txt", false)); // a new orphan
+        assert_eq!(ix.relinks(), r0);
+        // Removing a folder with entries detaches them.
+        ix.remove_frn(31);
+        let r1 = ix.relinks();
+        assert!(r1 > r0);
+        // Re-inserting it (a rename) adopts them.
+        ix.insert(raw(31, 30, "Siti Baru", true));
+        let r2 = ix.relinks();
+        assert!(r2 > r1);
+        assert_eq!(ix.full_path(ix.find(40)[0]), r"C:\Users\Siti Baru\Laporan LNPT.docx");
+        // The orphan's parent arriving adopts it.
+        ix.insert(raw(999, 5, "Ibu", true));
+        let r3 = ix.relinks();
+        assert!(r3 > r2);
+        // Compacting renumbers every slot.
+        ix.compact();
+        assert!(ix.relinks() > r3);
+    }
     #[test] fn insert_then_find_path() { let mut ix = base(); let i = ix.insert(raw(80,30,"baru.pdf",false)); assert_eq!(ix.full_path(i), r"C:\Users\baru.pdf"); assert_eq!(ix.live_len(), 5); }
     #[test] fn orphan_adopted_when_parent_arrives() {
         let mut ix = VolumeIndex::build(vol(), vec![raw(5,5,".",true), raw(91,90,"anak.txt",false)]);

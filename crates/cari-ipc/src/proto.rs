@@ -9,11 +9,11 @@ use std::io::{self, Read, Write};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use cari_core::i18n::Lang;
+pub use cari_core::i18n::{Lang, LoadWarning};
 pub use cari_core::search::SortKey;
 
 /// Bumped whenever a message changes shape.
-pub const PROTO_VERSION: u32 = 2;
+pub const PROTO_VERSION: u32 = 3;
 /// Largest request payload, in bytes.
 pub const MAX_REQUEST: usize = 1 << 20;
 /// Largest response payload, in bytes.
@@ -121,7 +121,8 @@ pub struct VolumeStatus {
     pub stale: bool,
     pub index_age_s: Option<u64>,
     pub live: bool,
-    pub warnings: Vec<String>,
+    /// Typed, so each client shows them in its own language.
+    pub warnings: Vec<LoadWarning>,
 }
 
 /// Writes `msg` as one frame. A payload longer than `max` gives
@@ -303,7 +304,12 @@ mod tests {
                         stale: true,
                         index_age_s: None,
                         live: false,
-                        warnings: vec!["amaran: 文件".into()],
+                        warnings: vec![
+                            LoadWarning::JournalUnavailable {
+                                detail: "文件".into(),
+                            },
+                            LoadWarning::PrivacyIncomplete,
+                        ],
                     },
                 ],
             },
