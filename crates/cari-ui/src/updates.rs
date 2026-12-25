@@ -353,7 +353,11 @@ mod tests {
         let exe = dir.0.join("app").join("cari.exe");
         fs::write(&exe, b"installed exe").unwrap();
         let other = dir.0.join("other.exe");
-        fs::write(&other, b"installed exe").unwrap();
+        // A copy keeps the write time, so only the path tells them apart.
+        fs::copy(&exe, &other).unwrap();
+        let (a, b) = (fs::metadata(&exe).unwrap(), fs::metadata(&other).unwrap());
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.modified().unwrap(), b.modified().unwrap());
         let state_file = dir.0.join(STATE_FILE);
         fs::write(&state_file, indexer_state(&exe, "9.9.9")).unwrap();
         // Newer, and readable for the exe it names: only the exe differs.
