@@ -216,6 +216,18 @@ ada yang gagal, catat nombornya dan apa yang berlaku.
   *Jangkaan:* `%LOCALAPPDATA%\Cari\indexer\cari.log` mengandungi baris WARN
   "CARI_PIPE ignored", dan pengindeks memakai paip sebenar (henti
   menghentikannya dengan "Pengindeks dihentikan.").
+- [ ] **H4. Log keluar menyimpan indeks.** Buka Cari sebagai pentadbir
+  (A1) supaya pengindeks berjalan. Cipta fail baharu di Desktop bernama
+  `ujian-logkeluar.txt` dan pastikan Cari menjumpainya. Kemudian log keluar
+  dari Windows (Start, ikon akaun, **Sign out**) dan log masuk semula.
+  Sebelum membuka Cari, dalam PowerShell biasa jalankan
+  `& C:\Users\Hariz\Projects\cari\target\release\cari.exe cari ujian-logkeluar`.
+  *Jangkaan:* semasa log keluar Windows mungkin memaparkan "Cari sedang
+  menyimpan indeks" seketika; selepas log masuk semula, arahan itu mencetak
+  laluan `ujian-logkeluar.txt` (indeks disimpan sebelum log keluar), dan
+  `%LOCALAPPDATA%\Cari\indexer\cari.log` mengandungi baris
+  "session end: stopping" diikuti "stopped". Padam fail ujian itu selepas
+  semakan.
 
 ## I. Pemacu USB
 

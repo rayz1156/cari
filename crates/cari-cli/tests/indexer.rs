@@ -383,6 +383,88 @@ fn shutdown_saves_and_exits() {
     assert!(f.log().contains("stopped"), "{}", f.log());
 }
 
+/// The indexer's hidden session window (class `CariIndexerSession`) in
+/// process `pid`, once it exists.
+fn session_window(pid: u32) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    let class: Vec<u16> = "CariIndexerSession".encode_utf16().chain([0]).collect();
+    let started = Instant::now();
+    loop {
+        let mut after = std::ptr::null_mut();
+        loop {
+            // SAFETY: the class name is NUL-terminated; null parent means
+            // top-level windows.
+            after = unsafe {
+                FindWindowExW(
+                    std::ptr::null_mut(),
+                    after,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                )
+            };
+            if after.is_null() {
+                break;
+            }
+            let mut owner = 0u32;
+            // SAFETY: `after` is a window handle; `owner` a valid out pointer.
+            unsafe { GetWindowThreadProcessId(after, &mut owner) };
+            if owner == pid {
+                return after;
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "no session window in process {pid}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn session_end_saves_and_exits() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SMTO_NORMAL, SendMessageTimeoutW, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
+    let f = Fixture::new("logoff");
+    let mut ix = f.start();
+    let mut c = connect(&f.pipe);
+    assert!(matches!(hello(&mut c), Response::Hello { .. }));
+    std::fs::write(f.root.0.join("logoff-zq8.txt"), b"baru").unwrap();
+    search_until(&mut c, "logoff-zq8", 1);
+
+    let hwnd = session_window(ix.0.id());
+    let mut agreed = 0usize;
+    // SAFETY: a window of another process; `agreed` is a valid out pointer.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_QUERYENDSESSION,
+            0,
+            0,
+            SMTO_NORMAL,
+            5000,
+            &mut agreed,
+        )
+    };
+    assert_ne!(sent, 0, "WM_QUERYENDSESSION not answered");
+    assert_eq!(agreed, 1, "the indexer must let the session end");
+    let mut ignored = 0usize;
+    // The window answers once the index is saved (or the process is gone).
+    // SAFETY: as above.
+    unsafe { SendMessageTimeoutW(hwnd, WM_ENDSESSION, 1, 0, SMTO_NORMAL, 10_000, &mut ignored) };
+    let status = ix.wait(Duration::from_secs(15)).expect("still running");
+    assert_eq!(status.code(), Some(0), "{}", f.log());
+
+    let out = f
+        .command(&["cari", "logoff-zq8"])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("logoff-zq8.txt"), "stdout: {stdout:?}");
+    assert!(f.log().contains("session end"), "{}", f.log());
+}
+
 #[test]
 fn settings_invalid_file_uses_defaults_and_logs_warning() {
     let f = Fixture::new("badsettings");

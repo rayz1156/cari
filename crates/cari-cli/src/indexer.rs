@@ -42,7 +42,9 @@
 //! changed index) and exits with 0, or with [`EXIT_FATAL`] when an index
 //! could not be saved. Logoff, shutdown, console close and Ctrl+C do the
 //! same, except that they do not wait for a running reindex: the live
-//! volumes are saved first, within the seconds Windows allows.
+//! volumes are saved first, within the seconds Windows allows. Logoff and
+//! shutdown reach it through a hidden window, not the console (see
+//! [`watch_console`]).
 //!
 //! **Exclusions** (settings): excluded volumes are not loaded, excluded
 //! folders are left out of walks and of live refreshes, and every client's
@@ -75,6 +77,7 @@ use cari_ipc::proto::{
     Lang, MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
 };
 use cari_win::secure_dir::{ProtectedDir, on_console_event};
+use cari_win::session;
 
 use crate::hooks;
 
@@ -106,6 +109,8 @@ pub const WRITE_TIMEOUT_ENV: &str = "CARI_TEST_WRITE_TIMEOUT_MS";
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// How long a logoff, shutdown or console close waits for the save.
 const CONSOLE_WAIT: Duration = Duration::from_secs(4);
+/// What Windows shows while logoff or shutdown waits for the save.
+const SESSION_REASON: &str = "Cari sedang menyimpan indeks / Cari is saving its index";
 
 /// Runs the indexer until a client asks it to stop. Returns the exit code.
 pub fn run_indexer() -> i32 {
@@ -312,6 +317,13 @@ static CONSOLE: OnceLock<Console> = OnceLock::new();
 /// Stops the indexer (saving) on logoff, shutdown, console close and
 /// Ctrl+C. Windows ends the process once the handler returns, so it waits
 /// for the save, up to [`CONSOLE_WAIT`].
+///
+/// A console handler hears Ctrl+C and the console closing only: Windows
+/// tells a process that loads `user32.dll` (`cari.exe` does) of logoff and
+/// shutdown through its windows, and an indexer started by the window has
+/// let go of its console anyway. So a hidden window
+/// ([`cari_win::session`]) hears those and stops the indexer the same way,
+/// showing why the session waits while it saves.
 fn watch_console(
     stop: &Arc<AtomicBool>,
     by_console: &Arc<AtomicBool>,
@@ -327,17 +339,29 @@ fn watch_console(
     if CONSOLE.set(console).is_err() {
         return;
     }
-    fn on_event(kind: u32) {
+    fn stop_and_wait(why: &str) {
         if let Some(c) = CONSOLE.get() {
-            log(Level::Info, &format!("console event {kind}: stopping"));
+            log(Level::Info, &format!("{why}: stopping"));
             c.by_console.store(true, Ordering::SeqCst);
             c.stop.store(true, Ordering::SeqCst);
             c.waker.wake();
             c.done.wait(CONSOLE_WAIT);
         }
     }
+    fn on_event(kind: u32) {
+        stop_and_wait(&format!("console event {kind}"));
+    }
+    fn on_session_end() {
+        stop_and_wait("session end");
+    }
     if let Err(e) = on_console_event(on_event) {
         log(Level::Warn, &format!("console events not watched: {e}"));
+    }
+    if let Err(e) = session::on_session_end(on_session_end, SESSION_REASON) {
+        log(
+            Level::Warn,
+            &format!("logoff and shutdown not watched: {e}"),
+        );
     }
 }
 
