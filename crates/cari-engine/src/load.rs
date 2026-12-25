@@ -31,6 +31,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock};
+use std::time::SystemTime;
 
 use cari_core::VolumeIndex;
 use cari_core::model::{FsKind, Meta, RawEntry, UsnState, VolumeInfo};
@@ -145,8 +146,8 @@ impl Ctl<'_> {
 /// [`NtfsVolume`]; tests use a fake.
 pub trait VolumeSource: Sync {
     fn info(&self) -> VolumeInfo;
-    /// Every entry, from the `$MFT`.
-    fn scan(&self) -> Result<Vec<RawEntry>, String>;
+    /// Every entry, from the `$MFT`; an error once `cancel` is set.
+    fn scan(&self, cancel: &AtomicBool) -> Result<Vec<RawEntry>, String>;
     /// Every entry, names and parents only, when [`VolumeSource::scan`]
     /// fails.
     fn enumerate(&self) -> Result<Vec<RawEntry>, String>;
@@ -160,8 +161,10 @@ impl VolumeSource for NtfsVolume {
         NtfsVolume::info(self)
     }
 
-    fn scan(&self) -> Result<Vec<RawEntry>, String> {
-        self.scan_mft(&|_, _| {}).map_err(|e| e.to_string())
+    fn scan(&self, cancel: &AtomicBool) -> Result<Vec<RawEntry>, String> {
+        self.scan_mft_cancellable(&|_, _| {}, cancel)
+            .map(|(entries, _)| entries)
+            .map_err(|e| e.to_string())
     }
 
     fn enumerate(&self) -> Result<Vec<RawEntry>, String> {
@@ -268,7 +271,13 @@ pub fn is_path_excluded(path: &Path) -> bool {
 /// mode, command line). Returns the settings and the warning of an
 /// unusable file (the defaults are used then).
 pub fn apply_settings(data_dir: &Path) -> (Settings, Option<String>) {
-    let (settings, warning) = Settings::load(data_dir);
+    apply_settings_for(data_dir, false)
+}
+
+/// [`apply_settings`], with the file read safely when `elevated`
+/// ([`Settings::load_for`]).
+pub fn apply_settings_for(data_dir: &Path, elevated: bool) -> (Settings, Option<String>) {
+    let (settings, warning) = Settings::load_for(data_dir, elevated);
     set_exclusions(exclusions_of(&settings));
     (settings, warning)
 }
@@ -362,6 +371,10 @@ pub fn load_all_at(
 /// The unelevated command line passes the elevated indexer's folder, whose
 /// files it may read, while that indexer is not running.
 /// `cancel` stops it as [`load_all_at`]'s does.
+///
+/// Both first remove the temporary files that interrupted saves left in
+/// `data_dir` (never in `also_read`). An elevated caller passes only its
+/// protected folder.
 pub fn load_all_also_reading(
     data_dir: &Path,
     also_read: &Path,
@@ -384,6 +397,7 @@ fn load_all_ctl(
     force_rescan: bool,
     ctl: Ctl,
 ) -> (Vec<LoadedVolume>, Vec<(String, LoadError)>) {
+    persist::remove_stale_tmp(data_dir, &cari_win::process_alive, SystemTime::now());
     match std::env::var_os(ROOTS_ENV) {
         Some(env) => load_roots_ctl(data_dir, &roots_from(&env), force_rescan, ctl),
         None => match list_volumes() {
@@ -784,8 +798,10 @@ fn rescan(
             None
         }
     };
-    let raws = match src.scan() {
+    let raws = match src.scan(ctl.cancel) {
         Ok(raws) => raws,
+        // Enumerating would do the work the caller just gave up on.
+        Err(_) if ctl.cancelled() => return Err(LoadError::Cancelled),
         Err(_) => {
             let mut raws = src.enumerate().map_err(LoadError::Scan)?;
             fill_meta(src, &mut raws);
@@ -940,7 +956,7 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     use super::*;
 
@@ -1075,6 +1091,9 @@ mod tests {
         max_size: Option<u64>,
         journal_fails: bool,
         scanned: AtomicBool,
+        /// The `$MFT` scan is cancelled while it runs.
+        cancel_in_scan: bool,
+        enumerate_called: AtomicBool,
         /// Popped in order; when empty, `endless` decides.
         reads: Mutex<VecDeque<ReadResult>>,
         /// Each extra read returns one record and moves 10 USNs on.
@@ -1096,6 +1115,8 @@ mod tests {
                 max_size: Some(32 << 20),
                 journal_fails: false,
                 scanned: AtomicBool::new(false),
+                cancel_in_scan: false,
+                enumerate_called: AtomicBool::new(false),
                 reads: Mutex::new(VecDeque::new()),
                 endless: false,
                 read_calls: AtomicUsize::new(0),
@@ -1124,14 +1145,19 @@ mod tests {
             self.info.clone()
         }
 
-        fn scan(&self) -> Result<Vec<RawEntry>, String> {
+        fn scan(&self, cancel: &AtomicBool) -> Result<Vec<RawEntry>, String> {
             assert!(!self.forbid_scan, "scan must not be called");
             self.scanned.store(true, Ordering::SeqCst);
+            if self.cancel_in_scan {
+                cancel.store(true, Ordering::SeqCst);
+                return Err("cancelled".to_string());
+            }
             self.mft.clone().ok_or_else(|| "bad $MFT".to_string())
         }
 
         fn enumerate(&self) -> Result<Vec<RawEntry>, String> {
             assert!(!self.forbid_scan, "enumerate must not be called");
+            self.enumerate_called.store(true, Ordering::SeqCst);
             self.scanned.store(true, Ordering::SeqCst);
             Ok(self.enumerated.clone())
         }
@@ -1187,6 +1213,23 @@ mod tests {
     }
 
     // ------------------------------------------------------------ fast path
+
+    #[test]
+    fn a_cancelled_scan_does_not_fall_back_to_enumeration() {
+        let t = Temp::new("cancel-scan");
+        let mut fake = Fake::new();
+        fake.cancel_in_scan = true;
+        let cancel = AtomicBool::new(false);
+        let ctl = Ctl {
+            cancel: &cancel,
+            save: true,
+            also_read: None,
+        };
+        let r = load_fast_ctl(&fake, fake.info(), &t.index(), true, ctl);
+        assert!(matches!(r, Err(LoadError::Cancelled)));
+        assert!(!fake.enumerate_called.load(Ordering::SeqCst));
+        assert!(!t.index().exists());
+    }
 
     #[test]
     fn catch_up_applies_changes() {

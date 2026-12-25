@@ -45,8 +45,9 @@
 //! cancelled the thread starts again, and once it is done the volume is
 //! removed from the service. The thread's rescans and walks, and a load of
 //! the same root, are cancelled too and waited for (until shortly before the
-//! answer is due). A rebuild from the `$MFT` cannot be interrupted: while one
-//! runs its handle stays open, and Windows may refuse the removal. The
+//! answer is due). A rebuild from the `$MFT` stops before its next block; if
+//! its scan failed and it is enumerating instead, that cannot be interrupted:
+//! its handle stays open, and Windows may refuse the removal. The
 //! manager looks for removal requests between the files of a periodic save
 //! and between volume removals, so a request waits for at most one save and
 //! one stop.
@@ -807,9 +808,9 @@ impl Manager {
                 // Close the handles before Windows goes on: the thread's
                 // own, the manager's copy of the journal, and those of the
                 // jobs reading the drive (rescans, walks, a load of its
-                // root). An `$MFT` scan cannot be interrupted: its handle
-                // stays open until the scan ends, which may make Windows
-                // refuse the removal.
+                // root). The USN enumeration that stands in for a failed
+                // `$MFT` scan cannot be interrupted: its handle stays open
+                // until it ends, which may make Windows refuse the removal.
                 let jobs = self.threads.get(&e.id).map(|t| Arc::clone(&t.jobs));
                 let key = self
                     .present()

@@ -131,7 +131,10 @@ pub struct LocalParts {
 pub struct BackendDeps {
     /// `cari_shell::is_admin_member` for real.
     pub is_admin_member: fn() -> bool,
-    /// `cari_shell::launch_indexer_elevated` for real.
+    /// Starts the elevated indexer: `cari_shell::autostart::launch_indexer`
+    /// for real, which runs the user's start-with-Windows task when it is
+    /// registered (no UAC) and asks UAC otherwise. Called off the window's
+    /// thread.
     pub launch_indexer_elevated: fn() -> io::Result<LaunchOutcome>,
     pub connect: ConnectFn,
     pub load_local: LoadLocalFn,
@@ -179,7 +182,7 @@ impl BackendDeps {
         });
         BackendDeps {
             is_admin_member: cari_shell::is_admin_member,
-            launch_indexer_elevated: cari_shell::launch_indexer_elevated,
+            launch_indexer_elevated: cari_shell::autostart::launch_indexer,
             connect: Arc::new(PipeClient::connect),
             load_local: Arc::new(load_local_real),
             pipe_name: indexer_pipe_name(&sid),

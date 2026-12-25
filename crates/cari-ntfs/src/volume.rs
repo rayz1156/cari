@@ -9,6 +9,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{NonNull, null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use cari_core::model::{FsKind, Meta, RawEntry, VolumeInfo};
@@ -48,7 +49,8 @@ type BlockFn<'a> = dyn FnMut(&Block, &mut [u8]) -> Result<(), ScanError> + 'a;
 
 /// Reads a pass of blocks of the given buffer size and parses each in
 /// order: [`NtfsVolume::read_pass`], or the sequential one in tests.
-type ReadPass = fn(&NtfsVolume, &[Block], usize, &mut BlockFn<'_>) -> Result<(), ScanError>;
+type ReadPass =
+    fn(&NtfsVolume, &[Block], usize, &AtomicBool, &mut BlockFn<'_>) -> Result<(), ScanError>;
 
 /// The reader thread ended without sending a block: it panicked.
 fn reader_gone() -> io::Error {
@@ -72,6 +74,9 @@ pub enum ScanError {
     Record(#[from] RecordError),
     #[error("{0}")]
     Layout(#[from] LayoutError),
+    /// Given up on request ([`NtfsVolume::scan_mft_cancellable`]).
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// A mounted volume, as listed by [`list_volumes`].
@@ -659,7 +664,18 @@ impl NtfsVolume {
         &self,
         progress: &dyn Fn(u64, u64),
     ) -> Result<(Vec<RawEntry>, ScanStats), ScanError> {
-        self.scan_with(progress, MAX_BLOCK, NtfsVolume::read_pass)
+        self.scan_mft_cancellable(progress, &AtomicBool::new(false))
+    }
+
+    /// [`NtfsVolume::scan_mft_with_stats`], failing with
+    /// [`ScanError::Cancelled`] once `cancel` is set. It is looked at before
+    /// each block is read, so at most the reads under way are finished.
+    pub fn scan_mft_cancellable(
+        &self,
+        progress: &dyn Fn(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<RawEntry>, ScanStats), ScanError> {
+        self.scan_with(progress, MAX_BLOCK, NtfsVolume::read_pass, cancel)
     }
 
     /// The scan, in blocks of at most `max_block` bytes read by `read`.
@@ -668,6 +684,7 @@ impl NtfsVolume {
         progress: &dyn Fn(u64, u64),
         max_block: u64,
         read: ReadPass,
+        cancel: &AtomicBool,
     ) -> Result<(Vec<RawEntry>, ScanStats), ScanError> {
         let header = self.read_mft_header()?;
         let rl = self.geo.record();
@@ -692,7 +709,7 @@ impl NtfsVolume {
             // The blocks of one pass are fixed: extents found while parsing
             // it only widen the mapping for the next pass.
             let blocks = plan_blocks(&segments, &self.geo, next, end, max_block)?;
-            read(self, &blocks, buf_len, &mut |block, bytes| {
+            read(self, &blocks, buf_len, cancel, &mut |block, bytes| {
                 let mut recs = parse_block(bytes, block.first_record, rl as usize, &mut stats);
                 for (vcn, runs) in take_mft_extents(&mut recs, header.seq) {
                     map.add(vcn, runs)?;
@@ -703,6 +720,10 @@ impl NtfsVolume {
             })?;
             next = end;
         }
+        // Cancelled during the last block: joining the records takes a while.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ScanError::Cancelled);
+        }
         // Records arrive in block order, so ascending record numbers.
         Ok((assemble(records), stats))
     }
@@ -711,11 +732,12 @@ impl NtfsVolume {
     /// order. A reader thread reads the next block into the second of two
     /// buffers (`buf_len` bytes each) while `parse` runs on this thread;
     /// they meet through a channel of capacity 1. Stops at the first error,
-    /// from either side.
+    /// from either side, or before the next block once `cancel` is set.
     fn read_pass(
         &self,
         blocks: &[Block],
         buf_len: usize,
+        cancel: &AtomicBool,
         parse: &mut BlockFn<'_>,
     ) -> Result<(), ScanError> {
         if blocks.is_empty() {
@@ -733,6 +755,9 @@ impl NtfsVolume {
                     // Either channel closing means this thread stopped
                     // consuming: stop reading.
                     let Ok(mut buf) = free_rx.recv() else { return };
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let read = self.fill_block(block, &mut buf).map(|()| buf);
                     let failed = read.is_err();
                     if full_tx.send(read).is_err() || failed {
@@ -745,7 +770,17 @@ impl NtfsVolume {
             // joins it.
             let mut consume = move || -> Result<(), ScanError> {
                 for block in blocks {
-                    let mut buf = full_rx.recv().map_err(|_| reader_gone())??;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ScanError::Cancelled);
+                    }
+                    // A reader that saw the cancel first sends nothing more.
+                    let mut buf = full_rx.recv().map_err(|_| {
+                        if cancel.load(Ordering::Relaxed) {
+                            ScanError::Cancelled
+                        } else {
+                            reader_gone().into()
+                        }
+                    })??;
                     parse(block, self.block_records(block, &mut buf)?)?;
                     // The reader may have finished: nothing more to fill.
                     let _ = free_tx.send(buf);
@@ -763,10 +798,14 @@ impl NtfsVolume {
         &self,
         blocks: &[Block],
         buf_len: usize,
+        cancel: &AtomicBool,
         parse: &mut BlockFn<'_>,
     ) -> Result<(), ScanError> {
         let mut buf = AlignedBuf::new(buf_len)?;
         for block in blocks {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ScanError::Cancelled);
+            }
             self.fill_block(block, &mut buf)?;
             parse(block, self.block_records(block, &mut buf)?)?;
         }
@@ -1170,6 +1209,7 @@ mod tests {
                     &|done, total| calls.borrow_mut().push((done, total)),
                     max_block,
                     read,
+                    &AtomicBool::new(false),
                 )
                 .unwrap();
             (entries, stats, calls.into_inner())
@@ -1208,7 +1248,12 @@ mod tests {
             ],
         );
         let err = vol
-            .scan_with(&|_, _| {}, 2 * RL as u64, NtfsVolume::read_pass)
+            .scan_with(
+                &|_, _| {},
+                2 * RL as u64,
+                NtfsVolume::read_pass,
+                &AtomicBool::new(false),
+            )
             .unwrap_err();
         match err {
             ScanError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
@@ -1221,11 +1266,12 @@ mod tests {
         vol: &NtfsVolume,
         blocks: &[Block],
         buf_len: usize,
+        cancel: &AtomicBool,
         parse: &mut BlockFn<'_>,
     ) -> Result<(), ScanError> {
         assert!(blocks.len() > 8, "{} blocks", blocks.len());
         let mut seen = 0;
-        let result = vol.read_pass(blocks, buf_len, &mut |block, bytes| {
+        let result = vol.read_pass(blocks, buf_len, cancel, &mut |block, bytes| {
             seen += 1;
             if seen == 4 {
                 return Err(LayoutError::Incomplete.into());
@@ -1243,7 +1289,8 @@ mod tests {
         // On another thread, so a hang fails the test instead of blocking it.
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let r = vol.scan_with(&|_, _| {}, 2 * RL as u64, failing_parse_pass);
+            let cancel = AtomicBool::new(false);
+            let r = vol.scan_with(&|_, _| {}, 2 * RL as u64, failing_parse_pass, &cancel);
             let _ = tx.send(r.map(|_| ()).map_err(|e| e.to_string()));
         });
         let r = rx
@@ -1251,6 +1298,36 @@ mod tests {
             .expect("the scan hung after a parse error");
         let err = r.unwrap_err();
         assert_eq!(err, ScanError::from(LayoutError::Incomplete).to_string());
+    }
+
+    #[test]
+    fn mft_scan_cancelled_before_a_block_is_read() {
+        let scratch = Scratch::new("pipeline-cancel");
+        let vol = many_records(&scratch);
+        // On another thread, so a reader left running fails the test
+        // instead of blocking it.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let blocks = std::cell::Cell::new(0);
+            let r = vol.scan_with(
+                &|done, _| {
+                    // The first call, `(0, total)`, comes before any block.
+                    if done > 0 {
+                        blocks.set(blocks.get() + 1);
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                },
+                3 * RL as u64,
+                NtfsVolume::read_pass,
+                &cancel,
+            );
+            let _ = tx.send((matches!(r, Err(ScanError::Cancelled)), blocks.get()));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the scan hung after a cancel");
+        assert_eq!(got, (true, 1), "(cancelled, blocks parsed)");
     }
 
     #[test]

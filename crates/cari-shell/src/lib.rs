@@ -10,6 +10,7 @@
 #![cfg(windows)]
 
 mod actions;
+pub mod autostart;
 mod drag;
 mod elevate;
 mod icons;
@@ -21,7 +22,10 @@ pub use actions::{
     open_folder_select, recycle,
 };
 pub use drag::{DropResult, drag_out};
-pub use elevate::{LaunchOutcome, Launched, is_admin_member, launch_indexer_elevated};
+pub use elevate::{
+    ElevatedRun, LaunchOutcome, Launched, is_admin_member, launch_indexer_elevated,
+    run_elevated_and_wait,
+};
 pub use icons::icon_rgba;
 pub use menu::show_context_menu;
 pub use tray::{
@@ -34,7 +38,7 @@ pub use menu::context_menu_item_count;
 
 use std::io;
 
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{POINT, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
@@ -55,6 +59,16 @@ impl Ole {
         // raw-pointer marker keeps Ole from moving to another thread).
         unsafe { OleInitialize(None) }?;
         Ok(Ole(std::marker::PhantomData))
+    }
+
+    /// Like [`Ole::init`], but a thread already in the multithreaded
+    /// apartment (`RPC_E_CHANGED_MODE`) is left as it is: `None`.
+    pub(crate) fn init_lenient() -> io::Result<Option<Ole>> {
+        match Ole::init() {
+            Ok(ole) => Ok(Some(ole)),
+            Err(e) if e.raw_os_error() == Some(RPC_E_CHANGED_MODE.0) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 

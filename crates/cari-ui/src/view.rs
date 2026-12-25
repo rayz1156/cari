@@ -151,6 +151,9 @@ pub struct View {
     mode: Option<Mode>,
     /// A one-line message under the banner (a failed action or launch).
     notice: Option<String>,
+    /// "Updated to {version}", at the end of the status line until the
+    /// window is next hidden.
+    update_notice: Option<String>,
     /// The banner's button launched the indexer; waiting for it.
     launching: bool,
     /// The results list has the keyboard (a row was clicked since the
@@ -181,6 +184,7 @@ impl View {
             state: UiState::new(lang),
             mode: None,
             notice: None,
+            update_notice: None,
             launching: false,
             list_active: false,
             show_created: false,
@@ -226,6 +230,31 @@ impl View {
 
     pub fn set_notice(&mut self, text: String) {
         self.notice = Some(text);
+    }
+
+    /// Shows `text` (the update notice) in the status line.
+    pub fn set_update_notice(&mut self, text: String) {
+        self.update_notice = Some(text);
+    }
+
+    /// The window was hidden: the update notice has been seen.
+    pub fn clear_update_notice(&mut self) {
+        self.update_notice = None;
+    }
+
+    /// The status line as drawn.
+    pub fn status_text(&self) -> String {
+        let lang = self.state.lang;
+        let status = if self.mode.is_none() && self.state.status_line.is_empty() {
+            t(lang, Msg::UiLoading)
+        } else {
+            self.state.status_line.as_str()
+        };
+        match &self.update_notice {
+            Some(n) if status.is_empty() => n.clone(),
+            Some(n) => format!("{status} · {n}"),
+            None => status.to_string(),
+        }
     }
 
     /// The query box gets focus on the next frame (the window was shown).
@@ -427,12 +456,7 @@ impl View {
         });
 
         egui::Panel::bottom("cari-status").show(ui, |ui| {
-            let status = if self.mode.is_none() && self.state.status_line.is_empty() {
-                t(lang, Msg::UiLoading)
-            } else {
-                self.state.status_line.as_str()
-            };
-            ui.label(status);
+            ui.label(self.status_text());
         });
 
         egui::CentralPanel::default().show(ui, |ui| self.table(ui, &mut out));
@@ -1269,6 +1293,19 @@ mod window_tests {
             restart: true,
         });
         assert!(!view.launching());
+    }
+
+    #[test]
+    fn the_update_notice_ends_the_status_line_until_hidden() {
+        let mut view = View::new(Lang::En);
+        assert_eq!(view.status_text(), t(Lang::En, Msg::UiLoading));
+        view.set_update_notice("Updated to 1.2.0".into());
+        assert_eq!(
+            view.status_text(),
+            format!("{} · Updated to 1.2.0", t(Lang::En, Msg::UiLoading))
+        );
+        view.clear_update_notice();
+        assert_eq!(view.status_text(), t(Lang::En, Msg::UiLoading));
     }
 
     #[test]

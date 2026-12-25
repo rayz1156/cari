@@ -17,13 +17,30 @@ pub const PORTABLE_MARKER: &str = "cari.portable";
 /// 2. the exe's own folder, when `cari.portable` exists beside it;
 /// 3. `%LOCALAPPDATA%\Cari\`.
 pub fn data_dir() -> io::Result<PathBuf> {
-    let dir = resolve_data_dir(
+    let dir = data_dir_path()?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// The folder [`data_dir`] gives, without creating it: for code that only
+/// looks (`cari buang` must not leave a folder behind).
+pub fn data_dir_path() -> io::Result<PathBuf> {
+    resolve_data_dir(
         std::env::var_os(DATA_DIR_ENV),
         std::env::current_exe().ok(),
         std::env::var_os("LOCALAPPDATA"),
-    )?;
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    )
+}
+
+/// The data folder of the installed copy, which is never portable:
+/// `CARI_DATA_DIR` when set (test-only, see [`DATA_DIR_ENV`]), else
+/// `%LOCALAPPDATA%\Cari\`. Not created.
+pub fn installed_data_dir() -> io::Result<PathBuf> {
+    resolve_data_dir(
+        std::env::var_os(DATA_DIR_ENV),
+        None,
+        std::env::var_os("LOCALAPPDATA"),
+    )
 }
 
 /// [`data_dir`]'s choice, from its inputs, without touching the disk except
@@ -139,6 +156,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_installed_copy_is_never_portable() {
+        let t = Temp::new("installed");
+        std::fs::write(t.0.join(PORTABLE_MARKER), b"").unwrap();
+        let local = Some(OsString::from(r"C:\L"));
+        // An exe beside the marker is portable...
+        let portable = resolve_data_dir(None, Some(t.0.join("cari.exe")), local.clone());
+        assert_eq!(portable.unwrap(), t.0);
+        // ...but installed_data_dir passes no exe.
+        let installed = resolve_data_dir(None, None, local).unwrap();
+        assert_eq!(installed, Path::new(r"C:\L\Cari"));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use lz4_flex::frame::{FrameDecoder, FrameEncoder, FrameInfo};
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,68 @@ fn tmp_path(path: &Path) -> PathBuf {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     path.with_extension(format!("{}-{n}.tmp", std::process::id()))
+}
+
+/// Age at which a temporary file is stale even though a process has its id:
+/// no save takes this long, so the id has been reused.
+pub const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
+
+/// The process id in a name [`tmp_path`] gives an index file's temporary
+/// file, `index-XXXXXXXX.<pid>-<n>.tmp`; `None` for any other name.
+fn tmp_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("index-")?.strip_suffix(".tmp")?;
+    let (serial, writer) = rest.split_once('.')?;
+    let (pid, n) = writer.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let serial_ok = serial.len() == 8 && serial.bytes().all(|b| b.is_ascii_hexdigit());
+    (serial_ok && digits(pid) && digits(n))
+        .then(|| pid.parse().ok())
+        .flatten()
+}
+
+/// A plain file: not a folder, a link or any other reparse point.
+fn is_plain_file(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+/// Removes the temporary files that interrupted saves of other processes
+/// left in `dir`: those whose process is gone (`is_alive` says so), and
+/// those older than [`STALE_TMP_AGE`] at `now`. This process's own files are
+/// never touched, nor is anything but a plain file. Returns how many were
+/// removed; a file that cannot be read or removed is left for next time.
+pub fn remove_stale_tmp(dir: &Path, is_alive: &dyn Fn(u32) -> bool, now: SystemTime) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let own = std::process::id();
+    entries
+        .flatten()
+        .filter(|e| {
+            let Some(pid) = e.file_name().to_str().and_then(tmp_pid) else {
+                return false;
+            };
+            // Of the entry itself: a link is not followed.
+            let Ok(meta) = e.metadata() else {
+                return false;
+            };
+            let old = || {
+                meta.modified()
+                    .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > STALE_TMP_AGE))
+            };
+            pid != own
+                && is_plain_file(&meta)
+                && (!is_alive(pid) || old())
+                && fs::remove_file(e.path()).is_ok()
+        })
+        .count()
 }
 
 /// Creates `path` as a new file. A file, link or junction left at `path` is
@@ -384,6 +447,62 @@ mod tests {
         save(&sample(), &path).unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
         assert!(load(&path).is_ok());
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        let f = File::options().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    #[test]
+    fn stale_tmp_of_a_dead_process_is_removed() {
+        let dir = Temp::new("stale");
+        let own = std::process::id();
+        let live = own.wrapping_add(4);
+        let file = |name: String| {
+            let p = dir.0.join(name);
+            fs::write(&p, b"x").unwrap();
+            p
+        };
+        let dead = file("index-0000ABCD.4000000-1.tmp".into());
+        let mine = file(format!("index-0000ABCD.{own}-1.tmp"));
+        let fresh = file(format!("index-0000ABCD.{live}-1.tmp"));
+        let old = file(format!("index-0000ABCD.{live}-2.tmp"));
+        let bin = file("index-0000ABCD.bin".into());
+        set_age(&old, Duration::from_secs(2 * 3600));
+        // Age alone never removes this process's own file.
+        set_age(&mine, Duration::from_secs(2 * 3600));
+        let n = remove_stale_tmp(&dir.0, &|p| p == live, SystemTime::now());
+        assert_eq!(n, 2);
+        assert!(!dead.exists() && !old.exists());
+        assert!(mine.exists() && fresh.exists() && bin.exists());
+    }
+
+    #[test]
+    fn stale_tmp_ignores_other_names() {
+        let dir = Temp::new("stale-names");
+        let names = [
+            "notes.tmp",
+            "index-zz.tmp",
+            "index-0000ABCD.tmp",
+            "index-0000ABCD.4000000.tmp",
+            "index-0000ABCD.4000000-x.tmp",
+            "index-0000ABCD.+4000000-1.tmp",
+            "index-0000ABC.4000000-1.tmp",
+            "index-0000ABCG.4000000-1.tmp",
+            "index-0000ABCD.4000000-1.bak",
+        ];
+        for name in names {
+            fs::write(dir.0.join(name), b"x").unwrap();
+        }
+        // A folder is left alone, however it is named.
+        fs::create_dir(dir.0.join("index-0000ABCD.4000000-9.tmp")).unwrap();
+        assert_eq!(remove_stale_tmp(&dir.0, &|_| false, SystemTime::now()), 0);
+        for name in names {
+            assert!(dir.0.join(name).exists(), "{name}");
+        }
+        let missing = dir.0.join("tiada");
+        assert_eq!(remove_stale_tmp(&missing, &|_| false, SystemTime::now()), 0);
     }
 
     #[test]

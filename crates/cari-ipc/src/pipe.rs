@@ -61,8 +61,8 @@ const CLIENT_ACCESS: u32 = 0x0010_0183;
 /// [`CLIENT_ACCESS`] plus READ_CONTROL: what the elevated server's DACL
 /// grants the user.
 const USER_GRANT: u32 = CLIENT_ACCESS | 0x0002_0000;
-/// Where the installer puts Cari.
-const INSTALLED_EXE: &str = r"C:\Program Files\Cari\cari.exe";
+/// Where the installed copy is when Program Files cannot be looked up.
+const INSTALLED_EXE_FALLBACK: &str = r"C:\Program Files\Cari\cari.exe";
 
 /// The pipe of the indexer serving user `sid`: `\\.\pipe\cari-<sid>`.
 pub fn pipe_name(sid: &str) -> String {
@@ -341,10 +341,15 @@ pub struct PipeClient;
 
 impl PipeClient {
     /// Connects within `timeout`, then checks that the server process's exe
-    /// is this executable or `C:\Program Files\Cari\cari.exe`; anything else
-    /// gives `PermissionDenied` ("not the Cari indexer").
+    /// is this executable or the installed copy
+    /// (`cari_win::install::installed_exe`, `C:\Program Files\Cari\cari.exe`
+    /// if that fails), or one of them renamed aside by a self-update while
+    /// running; anything else gives `PermissionDenied` ("not the Cari
+    /// indexer").
     pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeConn> {
-        let mut allowed = vec![PathBuf::from(INSTALLED_EXE)];
+        let installed = cari_win::install::installed_exe()
+            .unwrap_or_else(|_| PathBuf::from(INSTALLED_EXE_FALLBACK));
+        let mut allowed = vec![installed];
         if let Ok(exe) = std::env::current_exe() {
             allowed.push(exe);
         }
@@ -353,7 +358,9 @@ impl PipeClient {
 
     /// Like [`PipeClient::connect`] with an explicit list of acceptable
     /// server executables. Paths are compared canonicalised, without a
-    /// `\\?\` prefix and ignoring case.
+    /// `\\?\` prefix and ignoring case. An exe that a self-update renamed
+    /// while it ran (`<stem>.old.exe`, `<stem>.old-<digits>.exe`, in the same
+    /// folder as an allowed exe) is accepted too.
     pub fn connect_expecting(
         name: &str,
         timeout: Duration,
@@ -366,8 +373,7 @@ impl PipeClient {
                 format!("not the Cari indexer: cannot identify the server ({e})"),
             )
         })?;
-        let server_key = path_key(&server);
-        if allowed.iter().any(|a| path_key(a) == server_key) {
+        if server_allowed(&server, allowed) {
             Ok(conn)
         } else {
             Err(io::Error::new(
@@ -445,6 +451,21 @@ fn server_exe(conn: &PipeConn) -> io::Result<PathBuf> {
         return Err(io::Error::last_os_error());
     }
     cari_win::process_image_path(pid)
+}
+
+/// Whether `server` is one of `allowed`, or one of them renamed aside by
+/// `cari_update::swap::install` (same folder, an exact old name).
+fn server_allowed(server: &Path, allowed: &[PathBuf]) -> bool {
+    let server_key = path_key(server);
+    let server_dir = server.parent().map(path_key);
+    allowed.iter().any(|a| {
+        path_key(a) == server_key
+            || (server
+                .file_name()
+                .is_some_and(|n| cari_update::swap::is_old_name(a, n))
+                && server_dir.is_some()
+                && a.parent().map(path_key) == server_dir)
+    })
 }
 
 /// `path` canonicalised when it exists, without a verbatim prefix,
@@ -895,6 +916,36 @@ mod tests {
         assert!(!is_sid("s-1-5-18"));
         assert!(!is_sid("S-1-5-18)(A;;GA;;;WD"));
         assert!(!is_sid(""));
+    }
+
+    #[test]
+    fn old_names_of_an_allowed_exe_are_accepted() {
+        let allowed = [
+            PathBuf::from(r"C:\Nowhere\Cari\cari.exe"),
+            PathBuf::from(r"D:\Portable\cari.exe"),
+        ];
+        for ok in [
+            r"C:\Nowhere\Cari\cari.exe",
+            r"c:\nowhere\cari\CARI.EXE",
+            r"C:\Nowhere\Cari\cari.old.exe",
+            r"C:\Nowhere\Cari\cari.old-1767000000.exe",
+            r"\\?\D:\Portable\cari.OLD.exe",
+        ] {
+            assert!(server_allowed(Path::new(ok), &allowed), "{ok}");
+        }
+        for refused in [
+            // Another folder, even with an old name.
+            r"C:\Users\A\Downloads\cari.old.exe",
+            r"C:\Nowhere\cari.old.exe",
+            // Not exactly an old name.
+            r"C:\Nowhere\Cari\cari.older.exe",
+            r"C:\Nowhere\Cari\cari.old-.exe",
+            r"C:\Nowhere\Cari\cari.old-12a.exe",
+            r"C:\Nowhere\Cari\cari.new.exe",
+            r"C:\Nowhere\Cari\evil.exe",
+        ] {
+            assert!(!server_allowed(Path::new(refused), &allowed), "{refused}");
+        }
     }
 
     #[test]

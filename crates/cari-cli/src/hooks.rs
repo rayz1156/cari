@@ -1,4 +1,5 @@
-//! The test hooks (`CARI_PIPE`, `CARI_DATA_DIR`, `CARI_ROOTS`) and the
+//! The test hooks (`CARI_PIPE`, `CARI_DATA_DIR`, `CARI_ROOTS`,
+//! `CARI_RUN_VALUE`, `CARI_TASK_FOLDER`) and the
 //! elevated process's own folder, shared by the indexer and the command
 //! line.
 //!
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use cari_engine::load::ROOTS_ENV;
 use cari_engine::paths::{DATA_DIR_ENV, indexer_dir};
 use cari_ipc::pipe::PIPE_ENV;
+use cari_shell::autostart::{RUN_VALUE_ENV, TASK_FOLDER_ENV};
 use cari_win::secure_dir::{ProtectedDir, open_protected_dir};
 
 /// Whether the test hooks may be used: not by an elevated release build.
@@ -31,7 +33,13 @@ pub unsafe fn drop_test_hooks(elevated: bool) -> Vec<&'static str> {
     if test_hooks_allowed(elevated, cfg!(debug_assertions)) {
         return ignored;
     }
-    for name in [PIPE_ENV, DATA_DIR_ENV, ROOTS_ENV] {
+    for name in [
+        PIPE_ENV,
+        DATA_DIR_ENV,
+        ROOTS_ENV,
+        RUN_VALUE_ENV,
+        TASK_FOLDER_ENV,
+    ] {
         if std::env::var_os(name).is_some() {
             // SAFETY: the caller guarantees no other thread runs.
             unsafe { std::env::remove_var(name) };

@@ -117,6 +117,12 @@ pub fn msg(lang: Lang, m: Msg, args: &[(&str, &str)]) -> String {
     out
 }
 
+/// [`msg`] in English and Malay, as `"EN / MS"`: for text an elevated role
+/// writes, where the user's language is not known.
+pub fn both(m: Msg, args: &[(&str, &str)]) -> String {
+    format!("{} / {}", msg(Lang::En, m, args), msg(Lang::Ms, m, args))
+}
+
 /// A FILETIME as RFC 3339 UTC to the second, e.g. `2026-12-24T08:30:00Z`.
 /// `None` for zero or less (the time is unknown) and past the year 9999,
 /// which RFC 3339 cannot write.

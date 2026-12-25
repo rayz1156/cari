@@ -225,7 +225,9 @@ dependencies = [
  "cari-core",
  "cari-engine",
  "cari-ipc",
+ "cari-shell",
  "cari-ui",
+ "cari-update",
  "cari-win",
  "chrono",
  "clap",
@@ -283,6 +285,7 @@ name = "cari-ipc"
 version = "0.1.0"
 dependencies = [
  "cari-core",
+ "cari-update",
  "cari-win",
  "postcard",
  "serde",
@@ -305,6 +308,7 @@ name = "cari-shell"
 version = "0.1.0"
 dependencies = [
  "cari-core",
+ "cari-win",
  "windows",
  "windows-core",
 ]
@@ -317,6 +321,7 @@ dependencies = [
  "cari-engine",
  "cari-ipc",
  "cari-shell",
+ "cari-update",
  "cari-win",
  "chrono",
  "eframe",
@@ -324,6 +329,18 @@ dependencies = [
  "harfrust",
  "raw-window-handle",
  "skrifa",
+]
+
+[[package]]
+name = "cari-update"
+version = "0.1.0"
+dependencies = [
+ "minisign-verify",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "toml",
+ "windows",
 ]
 
 [[package]]
@@ -1348,6 +1365,12 @@ checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "minisign-verify"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22f9645cb765ea72b8111f36c522475d2daa0d22c957a9826437e97534bc4e9e"
 
 [[package]]
 name = "miniz_oxide"

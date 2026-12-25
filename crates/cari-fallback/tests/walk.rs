@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use cari_core::VolumeIndex;
 use cari_core::model::{FsKind, RawEntry, VolumeInfo};
-use cari_fallback::walk;
+use cari_fallback::{WALK_CANCEL_EVERY, walk, walk_with_progress};
 
 /// A unique directory under the temp folder, removed on drop.
 struct Temp(PathBuf);
@@ -323,4 +323,24 @@ fn long_path_expands_short_names_and_misses_are_none() {
         // 8.3 names are off on this volume.
         _ => {}
     }
+}
+
+#[test]
+fn a_listing_stops_soon_after_cancel() {
+    use std::sync::atomic::AtomicBool;
+    let t = Temp::new();
+    for i in 0..10_000 {
+        t.file(&format!("f{i}"), "");
+    }
+    let cancel = AtomicBool::new(false);
+    let entries = walk_with_progress(&t.0, &[], &cancel, &|_| {
+        cancel.store(true, Ordering::Relaxed);
+    });
+    assert!(cancel.load(Ordering::Relaxed), "progress was never called");
+    assert!(entries.len() > 1, "{}", entries.len());
+    assert!(
+        entries.len() < 2 * WALK_CANCEL_EVERY + 1,
+        "{}",
+        entries.len()
+    );
 }

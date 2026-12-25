@@ -146,6 +146,30 @@ impl ProtectedDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Deletes the folder and everything in it. What is inside goes by path
+    /// while the folder is held, so the paths keep naming its own files;
+    /// links and junctions are removed themselves, never followed. The
+    /// folder then goes through a handle of its own, opened with `DELETE`
+    /// on the folder itself (not a reparse point) and checked again, marked
+    /// with `FileDispositionInfoEx` (POSIX semantics: the name goes at
+    /// once). The parent stays held throughout.
+    pub fn remove_all(self) -> io::Result<()> {
+        let ProtectedDir {
+            path,
+            _parent: parent,
+            _handle: handle,
+        } = self;
+        clear(&path)?;
+        // Opening it with DELETE needs the hold let go: it does not share
+        // DELETE.
+        drop(handle);
+        let doomed = checked(&path, sys::open_for_delete(&path)?)?;
+        sys::delete_now(&doomed)?;
+        drop(doomed);
+        drop(parent);
+        Ok(())
+    }
 }
 
 /// Creates (if needed) and opens the protected folder at `path` for the
@@ -277,6 +301,13 @@ fn checked(
     Ok(handle)
 }
 
+/// The owner and DACL (SDDL) of the folder `path`, which must be a plain
+/// folder (no reparse point) that reaches its own path.
+#[cfg(windows)]
+pub(crate) fn checked_owner_and_dacl(path: &Path) -> io::Result<String> {
+    sys::owner_and_dacl(&open_checked(path)?)
+}
+
 /// Removes everything inside `dir`. Links and junctions are removed
 /// themselves, never followed.
 #[cfg(windows)]
@@ -346,11 +377,13 @@ mod sys {
         SECURITY_ATTRIBUTES,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW, OPEN_EXISTING,
-        READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle,
+        GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+        SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
@@ -578,6 +611,29 @@ mod sys {
         Ok(())
     }
 
+    /// Deletes the object open in `handle` (with DELETE): its name goes at
+    /// once (POSIX semantics), or, where Windows does not support that,
+    /// when the last handle closes.
+    pub(super) fn delete_now(handle: &OwnedHandle) -> io::Result<()> {
+        let info = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        };
+        // SAFETY: the handle is open with DELETE; `info` is the struct the
+        // class expects, with its size.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.as_raw_handle() as HANDLE,
+                FileDispositionInfoEx,
+                (&info as *const FILE_DISPOSITION_INFO_EX).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        };
+        if ok == 0 {
+            return delete_on_close(handle);
+        }
+        Ok(())
+    }
+
     static HANDLER: OnceLock<fn(u32)> = OnceLock::new();
 
     unsafe extern "system" fn on_ctrl(kind: u32) -> BOOL {
@@ -766,6 +822,59 @@ mod tests {
         let two = path_identity(&a).unwrap();
         assert_eq!(two.links, 2);
         assert_eq!((one.volume, one.index), (two.volume, two.index));
+    }
+
+    /// A held folder as [`open_protected_dir`] holds it, without its
+    /// descriptor (which needs an elevated token).
+    #[cfg(windows)]
+    fn held(path: &Path) -> ProtectedDir {
+        let parent = hold_creating(path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(path).unwrap();
+        ProtectedDir {
+            path: path.to_path_buf(),
+            _parent: parent,
+            _handle: open_checked(path).unwrap(),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_all_deletes_the_folder_but_never_through_a_junction() {
+        let dir = Temp::new("remove");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"x").unwrap();
+        let path = dir.0.join("indexer");
+        let p = held(&path);
+        std::fs::write(path.join("index-0000ABCD.bin"), b"x").unwrap();
+        std::fs::create_dir(path.join("sub")).unwrap();
+        std::fs::write(path.join("sub").join("f"), b"x").unwrap();
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(path.join("link"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        p.remove_all().unwrap();
+        assert!(!path.exists());
+        // What the junction pointed at is untouched.
+        assert!(outside.join("keep.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs an elevated terminal"]
+    fn remove_all_deletes_a_protected_dir() {
+        let dir = Temp::new("remove-elevated");
+        let sid = crate::current_user_sid().unwrap();
+        let path = dir.0.join("indexer");
+        let p = open_protected_dir(&path, &sid).unwrap();
+        std::fs::write(path.join("index-0000ABCD.bin"), b"x").unwrap();
+        std::fs::write(path.join("cari-indexer.log"), b"x").unwrap();
+        p.remove_all().unwrap();
+        assert!(!path.exists());
+        assert!(dir.0.exists());
     }
 
     #[cfg(windows)]

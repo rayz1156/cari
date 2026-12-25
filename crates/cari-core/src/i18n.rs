@@ -198,6 +198,74 @@ pub enum Msg {
     TraySettings,
     /// The tray menu's item that ends Cari (window, tray and indexer).
     TrayExit,
+    /// `cari buang` without administrator rights removed only the Run
+    /// entry; the task or the protected folder remains.
+    UninstallNeedsAdmin,
+    /// `cari buang` removed everything it may; `{dir}` is the data folder
+    /// the user may delete.
+    UninstallDone,
+    /// The install folder `{dir}` exists with permissions that let others
+    /// change it.
+    AutostartUnsafeDir,
+    /// An elevated role (`--autostart-on`, ...) was started without
+    /// administrator rights.
+    AutostartNotElevated,
+    /// `cari buang` removed what it may, but the install folder goes only
+    /// at the next restart; `{dir}` is the data folder the user may delete.
+    UninstallDoneAtReboot,
+    /// Unelevated `cari buang` could not tell whether the logon task
+    /// remains; `{detail}` is the OS error.
+    UninstallTaskUnknown,
+    /// The exe could not be put at `{path}`; `{detail}` is the OS error.
+    AutostartInstallFailed,
+    /// The source exe `{path}` is a link or not a file.
+    AutostartSourceNotFile,
+    /// The source exe `{path}` is larger than `{max}` bytes.
+    AutostartSourceTooLarge,
+    /// The file at `{path}` is not the exe this process runs from (the one
+    /// approved in UAC).
+    AutostartSourceNotImage,
+    /// The install exe path `{path}` has no folder.
+    AutostartNoFolder,
+    /// The user of this process's token is unknown; `{detail}`.
+    AutostartNoUser,
+    /// The installed indexer's update record at `{path}` could not be
+    /// removed; `{detail}`.
+    AutostartStateNotReset,
+    /// The indexer pipe belongs to another program; `{detail}`.
+    StopNotCari,
+    /// An indexer of another version would not stop.
+    StopOtherVersion,
+    /// The indexer refused to stop; `{detail}` is its reason.
+    StopRefused,
+    /// The indexer did not answer; `{detail}`.
+    StopNoAnswer,
+    /// The indexer pipe could not be checked; `{detail}`.
+    StopPipe,
+    /// The status line after an update was put on disk: `{version}`.
+    UiUpdated,
+    /// Why the start-with-Windows checkbox cannot be changed.
+    UiAutostartNeedsAdmin,
+    /// The settings view's uninstall button.
+    UiUninstall,
+    /// The uninstall button once clicked: a second click removes Cari.
+    UiUninstallConfirm,
+    /// Start with Windows was turned on.
+    UiAutostartOn,
+    /// Start with Windows was turned off.
+    UiAutostartOff,
+    /// Start with Windows could not be changed; `{detail}` is why.
+    UiAutostartFailed,
+    /// Cari could not be removed; `{detail}` is why.
+    UiUninstallFailed,
+    /// Cari was removed; `{dir}` is the data folder the user may delete.
+    UiUninstalled,
+    /// The button that opens the data folder after an uninstall.
+    UiOpenFolder,
+    /// An elevated helper exited with `{code}` and logged no reason.
+    UiHelperExitCode,
+    /// An elevated helper did not finish in `{secs}` seconds.
+    UiHelperTimedOut,
 }
 
 /// Look up the text template for `m` in `lang`.
@@ -521,6 +589,123 @@ pub fn t(lang: Lang, m: Msg) -> &'static str {
         (Lang::En, Msg::TraySettings) => "Settings",
         (Lang::Ms, Msg::TrayExit) => "Keluar",
         (Lang::En, Msg::TrayExit) => "Exit",
+        (Lang::Ms, Msg::UninstallNeedsAdmin) => {
+            "Entri mula bersama Windows telah dibuang, tetapi Cari menambahnya semula apabila \
+             dimulakan lagi selagi tugasnya ada. Jalankan `cari buang` dari terminal pentadbir \
+             untuk membuang tugas, salinan dalam Program Files dan folder indeks yang dilindungi."
+        }
+        (Lang::En, Msg::UninstallNeedsAdmin) => {
+            "The start-with-Windows entry was removed, but Cari adds it again at its next start \
+             while its task remains. Run `cari buang` from an administrator terminal to remove \
+             the task, the Program Files copy and the protected index folder."
+        }
+        (Lang::Ms, Msg::UninstallDone) => {
+            "Cari telah dibuang daripada komputer ini. Tetapan dan fail indeks anda kekal dalam \
+             {dir}; padam folder itu jika tidak diperlukan lagi."
+        }
+        (Lang::En, Msg::UninstallDone) => {
+            "Cari was removed from this computer. Your settings and index files stay in {dir}; \
+             delete that folder if you no longer need them."
+        }
+        (Lang::Ms, Msg::AutostartUnsafeDir) => {
+            "Folder {dir} mempunyai kebenaran yang tidak selamat; padamkannya sebagai pentadbir \
+             dan cuba lagi."
+        }
+        (Lang::En, Msg::AutostartUnsafeDir) => {
+            "The folder {dir} has unsafe permissions; delete it as administrator and try again."
+        }
+        (Lang::Ms, Msg::AutostartNotElevated) => "Hak pentadbir diperlukan untuk ini.",
+        (Lang::En, Msg::AutostartNotElevated) => "Administrator rights are needed for this.",
+        (Lang::Ms, Msg::UninstallDoneAtReboot) => {
+            "Cari telah dibuang; salinan dalam Program Files hilang selepas komputer dimulakan \
+             semula. Tetapan dan fail indeks anda kekal dalam {dir}; padam folder itu jika \
+             tidak diperlukan lagi."
+        }
+        (Lang::En, Msg::UninstallDoneAtReboot) => {
+            "Cari was removed; the Program Files copy goes when the computer restarts. Your \
+             settings and index files stay in {dir}; delete that folder if you no longer need \
+             them."
+        }
+        (Lang::Ms, Msg::UninstallTaskUnknown) => {
+            "Tidak dapat dipastikan sama ada tugas log masuk Cari masih ada ({detail})."
+        }
+        (Lang::En, Msg::UninstallTaskUnknown) => {
+            "Cannot tell whether Cari's logon task remains ({detail})."
+        }
+        (Lang::Ms, Msg::AutostartInstallFailed) => "Tidak dapat memasang {path}: {detail}",
+        (Lang::En, Msg::AutostartInstallFailed) => "Cannot install {path}: {detail}",
+        (Lang::Ms, Msg::AutostartSourceNotFile) => "{path} bukan fail biasa; ia tidak digunakan.",
+        (Lang::En, Msg::AutostartSourceNotFile) => "{path} is not a plain file; refusing it.",
+        (Lang::Ms, Msg::AutostartSourceTooLarge) => "{path} lebih besar daripada {max} bait.",
+        (Lang::En, Msg::AutostartSourceTooLarge) => "{path} is larger than {max} bytes.",
+        (Lang::Ms, Msg::AutostartSourceNotImage) => {
+            "{path} bukan program yang sedang berjalan (yang diluluskan dalam UAC); ia tidak \
+             disalin."
+        }
+        (Lang::En, Msg::AutostartSourceNotImage) => {
+            "{path} is not the program that runs (the one approved in UAC); refusing to copy it."
+        }
+        (Lang::Ms, Msg::AutostartNoFolder) => "{path} tiada folder.",
+        (Lang::En, Msg::AutostartNoFolder) => "{path} has no folder.",
+        (Lang::Ms, Msg::AutostartNoUser) => "Pengguna semasa tidak diketahui: {detail}",
+        (Lang::En, Msg::AutostartNoUser) => "The current user is unknown: {detail}",
+        (Lang::Ms, Msg::AutostartStateNotReset) => {
+            "Rekod kemas kini {path} tidak dapat dibuang: {detail}"
+        }
+        (Lang::En, Msg::AutostartStateNotReset) => {
+            "The update record {path} could not be removed: {detail}"
+        }
+        (Lang::Ms, Msg::StopNotCari) => "Paip pengindeks dipegang oleh program lain: {detail}",
+        (Lang::En, Msg::StopNotCari) => "The indexer pipe is held by another program: {detail}",
+        (Lang::Ms, Msg::StopOtherVersion) => "Pengindeks versi lain tidak mahu berhenti",
+        (Lang::En, Msg::StopOtherVersion) => "An indexer of another version would not stop",
+        (Lang::Ms, Msg::StopRefused) => "Pengindeks enggan berhenti: {detail}",
+        (Lang::En, Msg::StopRefused) => "The indexer refused to stop: {detail}",
+        (Lang::Ms, Msg::StopNoAnswer) => "Pengindeks tidak menjawab: {detail}",
+        (Lang::En, Msg::StopNoAnswer) => "The indexer did not answer: {detail}",
+        (Lang::Ms, Msg::StopPipe) => "Paip pengindeks tidak dapat disemak: {detail}",
+        (Lang::En, Msg::StopPipe) => "The indexer pipe could not be checked: {detail}",
+        // Spec §4 and §7.8: one line, no restart prompt (F22).
+        (Lang::Ms, Msg::UiUpdated) => "Dikemas kini ke {version}",
+        (Lang::En, Msg::UiUpdated) => "Updated to {version}",
+        (Lang::Ms, Msg::UiAutostartNeedsAdmin) => {
+            "Hanya ahli kumpulan Administrators boleh mengubah pilihan ini"
+        }
+        (Lang::En, Msg::UiAutostartNeedsAdmin) => {
+            "Only members of the Administrators group can change this"
+        }
+        (Lang::Ms, Msg::UiUninstall) => "Buang Cari dari komputer ini",
+        (Lang::En, Msg::UiUninstall) => "Remove Cari from this computer",
+        (Lang::Ms, Msg::UiUninstallConfirm) => "Klik sekali lagi untuk membuang Cari",
+        (Lang::En, Msg::UiUninstallConfirm) => "Click again to remove Cari",
+        (Lang::Ms, Msg::UiAutostartOn) => "Cari kini bermula bersama Windows",
+        (Lang::En, Msg::UiAutostartOn) => "Cari now starts with Windows",
+        (Lang::Ms, Msg::UiAutostartOff) => "Cari tidak lagi bermula bersama Windows",
+        (Lang::En, Msg::UiAutostartOff) => "Cari no longer starts with Windows",
+        (Lang::Ms, Msg::UiAutostartFailed) => {
+            "Pilihan mula bersama Windows tidak dapat diubah: {detail}"
+        }
+        (Lang::En, Msg::UiAutostartFailed) => "Start with Windows could not be changed: {detail}",
+        (Lang::Ms, Msg::UiUninstallFailed) => "Cari tidak dapat dibuang: {detail}",
+        (Lang::En, Msg::UiUninstallFailed) => "Cari could not be removed: {detail}",
+        (Lang::Ms, Msg::UiUninstalled) => {
+            "Cari telah dibuang daripada komputer ini. Tetapan dan fail indeks anda kekal dalam \
+             {dir}; padam folder itu jika tidak diperlukan lagi."
+        }
+        (Lang::En, Msg::UiUninstalled) => {
+            "Cari was removed from this computer. Your settings and index files stay in {dir}; \
+             delete that folder if you no longer need them."
+        }
+        (Lang::Ms, Msg::UiOpenFolder) => "Buka folder",
+        (Lang::En, Msg::UiOpenFolder) => "Open folder",
+        (Lang::Ms, Msg::UiHelperExitCode) => {
+            "kod keluar {code}; lihat cari-indexer-user.log dalam folder data Cari"
+        }
+        (Lang::En, Msg::UiHelperExitCode) => {
+            "exit code {code}; see cari-indexer-user.log in Cari's data folder"
+        }
+        (Lang::Ms, Msg::UiHelperTimedOut) => "tiada jawapan dalam {secs} saat",
+        (Lang::En, Msg::UiHelperTimedOut) => "no answer within {secs} seconds",
     }
 }
 
@@ -586,6 +771,67 @@ pub fn month_short(lang: Lang, month: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msg_bm_en() {
+        for (m, holes) in [
+            (Msg::UninstallNeedsAdmin, &[][..]),
+            (Msg::UninstallDone, &["{dir}"][..]),
+            (Msg::AutostartUnsafeDir, &["{dir}"][..]),
+            (Msg::AutostartNotElevated, &[][..]),
+            (Msg::UninstallDoneAtReboot, &["{dir}"][..]),
+            (Msg::UninstallTaskUnknown, &["{detail}"][..]),
+            (Msg::AutostartInstallFailed, &["{path}", "{detail}"][..]),
+            (Msg::AutostartSourceNotFile, &["{path}"][..]),
+            (Msg::AutostartSourceTooLarge, &["{path}", "{max}"][..]),
+            (Msg::AutostartSourceNotImage, &["{path}"][..]),
+            (Msg::AutostartNoFolder, &["{path}"][..]),
+            (Msg::AutostartNoUser, &["{detail}"][..]),
+            (Msg::AutostartStateNotReset, &["{path}", "{detail}"][..]),
+            (Msg::StopNotCari, &["{detail}"][..]),
+            (Msg::StopOtherVersion, &[][..]),
+            (Msg::StopRefused, &["{detail}"][..]),
+            (Msg::StopNoAnswer, &["{detail}"][..]),
+            (Msg::StopPipe, &["{detail}"][..]),
+            (Msg::UiUpdated, &["{version}"][..]),
+            (Msg::UiAutostartNeedsAdmin, &[][..]),
+            (Msg::UiUninstall, &[][..]),
+            (Msg::UiUninstallConfirm, &[][..]),
+            (Msg::UiAutostartOn, &[][..]),
+            (Msg::UiAutostartOff, &[][..]),
+            (Msg::UiAutostartFailed, &["{detail}"][..]),
+            (Msg::UiUninstallFailed, &["{detail}"][..]),
+            (Msg::UiUninstalled, &["{dir}"][..]),
+            (Msg::UiOpenFolder, &[][..]),
+            (Msg::UiHelperExitCode, &["{code}"][..]),
+            (Msg::UiHelperTimedOut, &["{secs}"][..]),
+        ] {
+            let (ms, en) = (t(Lang::Ms, m), t(Lang::En, m));
+            assert!(!ms.is_empty() && !en.is_empty(), "{m:?}");
+            assert_ne!(ms, en, "{m:?}");
+            for text in [ms, en] {
+                assert_eq!(text.matches('{').count(), holes.len(), "{text}");
+                for hole in holes {
+                    assert_eq!(text.matches(hole).count(), 1, "{text}");
+                }
+            }
+        }
+        assert!(t(Lang::En, Msg::UninstallNeedsAdmin).contains("cari buang"));
+        assert!(t(Lang::Ms, Msg::UninstallNeedsAdmin).contains("cari buang"));
+        // F21: the user learns the Run entry comes back until the task goes.
+        assert!(t(Lang::En, Msg::UninstallNeedsAdmin).contains("adds it again"));
+        // F22: exactly the spec's notice.
+        assert_eq!(t(Lang::Ms, Msg::UiUpdated), "Dikemas kini ke {version}");
+        assert_eq!(t(Lang::En, Msg::UiUpdated), "Updated to {version}");
+        assert_eq!(
+            t(Lang::Ms, Msg::UiUninstall),
+            "Buang Cari dari komputer ini"
+        );
+        assert_eq!(
+            t(Lang::En, Msg::UiUninstall),
+            "Remove Cari from this computer"
+        );
+    }
 
     #[test]
     fn load_warning_messages_bm_en() {

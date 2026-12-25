@@ -7,8 +7,9 @@
 Cari ialah alat carian fail pantas untuk Windows 10 (1809+) dan 11. Ia
 mengindeks setiap volum: mod laju membaca `$MFT` dan mengikuti USN Journal
 (perlu pentadbir), mod perlahan berjalan melalui folder. Indeks disimpan ke
-cakera, jadi carian seterusnya hanya mengejar perubahan. Tiada akses
-rangkaian, tiada telemetri, tiada kebergantungan masa jalan.
+cakera, jadi carian seterusnya hanya mengejar perubahan. Tiada telemetri,
+tiada kebergantungan masa jalan; satu-satunya akses rangkaian ialah semakan
+kemas kini sekali sehari yang boleh dimatikan (lihat **Kemas kini**).
 
 ### Bina
 
@@ -94,9 +95,10 @@ gesaan UAC pada pelancaran pertama) supaya setiap volum kekal dalam mod laju.
   butang **Jalankan sebagai pentadbir**. "Pengindeks terputus;
   menyambung semula…" bermaksud pengindeks berhenti; tetingkap menyambung
   semula atau beralih ke mod perlahan sendiri.
-- Tetapan (⚙ atau menu dulang): bahasa, kekunci pantas, volum dan folder
-  yang dikecualikan, papar fail sistem, papar semua fail. Disimpan dalam
-  `settings.toml` dalam folder data.
+- Tetapan (⚙ atau menu dulang): bahasa, kekunci pantas, mula bersama
+  Windows, kemas kini automatik, volum dan folder yang dikecualikan, papar
+  fail sistem, papar semua fail, dan butang **Buang Cari dari komputer
+  ini**. Disimpan dalam `settings.toml` dalam folder data.
 
 ### Pengindeks
 
@@ -155,6 +157,97 @@ tidak menyimpan ACL (FAT atau exFAT, contohnya salinan portable pada pemacu
 USB), folder dilindungi itu tidak boleh wujud di sana, jadi ia diletakkan
 di `%LOCALAPPDATA%\Cari\indexer\`.
 
+### Mula bersama Windows
+
+Tetapan → **Mula bersama Windows**. Pilihan ini hanya untuk ahli kumpulan
+Administrators; bagi akaun lain ia dimatikan dengan pembayang. Apabila
+ditanda, satu gesaan UAC muncul (sekali sahaja), kemudian Cari:
+
+- menyalin `cari.exe` yang sedang berjalan ke `C:\Program Files\Cari\cari.exe`,
+  folder yang hanya boleh ditulis oleh pentadbir;
+- mendaftar tugas Task Scheduler `\Cari\<SID anda>` yang memulakan
+  `"C:\Program Files\Cari\cari.exe" --indexer` sebagai pentadbir apabila anda
+  log masuk;
+- menulis nilai Run `Cari` dalam HKCU =
+  `"C:\Program Files\Cari\cari.exe" --hidden`, yang membuka ikon dulang
+  sahaja, tanpa tetingkap.
+
+Selepas itu tiada UAC pada setiap log masuk, dan pengindeks berjalan dalam
+mod laju. Tetingkap juga memulakan pengindeks melalui tugas itu, jadi tiada
+UAC. Salinan dalam Program Files memakai folder data `%LOCALAPPDATA%\Cari`
+(bukan mod portable); tetapan semasa disalin ke sana jika belum ada.
+
+**Matikan:** buang tanda pada pilihan yang sama (satu UAC). Tugas, nilai Run
+dan folder `C:\Program Files\Cari` dibuang. Jika exe itu sedang digunakan,
+folder dibuang selepas komputer dimulakan semula. Jika pentadbir lain pada
+PC yang sama masih memakai pilihan ini, salinan dalam Program Files
+dikekalkan untuk mereka.
+
+### Kemas kini
+
+Cari menyemak kemas kini 2 minit selepas bermula, kemudian paling kerap
+sekali setiap 24 jam (6 jam selepas semakan yang gagal). Matikan dengan
+Tetapan → **Kemas kini automatik**.
+
+- Versi baharu dipasang hanya jika tandatangan minisign (Ed25519) sah bagi
+  kunci awam yang terbenam dalam `cari.exe`, dan tandatangan itu menamakan
+  versi tersebut. Versi yang lebih lama atau sama tidak pernah dipasang.
+- Exe baharu diletakkan di tempat yang lama (yang lama menjadi
+  `cari.old.exe` dan dipadam pada permulaan seterusnya), dan ia berjalan
+  pada permulaan seterusnya. Bar status menunjukkan satu baris sahaja:
+  "Dikemas kini ke 1.2.0". Tiada dialog.
+- Salinan portable mengemas kini dirinya sendiri. Salinan dalam Program
+  Files dikemas kini oleh pengindeks pentadbir; tetingkap yang berjalan dari
+  situ tidak memakai rangkaian.
+- Jika folder exe tidak boleh ditulis, kemas kini dilangkau secara senyap
+  dan log mencatat `update: skipped (folder not writable)`.
+- Binaan sendiri (tanpa `CARI_UPDATE_REPO` semasa membina) tidak pernah
+  memakai rangkaian.
+
+**Apa yang dihantar:** setiap semakan ialah satu HTTPS GET ke
+`api.github.com` (`/repos/<pemilik>/cari/releases/latest`), dengan
+User-Agent tetap `cari-update` (tanpa nombor versi), tanpa kuki, tanpa log
+masuk dan tanpa query string. Hanya apabila ada versi lebih baharu, dua GET
+lagi memuat turun `cari.exe` dan `cari.exe.minisig` dari halaman keluaran
+GitHub (`github.com`, yang mengalih ke pelayan fail GitHub, juga melalui
+HTTPS). Tiada apa-apa lagi dihantar. Hanya HTTPS dengan TLS 1.2 atau lebih
+baharu.
+
+### Buang
+
+- Tetapan → **Buang Cari dari komputer ini** (klik dua kali; satu UAC):
+  membuang mula bersama Windows (tugas, nilai Run, salinan dalam Program
+  Files) dan folder indeks dilindungi `indexer\`, yang tidak boleh dipadam
+  oleh pengguna biasa.
+- Atau dari terminal pentadbir: `cari buang` (alias `uninstall`). Tanpa
+  pentadbir ia hanya membuang nilai Run, dan keluar dengan kod `2` jika
+  tugas atau folder dilindungi masih ada.
+- Kemudian padam sendiri folder data (`%LOCALAPPDATA%\Cari`), atau folder
+  portable bersama `cari.exe`.
+
+### Sahkan muat turun
+
+Setiap keluaran di GitHub Releases mempunyai `cari.exe`,
+`cari.exe.minisig`, `SHA256SUMS.txt` dan `THIRD_PARTY_LICENSES.html`.
+Sahkan `cari.exe` dengan minisign (`winget install jedisct1.minisign`), dari
+folder muat turun:
+
+```powershell
+minisign -Vm cari.exe -P <kunci dari keys/minisign.pub>
+```
+
+`<kunci dari keys/minisign.pub>` ialah baris kedua fail itu (bermula dengan
+`RW`). Jangkaan: `Signature and comment signature verified` dan
+`Trusted comment: cari <versi> x86_64-pc-windows-gnu`.
+
+### SmartScreen
+
+Keluaran awal tidak ditandatangani dengan sijil tandatangan kod, jadi
+Windows SmartScreen mungkin memaparkan "Windows protected your PC" kali
+pertama `cari.exe` dijalankan. Sahkan muat turun dahulu (di atas), kemudian
+klik **More info** → **Run anyway**. Tandatangan kod mungkin ditambah
+apabila pengguna ramai.
+
 ### Ujian hujung ke hujung
 
 `scripts\e2e-vhd.ps1` mencipta VHDX NTFS sementara 512 MB, mengisinya
@@ -212,14 +305,46 @@ Explorer, klik kanan menunjukkan menu Explorer, Delete ke Tong Kitar
 Semula, nama CJK dan emoji dipaparkan tanpa kotak kosong, tema gelap/cerah
 mengikut Windows, dan lain-lain) disenaraikan dengan langkah dan hasil yang
 dijangka dalam [`docs/manual-checklist-pelan-2.md`](docs/manual-checklist-pelan-2.md).
+Langkah pemilik untuk keluaran (kunci minisign, repo GitHub, keluaran
+pertama) dan semakan mula bersama Windows, kemas kini serta buang ada dalam
+[`docs/manual-checklist-pelan-3.md`](docs/manual-checklist-pelan-3.md).
+
+### CI
+
+`.github/workflows/ci.yml` menjalankan `cargo fmt`, clippy, ujian, binaan
+release dan `scripts\check-exe.ps1` pada `windows-latest` bagi setiap push
+ke `main` dan setiap pull request. `.github/workflows/release.yml` membina,
+menyemak dan menandatangani keluaran untuk tag `v*`, kemudian mencipta draf
+keluaran yang diterbitkan oleh pemilik selepas disemak.
+
+**Ujian yang dilangkau di CI:** tiada setakat ini. CI belum pernah
+berjalan (repo belum ada di GitHub), jadi belum ada ujian yang dilihat
+gagal pada runner. Ujian yang tidak boleh berfungsi pada runner (contohnya
+tiada OpenGL desktop untuk ujian asap tetingkap, atau tiada papan keratan
+interaktif) akan dilangkau hanya apabila `GITHUB_ACTIONS=true`, dengan
+mesej `skipped on CI: <sebab>`, dan disenaraikan di sini; ia tetap berjalan
+secara tempatan. Runner `windows-latest` berjalan sebagai pentadbir: tiga
+ujian dalam `crates/cari-cli/tests/autostart.rs`
+(`roles_refuse_when_not_elevated`, `buang_unelevated_removes_run_entry_only`,
+`buang_unelevated_leaves_no_data_folder_behind`) melangkau diri apabila
+dinaikkan, dan ujian `#[ignore]` yang perlu pentadbir hanya berjalan melalui
+`scripts\semak-admin.ps1`.
+
+### Lesen
+
+MIT; lihat [`LICENSE`](LICENSE). Lesen crate pihak ketiga yang dibina ke
+dalam `cari.exe` disertakan dalam setiap keluaran sebagai
+`THIRD_PARTY_LICENSES.html` (dijana oleh `cargo about` daripada `about.toml`
+dan `about.hbs`).
 
 ## English
 
 Cari is a fast file search tool for Windows 10 (1809+) and 11. It indexes
 every volume: fast mode reads the `$MFT` and follows the USN Journal (needs
 administrator rights), slow mode walks the folders. The index is saved to
-disk, so later searches only catch up on changes. No network access, no
-telemetry, no runtime dependencies.
+disk, so later searches only catch up on changes. No telemetry, no runtime
+dependencies; the only network access is a once-a-day update check you can
+turn off (see **Updates**).
 
 ### Build
 
@@ -303,9 +428,10 @@ volume stays in fast mode.
   **Run as administrator** button. "Indexer disconnected; reconnecting…"
   means the indexer stopped; the window reconnects or falls back to slow
   mode by itself.
-- Settings (⚙ or the tray menu): language, hotkey, excluded volumes and
-  folders, show system files, show all files. Saved in `settings.toml` in
-  the data folder.
+- Settings (⚙ or the tray menu): language, hotkey, start with Windows,
+  automatic updates, excluded volumes and folders, show system files, show
+  all files, and the **Remove Cari from this computer** button. Saved in
+  `settings.toml` in the data folder.
 
 ### Indexer
 
@@ -359,6 +485,91 @@ rotated at 1 MB × 3). The elevated indexer keeps its index files and
 volume keeps no ACLs (FAT or exFAT, say a portable copy on a USB stick), a
 protected folder cannot exist there, so it goes to
 `%LOCALAPPDATA%\Cari\indexer\` instead.
+
+### Start with Windows
+
+Settings → **Start with Windows**. Only members of the Administrators group
+can use it; for other accounts it is disabled, with a hint. When you tick
+it, one UAC prompt appears (once only), and Cari then:
+
+- copies the running `cari.exe` to `C:\Program Files\Cari\cari.exe`, a
+  folder only administrators can write;
+- registers a Task Scheduler task `\Cari\<your SID>` that starts
+  `"C:\Program Files\Cari\cari.exe" --indexer` elevated when you sign in;
+- writes the HKCU Run value `Cari` =
+  `"C:\Program Files\Cari\cari.exe" --hidden`, which opens the tray icon
+  only, no window.
+
+After that there is no UAC at any sign-in, and the indexer runs in fast
+mode. The window also starts the indexer through that task, so no UAC
+there either. The Program Files copy uses the data folder
+`%LOCALAPPDATA%\Cari` (never portable mode); your current settings are
+copied there if none exist yet.
+
+**Turn it off:** untick the same option (one UAC). The task, the Run value
+and the `C:\Program Files\Cari` folder are removed. If the exe is in use,
+the folder goes when the computer restarts. If another administrator on
+the same PC still uses the option, the Program Files copy stays for them.
+
+### Updates
+
+Cari checks for an update 2 minutes after it starts, then at most once
+every 24 hours (6 hours after a failed check). Turn it off with Settings →
+**Automatic updates**.
+
+- A new version is installed only when its minisign signature (Ed25519) is
+  valid for the public key built into `cari.exe` and names that version.
+  An older or equal version is never installed.
+- The new exe takes the old one's place (the old one becomes
+  `cari.old.exe`, deleted at the next start) and runs from the next start.
+  The status bar shows one line: "Updated to 1.2.0". No dialog.
+- A portable copy updates itself. The Program Files copy is updated by the
+  elevated indexer; a window running from there never uses the network.
+- When the exe's folder cannot be written, the update is skipped silently
+  and the log says `update: skipped (folder not writable)`.
+- Your own builds (without `CARI_UPDATE_REPO` at build time) never use the
+  network.
+
+**What is sent:** each check is one HTTPS GET to `api.github.com`
+(`/repos/<owner>/cari/releases/latest`), with the fixed User-Agent
+`cari-update` (no version number), no cookies, no sign-in and no query
+string. Only when a newer version exists, two more GETs download
+`cari.exe` and `cari.exe.minisig` from the GitHub release page
+(`github.com`, which redirects to GitHub's file server, also over HTTPS).
+Nothing else is sent. HTTPS only, TLS 1.2 or newer.
+
+### Uninstall
+
+- Settings → **Remove Cari from this computer** (click twice; one UAC):
+  removes start with Windows (the task, the Run value, the Program Files
+  copy) and the protected index folder `indexer\`, which a normal user
+  cannot delete.
+- Or from an administrator terminal: `cari buang` (alias `uninstall`).
+  Without administrator rights it removes only the Run value, and exits
+  with code `2` while the task or the protected folder remains.
+- Then delete the data folder (`%LOCALAPPDATA%\Cari`) yourself, or the
+  portable folder with its `cari.exe`.
+
+### Verify a download
+
+Each release on GitHub Releases has `cari.exe`, `cari.exe.minisig`,
+`SHA256SUMS.txt` and `THIRD_PARTY_LICENSES.html`. Verify `cari.exe` with
+minisign (`winget install jedisct1.minisign`), from the download folder:
+
+```powershell
+minisign -Vm cari.exe -P <key from keys/minisign.pub>
+```
+
+`<key from keys/minisign.pub>` is that file's second line (it starts with
+`RW`). Expected: `Signature and comment signature verified` and
+`Trusted comment: cari <version> x86_64-pc-windows-gnu`.
+
+### SmartScreen
+
+Early releases are not signed with a code-signing certificate, so Windows
+SmartScreen may show "Windows protected your PC" the first time `cari.exe`
+runs. Verify the download first (above), then click **More info** →
+**Run anyway**. Code signing may be added once there are many users.
 
 ### End-to-end test
 
@@ -414,4 +625,33 @@ folder, right-click showing the Explorer menu, Delete sending to the
 Recycle Bin, CJK and emoji names rendering without empty boxes, dark/light
 following Windows, and more) is listed with steps and expected results in
 [`docs/manual-checklist-pelan-2.md`](docs/manual-checklist-pelan-2.md)
+(Malay). The owner's release steps (minisign key, GitHub repository, first
+release) and the checks for start with Windows, updates and uninstall are
+in [`docs/manual-checklist-pelan-3.md`](docs/manual-checklist-pelan-3.md)
 (Malay).
+
+### CI
+
+`.github/workflows/ci.yml` runs `cargo fmt`, clippy, the tests, the release
+build and `scripts\check-exe.ps1` on `windows-latest` for every push to
+`main` and every pull request. `.github/workflows/release.yml` builds,
+checks and signs a release for a `v*` tag, then creates a draft release that
+the owner publishes after checking it.
+
+**Tests skipped on CI:** none so far. CI has never run (the repository is
+not on GitHub yet), so no test has been seen to fail on the runner. A test
+that cannot work on the runner (say, no desktop OpenGL for the window smoke
+test, or no interactive clipboard) will be skipped only when
+`GITHUB_ACTIONS=true`, printing `skipped on CI: <reason>`, and listed here;
+it still runs locally. The `windows-latest` runner is elevated: three tests
+in `crates/cari-cli/tests/autostart.rs` (`roles_refuse_when_not_elevated`,
+`buang_unelevated_removes_run_entry_only`,
+`buang_unelevated_leaves_no_data_folder_behind`) skip themselves when
+elevated, and the `#[ignore]` tests that need administrator rights run only
+through `scripts\semak-admin.ps1`.
+
+### Licence
+
+MIT; see [`LICENSE`](LICENSE). The licences of the third-party crates built
+into `cari.exe` ship with each release as `THIRD_PARTY_LICENSES.html`
+(generated by `cargo about` from `about.toml` and `about.hbs`).

@@ -1,0 +1,81 @@
+# Checks every push to main and every pull request: format, clippy, tests,
+# the release build and its size/import check (scripts/check-exe.ps1).
+#
+# Every third-party action is pinned to a full commit SHA, with its tag in a
+# comment. To move one to a newer tag, look up that tag's commit with
+# `git ls-remote https://github.com/<owner>/<action> refs/tags/<tag>
+# refs/tags/<tag>^{}` (use the peeled `^{}` line for an annotated tag) and
+# replace the SHA together with its `# vN` comment.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Only binutils (dlltool, as, objdump): rustc links with its bundled
+      # self-contained linker (link-self-contained=yes in .cargo/config.toml),
+      # so cari.exe stays on msvcrt.dll.
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-binutils
+          path-type: inherit
+
+      - name: MinGW binutils on PATH
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:MSYS2_LOCATION 'mingw64\bin')
+
+      - name: Check binutils
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dlltool --version
+          as --version
+
+      # rust-toolchain.toml names stable-x86_64-pc-windows-gnu; rustup 1.28+
+      # installs it with `rustup toolchain install` (`rustup show` no longer
+      # installs anything).
+      - name: Rust toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install
+          rustup component add clippy rustfmt
+          rustup show
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Size and imports of cari.exe
+        run: ./scripts/check-exe.ps1 target\release\cari.exe
