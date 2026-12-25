@@ -71,11 +71,18 @@ pub fn read_capped(r: &mut dyn Read, max: usize) -> Result<Vec<u8>, UpdateError>
 pub struct Deadline<R> {
     inner: R,
     until: Instant,
+    /// The time allowed, for the error text.
+    allowed: Duration,
 }
 
 impl<R> Deadline<R> {
-    pub fn new(inner: R, until: Instant) -> Deadline<R> {
-        Deadline { inner, until }
+    /// `inner`, read until `allowed` after `started`.
+    pub fn new(inner: R, started: Instant, allowed: Duration) -> Deadline<R> {
+        Deadline {
+            inner,
+            until: started + allowed,
+            allowed,
+        }
     }
 }
 
@@ -84,10 +91,7 @@ impl<R: Read> Read for Deadline<R> {
         if Instant::now() >= self.until {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!(
-                    "the download took longer than {} s",
-                    DOWNLOAD_DEADLINE.as_secs()
-                ),
+                format!("the download took longer than {:?}", self.allowed),
             ));
         }
         self.inner.read(buf)
@@ -99,7 +103,7 @@ pub struct WinHttp;
 
 impl Fetch for WinHttp {
     fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, UpdateError> {
-        let until = Instant::now() + DOWNLOAD_DEADLINE;
+        let started = Instant::now();
         let (host, path) = split_https_url(url)?;
         let accept = if host == API_HOST {
             w!("Accept: application/vnd.github+json")
@@ -185,7 +189,10 @@ impl Fetch for WinHttp {
         {
             return Err(UpdateError::TooLarge);
         }
-        read_capped(&mut Deadline::new(Body(&request), until), max_bytes)
+        read_capped(
+            &mut Deadline::new(Body(&request), started, DOWNLOAD_DEADLINE),
+            max_bytes,
+        )
     }
 }
 
@@ -345,14 +352,14 @@ mod tests {
 
     #[test]
     fn a_body_past_the_deadline_is_not_read_on() {
-        let soon = |ms| Instant::now() + Duration::from_millis(ms);
+        let soon = |ms| Duration::from_millis(ms);
         // In time.
         let fast = Trickle {
             left: 3,
             pause: Duration::ZERO,
         };
         assert_eq!(
-            read_capped(&mut Deadline::new(fast, soon(10_000)), 10).unwrap(),
+            read_capped(&mut Deadline::new(fast, Instant::now(), soon(10_000)), 10).unwrap(),
             [7; 3]
         );
         // A trickle that would take about 10 s stops at the deadline.
@@ -361,9 +368,9 @@ mod tests {
             pause: Duration::from_millis(20),
         };
         let started = Instant::now();
-        let got = read_capped(&mut Deadline::new(slow, soon(200)), 1000);
+        let got = read_capped(&mut Deadline::new(slow, started, soon(200)), 1000);
         assert!(
-            matches!(&got, Err(UpdateError::Network(e)) if e.contains("longer than 120 s")),
+            matches!(&got, Err(UpdateError::Network(e)) if e.contains("longer than 200ms")),
             "{got:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -372,7 +379,7 @@ mod tests {
             left: 1,
             pause: Duration::ZERO,
         };
-        let mut late = Deadline::new(none, Instant::now());
+        let mut late = Deadline::new(none, Instant::now(), Duration::ZERO);
         assert_eq!(
             late.read(&mut [0; 4]).unwrap_err().kind(),
             io::ErrorKind::TimedOut

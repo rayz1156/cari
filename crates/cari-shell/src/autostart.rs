@@ -90,6 +90,9 @@ fn task_sddl(sid: &str) -> String {
 /// it when a task is registered.
 const FOLDER_SDDL: &str = "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)";
 
+/// `ITaskFolder::SetSecurityDescriptor` flag: add no ACE for the caller.
+const TASK_DONT_ADD_PRINCIPAL_ACE: i32 = 0x10;
+
 /// The definition of the task of user `sid`, which starts `exe --indexer`
 /// with the highest privileges at that user's logon (schema 1.4).
 pub fn task_xml(sid: &str, exe: &Path) -> String {
@@ -218,15 +221,16 @@ fn register_task_in(folder: &str, sid: &str, exe: &Path, args: &str) -> io::Resu
         unsafe {
             let root = svc.GetFolder(&BSTR::from(r"\"))?;
             let dir = match root.GetFolder(&BSTR::from(folder.as_str())) {
-                Ok(dir) => {
-                    dir.SetSecurityDescriptor(&BSTR::from(FOLDER_SDDL), 0)?;
-                    dir
-                }
+                Ok(dir) => dir,
                 Err(e) if is_not_found(&e) => {
                     root.CreateFolder(&relative(&folder), &BstrVariant::new(FOLDER_SDDL).0)?
                 }
                 Err(e) => return Err(e),
             };
+            // Made or found, the folder gets exactly FOLDER_SDDL: no ACE
+            // for the calling admin's own SID, which the user's filtered
+            // (unelevated) token still holds.
+            dir.SetSecurityDescriptor(&BSTR::from(FOLDER_SDDL), TASK_DONT_ADD_PRINCIPAL_ACE)?;
             let sddl = BstrVariant::new(&sddl);
             dir.RegisterTask(
                 &BSTR::from(sid.as_str()),
@@ -705,26 +709,6 @@ mod tests {
             }
         }
         let _cleanup = Cleanup(&folder, &sid);
-        // Protected, full control for BA and SY, and every other allow ACE
-        // without a write or full-control right.
-        let admin_only = |dacl: &str| {
-            let others_read_only = dacl
-                .split('(')
-                .skip(1)
-                .filter_map(|ace| ace.strip_suffix(')'))
-                .map(|ace| ace.split(';').collect::<Vec<_>>())
-                .filter(|f| f.len() == 6 && f[0] == "A" && f[5] != "BA" && f[5] != "SY")
-                .all(|f| {
-                    !["FA", "FW", "GA", "GW", "WD", "WO", "CC", "0x"]
-                        .iter()
-                        .any(|w| f[2].contains(w))
-                });
-            dacl.starts_with("D:P")
-                && dacl.contains("(A;;FA;;;BA)")
-                && dacl.contains("(A;;FA;;;SY)")
-                && others_read_only
-        };
-
         // Made by registering.
         register_task_in(&folder, &sid, cmd, "/c exit 0").unwrap();
         let made = folder_dacl(&folder).unwrap();
@@ -740,11 +724,118 @@ mod tests {
                 .map(|_| ())
         })
         .unwrap();
-        assert!(folder_dacl(&folder).unwrap().contains("(A;;FA;;;AU)"));
+        let before = folder_dacl(&folder).unwrap();
+        assert!(!admin_only(&before), "{before}");
         register_task_in(&folder, &sid, cmd, "/c exit 0").unwrap();
         let reset = folder_dacl(&folder).unwrap();
         assert!(admin_only(&reset), "{reset}");
-        assert!(!reset.contains("(A;;FA;;;AU)"), "{reset}");
+    }
+
+    /// The access mask of an SDDL rights field: hex (`0x1200a9`, as
+    /// Windows usually prints it) or two-letter tokens (`FRFX`). `None` for
+    /// a token not known here, which the check counts as unsafe.
+    fn rights_mask(rights: &str) -> Option<u32> {
+        if let Some(hex) = rights
+            .strip_prefix("0x")
+            .or_else(|| rights.strip_prefix("0X"))
+        {
+            return u32::from_str_radix(hex, 16).ok();
+        }
+        if !rights.len().is_multiple_of(2) || !rights.is_ascii() {
+            return None;
+        }
+        (0..rights.len()).step_by(2).try_fold(0u32, |mask, i| {
+            let bits = match &rights[i..i + 2] {
+                "GA" => 0x1000_0000,
+                "GR" => 0x8000_0000,
+                "GW" => 0x4000_0000,
+                "GX" => 0x2000_0000,
+                "FA" => 0x001F_01FF,
+                "FR" => 0x0012_0089,
+                "FW" => 0x0012_0116,
+                "FX" => 0x0012_00A0,
+                "RC" => 0x0002_0000,
+                "SD" => 0x0001_0000,
+                "WD" => 0x0004_0000,
+                "WO" => 0x0008_0000,
+                _ => return None,
+            };
+            Some(mask | bits)
+        })
+    }
+
+    /// Whether an access mask lets its holder change the folder: write or
+    /// append data, write EA or attributes, DELETE, WRITE_DAC, WRITE_OWNER,
+    /// GENERIC_WRITE or GENERIC_ALL (FA and FW include some of these).
+    fn writes(mask: u32) -> bool {
+        const WRITE_BITS: u32 = 0x0000_0002 // FILE_WRITE_DATA (add file)
+            | 0x0000_0004 // FILE_APPEND_DATA (add subfolder)
+            | 0x0000_0010 // FILE_WRITE_EA
+            | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+            | 0x0001_0000 // DELETE
+            | 0x0004_0000 // WRITE_DAC
+            | 0x0008_0000 // WRITE_OWNER
+            | 0x4000_0000 // GENERIC_WRITE
+            | 0x1000_0000; // GENERIC_ALL
+        mask & WRITE_BITS != 0
+    }
+
+    /// Whether DACL `dacl` (SDDL) is admin-only: protected, full control
+    /// for BA and SY, and no other allow ACE with a write right.
+    fn admin_only(dacl: &str) -> bool {
+        const FULL: u32 = 0x001F_01FF;
+        let Some(aces) = dacl.strip_prefix("D:P") else {
+            return false;
+        };
+        let aces: Vec<Vec<&str>> = aces
+            .split('(')
+            .skip(1)
+            .filter_map(|ace| ace.strip_suffix(')'))
+            .map(|ace| ace.split(';').collect())
+            .collect();
+        let full_for = |who: &str| {
+            aces.iter().any(|f| {
+                f.len() == 6
+                    && f[0] == "A"
+                    && f[5] == who
+                    && rights_mask(f[2]).is_some_and(|m| m & FULL == FULL || m & 0x1000_0000 != 0)
+            })
+        };
+        let others_read_only = aces
+            .iter()
+            .filter(|f| f.first() == Some(&"A"))
+            .filter(|f| f.len() != 6 || (f[5] != "BA" && f[5] != "SY"))
+            .all(|f| f.len() == 6 && rights_mask(f[2]).is_some_and(|m| !writes(m)));
+        full_for("BA") && full_for("SY") && others_read_only
+    }
+
+    #[test]
+    fn admin_only_decodes_the_folder_rights() {
+        let with = |ace: &str| format!("D:P(A;;FA;;;BA)(A;;FA;;;SY){ace}");
+        // As made, as Windows prints it, and with read-only extras.
+        assert!(admin_only(FOLDER_SDDL));
+        assert!(admin_only(&with("(A;;0x1200a9;;;AU)")));
+        assert!(admin_only(&with("(A;;FR;;;AU)(A;;GRGX;;;BU)")));
+        assert!(admin_only(
+            "D:P(A;;0x1f01ff;;;BA)(A;;0x1f01ff;;;SY)(A;;0x1200a9;;;AU)"
+        ));
+        // Any write for anyone else fails, however it is written.
+        for bad in [
+            "(A;;0x120116;;;AU)",
+            "(A;;FA;;;AU)",
+            "(A;;FW;;;AU)",
+            "(A;;GA;;;AU)",
+            "(A;;0x40000;;;AU)",
+            "(A;;0x1200a9;;;S-1-5-21-1-2-3-1001)(A;;0x2;;;S-1-5-21-1-2-3-1001)",
+            "(A;;ZZ;;;AU)",
+            "(A;;0xnothex;;;AU)",
+        ] {
+            assert!(!admin_only(&with(bad)), "{bad}");
+        }
+        // Not protected, or no full control for BA or SY.
+        assert!(!admin_only("D:(A;;FA;;;BA)(A;;FA;;;SY)"));
+        assert!(!admin_only("D:P(A;;FA;;;SY)(A;;0x1200a9;;;AU)"));
+        assert!(!admin_only("D:P(A;;FR;;;BA)(A;;FA;;;SY)"));
     }
 
     #[test]
