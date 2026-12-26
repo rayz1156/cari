@@ -14,7 +14,7 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
 
 ## M. Langkah pemilik
 
-- [ ] **M1. Pasangan kunci minisign.**
+- [x] **M1. Pasangan kunci minisign.**
 
   Pasang minisign, kemudian buka terminal baharu (supaya PATH dikemas kini):
 
@@ -60,7 +60,7 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
   `.key`.** Jika kunci hilang, keluaran baharu tidak boleh ditandatangani
   untuk pengguna sedia ada.
 
-- [ ] **M2. GitHub.**
+- [x] **M2. GitHub.**
 
   1. Cipta repo awam `cari` di akaun GitHub Boss (tanpa README, lesen atau
      .gitignore: repo ini sudah ada semuanya). Kemudian:
@@ -115,7 +115,7 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
      README dikemas kini dengan senarainya. Ia tetap berjalan secara
      tempatan.
 
-- [ ] **M3. Keluaran pertama (0.2.0).**
+- [x] **M3. Keluaran pertama (0.2.0).**
 
   1. Dalam `Cargo.toml`, bawah `[workspace.package]`, tukar
      `version = "0.1.0"` kepada `version = "0.2.0"`. Kemudian:
@@ -154,7 +154,7 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
   5. Terbitkan draf: Releases → draf `v0.2.0` → **Edit** → **Publish
      release**. Hanya selepas itu kemas kini automatik nampak versi ini.
 
-- [ ] **M4. Kemas kini hujung ke hujung.**
+- [x] **M4. Kemas kini hujung ke hujung.**
 
   1. Keluar dari Cari (menu dulang **Keluar**). Buat folder boleh tulis
      `%USERPROFILE%\CariUjian` dan letak `cari.exe` v0.2.0 (dari M3) di
@@ -181,7 +181,7 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
      Jangkaan: `cari 0.2.1`. Jalankan tetingkap sekali lagi; selepas ia
      bermula, `cari.old.exe` sudah tiada.
 
-- [ ] **M5. Folder yang tidak boleh ditulis.** Dari terminal pentadbir,
+- [x] **M5. Folder yang tidak boleh ditulis.** Dari terminal pentadbir,
   salin v0.2.0 ke folder yang pengguna biasa tidak boleh tulis:
 
   ```powershell
@@ -202,6 +202,18 @@ Sebelum M2, cawangan `pelan-3-pengedaran` mesti sudah digabung ke `main`.
   `%LOCALAPPDATA%\Cari\cari-ui.log` mengandungi
   `update: skipped (folder not writable)`. Selepas itu keluar dari Cari dan
   padam folder `CariUjianRO` dari terminal pentadbir.
+
+> **Rekod 26 Dis 2026.** M1 hingga M4 selesai: kunci 81302A48922F69A5,
+> repo `rayz1156/cari` dengan persekitaran `release`, CI hijau, v0.2.0 dan
+> v0.2.1 diterbitkan (tandatangan dan SHA256 disemak). M4: v0.2.0 dalam
+> `%USERPROFILE%\CariUjian` mengemas kini diri ke 0.2.1 dalam 2 minit
+> (`update: installed 0.2.1`, `cari.old.exe` wujud, kemudian dibuang
+> pada pelancaran berikutnya; `--version` = `cari 0.2.1`). M5 dijalankan
+> dengan folder setara tanpa pentadbir (`%USERPROFILE%\CariUjianRO`,
+> pengguna hanya baca dan laksana): `update: skipped (folder not
+> writable)`, kekal 0.2.0, tiada `cari.old.exe` atau `cari.new.exe`.
+> Versi Program Files di atas boleh diulang bila-bila dari terminal
+> pentadbir.
 
 ## E. Semakan pentadbir (mula bersama Windows, kemas kini salinan Program Files, buang)
 
