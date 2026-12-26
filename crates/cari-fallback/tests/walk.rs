@@ -304,12 +304,23 @@ fn short_path(p: &Path) -> Option<PathBuf> {
     (n > 0 && n < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
 }
 
+/// `p` with every component in its long form, as the file system names it.
+fn long_form(p: &Path) -> PathBuf {
+    let full = std::fs::canonicalize(p).unwrap();
+    let text = full.to_string_lossy();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text).to_string())
+}
+
 #[test]
 fn long_path_expands_short_names_and_misses_are_none() {
     let t = Temp::new();
-    let long = t.dir("Folder Dengan Nama Panjang");
+    let made = t.dir("Folder Dengan Nama Panjang");
+    // The temp folder itself may be named by an 8.3 form (on GitHub's runner
+    // TEMP is C:\Users\RUNNER~1\...), so the expected long form comes from
+    // the file system, not from the path the folder was made under.
+    let long = long_form(&made);
     assert_eq!(
-        cari_fallback::long_path(&long).as_deref(),
+        cari_fallback::long_path(&made).as_deref(),
         Some(long.as_path())
     );
     assert_eq!(cari_fallback::long_path(&t.0.join("tiada")), None);

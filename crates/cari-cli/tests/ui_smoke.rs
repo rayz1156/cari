@@ -16,6 +16,17 @@ use cari_ipc::proto::{
     MAX_REQUEST, MAX_RESPONSE, PROTO_VERSION, Request, Response, read_frame, write_frame,
 };
 
+/// GitHub's windows-latest runner has no desktop OpenGL 2.0 ("egui_glow
+/// requires opengl 2.0+"), so no window can open there. The smoke tests
+/// skip only when GITHUB_ACTIONS=true and still run locally.
+fn ci_skip(test: &str) -> bool {
+    if std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true") {
+        eprintln!("{test}: skipped on CI: the runner has no desktop OpenGL 2.0");
+        return true;
+    }
+    false
+}
+
 const EXE: &str = env!("CARGO_BIN_EXE_cari");
 
 /// A unique temp directory, removed on drop.
@@ -90,6 +101,9 @@ fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
 
 #[test]
 fn window_opens_and_closes_with_exit_0_and_no_stdout() {
+    if ci_skip("window_opens_and_closes_with_exit_0_and_no_stdout") {
+        return;
+    }
     let data = Temp::new("smoke-data");
     let mut cmd = Command::new(EXE);
     cmd.env("CARI_DATA_DIR", &data.0)
@@ -105,6 +119,9 @@ fn window_opens_and_closes_with_exit_0_and_no_stdout() {
 /// says updates are off in a build without a release key (F27).
 #[test]
 fn hidden_start_shows_no_window() {
+    if ci_skip("hidden_start_shows_no_window") {
+        return;
+    }
     let data = Temp::new("hidden-data");
     let mut cmd = Command::new(EXE);
     cmd.arg("--hidden")
@@ -128,6 +145,9 @@ fn hidden_start_shows_no_window() {
 /// the tray icon or the hotkey would.
 #[test]
 fn a_hidden_start_is_shown_by_a_second_launch() {
+    if ci_skip("a_hidden_start_is_shown_by_a_second_launch") {
+        return;
+    }
     let data = Temp::new("hidden-show-data");
     let pipe = pipe_name("hidden-show");
     let mut child = Command::new(EXE)
@@ -204,6 +224,9 @@ fn wait_for_indexer(pipe: &str, indexer: &mut Proc) {
 
 #[test]
 fn the_window_shows_the_indexers_results_for_a_typed_query() {
+    if ci_skip("the_window_shows_the_indexers_results_for_a_typed_query") {
+        return;
+    }
     let roots = Temp::new("ix-roots");
     let ix_data = Temp::new("ix-data");
     let ui_roots = Temp::new("ui-roots");
@@ -251,6 +274,9 @@ fn the_window_shows_the_indexers_results_for_a_typed_query() {
 
 #[test]
 fn without_an_indexer_the_window_searches_its_own_index() {
+    if ci_skip("without_an_indexer_the_window_searches_its_own_index") {
+        return;
+    }
     let roots = Temp::new("local-roots");
     let data = Temp::new("local-data");
     std::fs::write(roots.0.join("laporan.txt"), b"isi").unwrap();
@@ -337,6 +363,9 @@ fn exit_code(proc: &mut Proc, limit: Duration) -> Option<i32> {
 
 #[test]
 fn a_second_launch_shows_the_hidden_first_window_and_exits_0() {
+    if ci_skip("a_second_launch_shows_the_hidden_first_window_and_exits_0") {
+        return;
+    }
     let data = Temp::new("second-data");
     let pipe = pipe_name("second");
     let (mut first, lines, first_out) = staying_window(&pipe, &data);
@@ -371,6 +400,9 @@ fn a_second_launch_shows_the_hidden_first_window_and_exits_0() {
 
 #[test]
 fn two_launches_at_once_leave_one_window() {
+    if ci_skip("two_launches_at_once_leave_one_window") {
+        return;
+    }
     let data = Temp::new("race-data");
     let pipe = pipe_name("race");
     let (mut a, a_lines, _a_out) = staying_window(&pipe, &data);
@@ -425,6 +457,9 @@ fn tray_windows_of(class: &str, pid: u32) -> Vec<isize> {
 /// window that is hidden, as Cari's are.)
 #[test]
 fn a_close_from_outside_ends_a_hidden_window_cleanly() {
+    if ci_skip("a_close_from_outside_ends_a_hidden_window_cleanly") {
+        return;
+    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     let data = Temp::new("close-data");
     let pipe = pipe_name("close");

@@ -326,9 +326,23 @@ terminal biasa (tidak dinaikkan):
 
 - `crates/cari-cli/tests/cli.rs`: 21 ujian yang memanggil `elevated_skip`
   (laluan carian, pengindeks, `henti`, `status`, `--reindex` dan cadangan).
+- `crates/cari-cli/tests/indexer.rs`: 17 ujian yang memanggil
+  `elevated_skip` (paip, hello, had sambungan, tetapan, `henti`).
+- `crates/cari-cli/tests/ui_backend.rs`: 2 ujian yang memanggil
+  `elevated_skip`.
+- `crates/cari-ipc/tests/pipe.rs`: `dacl_denies_other_sid` (pelayan yang
+  dinaikkan turut membenarkan Administrators).
 - `crates/cari-cli/tests/autostart.rs`: `roles_refuse_when_not_elevated`,
   `buang_unelevated_removes_run_entry_only`,
   `buang_unelevated_leaves_no_data_folder_behind`.
+
+Ujian yang dilangkau hanya apabila `GITHUB_ACTIONS=true`, dengan mesej
+`skipped on CI: <sebab>` (ia tetap berjalan secara tempatan):
+
+- `crates/cari-cli/tests/ui_smoke.rs`: 8 ujian asap tetingkap, kerana
+  runner tiada OpenGL desktop 2.0.
+- `crates/cari-shell/src/actions.rs`: `recycle_moves_temp_file_away`,
+  kerana Tong Kitar Semula akaun runner tidak menyimpan salinan.
 
 Ujian `#[ignore]` yang perlu pentadbir hanya berjalan melalui
 `scripts\semak-admin.ps1`.

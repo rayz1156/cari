@@ -20,6 +20,20 @@ use cari_ipc::pipe::PipeClient;
 use cari_ipc::proto::{Lang, Request, Response, SearchReq, SortKey};
 use cari_ui::backend::{BackendDeps, BackendHandle, Event, LocalParts, Mode};
 
+/// Whether this test process runs elevated. These tests point Cari at a
+/// temporary pipe and data folder through the CARI_* test hooks, which an
+/// elevated Cari ignores on purpose, so they can only run unelevated (an
+/// elevated CI runner such as GitHub's windows-latest skips them).
+fn elevated_skip(test: &str) -> bool {
+    if cari_win::is_elevated() {
+        eprintln!(
+            "{test}: skipped in an elevated process (the CARI_* test hooks are ignored there)"
+        );
+        return true;
+    }
+    false
+}
+
 const EXE: &str = env!("CARGO_BIN_EXE_cari");
 
 struct Temp(PathBuf);
@@ -157,6 +171,9 @@ fn deps(pipe: &str, ui_roots: &Path, ui_data: &Path) -> BackendDeps {
 
 #[test]
 fn the_backend_searches_the_indexer_and_falls_back_to_local_when_it_dies() {
+    if elevated_skip("the_backend_searches_the_indexer_and_falls_back_to_local_when_it_dies") {
+        return;
+    }
     let ix_roots = Temp::new("ix-roots");
     let ix_data = Temp::new("ix-data");
     let ui_roots = Temp::new("ui-roots");
@@ -205,6 +222,9 @@ fn the_backend_searches_the_indexer_and_falls_back_to_local_when_it_dies() {
 
 #[test]
 fn an_idle_close_by_the_indexer_is_not_a_loss() {
+    if elevated_skip("an_idle_close_by_the_indexer_is_not_a_loss") {
+        return;
+    }
     let ix_roots = Temp::new("idle-ix-roots");
     let ix_data = Temp::new("idle-ix-data");
     let ui_roots = Temp::new("idle-ui-roots");

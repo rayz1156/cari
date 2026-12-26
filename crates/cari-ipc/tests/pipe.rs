@@ -222,6 +222,14 @@ fn checked_connect_ignores_case_and_verbatim_prefix() {
 
 #[test]
 fn dacl_denies_other_sid() {
+    // An elevated server also lets Administrators in (see `pipe_sddl`), so
+    // an elevated test process would be let in too.
+    if cari_win::is_elevated() {
+        eprintln!(
+            "dacl_denies_other_sid: skipped in an elevated process (Administrators are allowed)"
+        );
+        return;
+    }
     let name = unique_name();
     let _server = PipeServer::bind(&name, "S-1-5-21-1-2-3-1001").unwrap();
     let err = PipeClient::connect_unchecked(&name, TIMEOUT).err().unwrap();
