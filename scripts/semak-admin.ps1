@@ -17,7 +17,13 @@
 # Exit Cari (tray menu) before running semak-admin. This script never stops
 # the real indexer itself.
 #
+# Untuk mengulang langkah tertentu sahaja / to repeat only some steps:
+#   ... semak-admin.ps1 -Only 'live_updates','e2e pengindeks'
+# Langkah bina sentiasa berjalan / the build steps always run.
+#
 # Plain ASCII on purpose (Windows PowerShell 5.1 reads it with or without a BOM).
+
+param([string[]]$Only = @())
 
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -70,6 +76,11 @@ foreach ($k in 'CARI_DATA_DIR', 'CARI_ROOTS', 'CARI_PIPE', 'CARI_LANG', 'CARI_TA
 $results = @()
 # Runs one step; it passes when its exit code is 0.
 function Step($name, [scriptblock]$body) {
+    if ($Only.Count -gt 0 -and $name -notlike 'bina *') {
+        $wanted = $false
+        foreach ($o in $Only) { if ($name.IndexOf($o, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $wanted = $true } }
+        if (-not $wanted) { return }
+    }
     Write-Host ''
     Write-Host "===== $name ====="
     $sw = [Diagnostics.Stopwatch]::StartNew()
