@@ -317,17 +317,20 @@ ke `main` dan setiap pull request. `.github/workflows/release.yml` membina,
 menyemak dan menandatangani keluaran untuk tag `v*`, kemudian mencipta draf
 keluaran yang diterbitkan oleh pemilik selepas disemak.
 
-**Ujian yang dilangkau di CI:** tiada setakat ini. CI belum pernah
-berjalan (repo belum ada di GitHub), jadi belum ada ujian yang dilihat
-gagal pada runner. Ujian yang tidak boleh berfungsi pada runner (contohnya
-tiada OpenGL desktop untuk ujian asap tetingkap, atau tiada papan keratan
-interaktif) akan dilangkau hanya apabila `GITHUB_ACTIONS=true`, dengan
-mesej `skipped on CI: <sebab>`, dan disenaraikan di sini; ia tetap berjalan
-secara tempatan. Runner `windows-latest` berjalan sebagai pentadbir: tiga
-ujian dalam `crates/cari-cli/tests/autostart.rs`
-(`roles_refuse_when_not_elevated`, `buang_unelevated_removes_run_entry_only`,
-`buang_unelevated_leaves_no_data_folder_behind`) melangkau diri apabila
-dinaikkan, dan ujian `#[ignore]` yang perlu pentadbir hanya berjalan melalui
+**Ujian yang dilangkau di CI:** runner `windows-latest` berjalan sebagai
+pentadbir, dan Cari yang dinaikkan sengaja mengabaikan cangkuk ujian
+`CARI_*` (folder data, folder akar, paip). Oleh itu ujian yang bergantung
+pada cangkuk itu melangkau diri apabila proses ujian dinaikkan, dengan
+mesej `<nama>: skipped in an elevated process`; ia tetap berjalan dalam
+terminal biasa (tidak dinaikkan):
+
+- `crates/cari-cli/tests/cli.rs`: 21 ujian yang memanggil `elevated_skip`
+  (laluan carian, pengindeks, `henti`, `status`, `--reindex` dan cadangan).
+- `crates/cari-cli/tests/autostart.rs`: `roles_refuse_when_not_elevated`,
+  `buang_unelevated_removes_run_entry_only`,
+  `buang_unelevated_leaves_no_data_folder_behind`.
+
+Ujian `#[ignore]` yang perlu pentadbir hanya berjalan melalui
 `scripts\semak-admin.ps1`.
 
 ### Lesen

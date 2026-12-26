@@ -142,6 +142,20 @@ impl Drop for Indexer {
     }
 }
 
+/// Whether this test process runs elevated. These tests point Cari at a
+/// temporary data folder through the CARI_* test hooks, which an elevated
+/// Cari ignores on purpose, so they can only run unelevated (an elevated
+/// CI runner such as GitHub's windows-latest skips them).
+fn elevated_skip(test: &str) -> bool {
+    if cari_win::is_elevated() {
+        eprintln!(
+            "{test}: skipped in an elevated process (the CARI_* test hooks are ignored there)"
+        );
+        return true;
+    }
+    false
+}
+
 fn stdout(o: &Output) -> String {
     String::from_utf8(o.stdout.clone()).unwrap()
 }
@@ -170,6 +184,9 @@ fn root_str(p: &Path) -> String {
 
 #[test]
 fn json_lists_every_match() {
+    if elevated_skip("json_lists_every_match") {
+        return;
+    }
     let f = Fixture::new("json");
     let o = f.run("en", &["cari", "laporan", "--json"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
@@ -203,6 +220,9 @@ fn json_lists_every_match() {
 
 #[test]
 fn plain_output_is_one_path_per_line_with_a_summary() {
+    if elevated_skip("plain_output_is_one_path_per_line_with_a_summary") {
+        return;
+    }
     let f = Fixture::new("plain");
     let o = f.run("en", &["search", "nota"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
@@ -218,6 +238,9 @@ fn plain_output_is_one_path_per_line_with_a_summary() {
 
 #[test]
 fn second_run_uses_the_saved_index_and_says_it_may_be_stale() {
+    if elevated_skip("second_run_uses_the_saved_index_and_says_it_may_be_stale") {
+        return;
+    }
     let f = Fixture::new("stale");
     assert_eq!(f.run("en", &["cari", "nota"]).status.code(), Some(0));
     let o = f.run("en", &["cari", "nota"]);
@@ -234,6 +257,9 @@ fn second_run_uses_the_saved_index_and_says_it_may_be_stale() {
 
 #[test]
 fn limit_sort_and_desc() {
+    if elevated_skip("limit_sort_and_desc") {
+        return;
+    }
     let f = Fixture::new("limit");
     let o = f.run(
         "en",
@@ -255,6 +281,9 @@ fn limit_sort_and_desc() {
 
 #[test]
 fn no_hits_exits_1() {
+    if elevated_skip("no_hits_exits_1") {
+        return;
+    }
     let f = Fixture::new("none");
     let o = f.run("en", &["cari", "zzzz"]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
@@ -287,6 +316,9 @@ fn bad_arguments_exit_2() {
 
 #[test]
 fn suggestions_when_nothing_matches() {
+    if elevated_skip("suggestions_when_nothing_matches") {
+        return;
+    }
     let f = Fixture::new("suggest");
     let o = f.run("ms", &["cari", "laporam"]);
     assert_eq!(o.status.code(), Some(1));
@@ -303,6 +335,9 @@ fn suggestions_when_nothing_matches() {
 
 #[test]
 fn status_lists_the_root() {
+    if elevated_skip("status_lists_the_root") {
+        return;
+    }
     let f = Fixture::new("status");
     let o = f.run("en", &["status"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
@@ -324,6 +359,9 @@ fn status_lists_the_root() {
 
 #[test]
 fn reindex_walks_again() {
+    if elevated_skip("reindex_walks_again") {
+        return;
+    }
     let f = Fixture::new("reindex");
     assert_eq!(f.run("en", &["status"]).status.code(), Some(0));
     std::fs::write(f.root.0.join("baharu.txt"), b"x").unwrap();
@@ -349,6 +387,9 @@ fn unreadable_root_alone_is_an_error() {
 
 #[test]
 fn one_unreadable_root_does_not_stop_the_others() {
+    if elevated_skip("one_unreadable_root_does_not_stop_the_others") {
+        return;
+    }
     let f = Fixture::new("partial");
     let roots = std::env::join_paths([f.root.0.clone(), f.root.0.join("no-such-folder")]).unwrap();
     let mut c = f.command("en", &["cari", "nota"]);
@@ -360,6 +401,9 @@ fn one_unreadable_root_does_not_stop_the_others() {
 
 #[test]
 fn closed_stdout_does_not_panic() {
+    if elevated_skip("closed_stdout_does_not_panic") {
+        return;
+    }
     let f = Fixture::new("pipe");
     let many = f.root.0.join("banyak");
     std::fs::create_dir_all(&many).unwrap();
@@ -395,6 +439,9 @@ fn closed_stdout_does_not_panic() {
 
 #[test]
 fn other_users_recycle_bin_is_hidden_unless_semua() {
+    if elevated_skip("other_users_recycle_bin_is_hidden_unless_semua") {
+        return;
+    }
     let f = Fixture::new("privacy");
     // Not a real account: real SIDs have large random sub-authorities.
     let bin = f.root.0.join("$Recycle.Bin").join("S-1-5-21-1-2-3-1001");
@@ -423,6 +470,9 @@ fn other_users_recycle_bin_is_hidden_unless_semua() {
 
 #[test]
 fn system_files_are_suggested_only_with_sistem() {
+    if elevated_skip("system_files_are_suggested_only_with_sistem") {
+        return;
+    }
     let f = Fixture::new("system");
     let file = f.root.0.join("failsistem.txt");
     std::fs::write(&file, b"x").unwrap();
@@ -448,6 +498,9 @@ fn system_files_are_suggested_only_with_sistem() {
 
 #[test]
 fn cli_uses_indexer_when_running() {
+    if elevated_skip("cli_uses_indexer_when_running") {
+        return;
+    }
     let f = Fixture::new("ix-uses");
     let _ix = f.start_indexer();
 
@@ -494,6 +547,9 @@ fn cli_uses_indexer_when_running() {
 
 #[test]
 fn cli_sees_new_file_via_indexer_without_reindex() {
+    if elevated_skip("cli_sees_new_file_via_indexer_without_reindex") {
+        return;
+    }
     let f = Fixture::new("ix-new");
     let _ix = f.start_indexer();
     std::fs::write(f.root.0.join("baharu-sekali.txt"), b"x").unwrap();
@@ -517,6 +573,9 @@ fn cli_sees_new_file_via_indexer_without_reindex() {
 
 #[test]
 fn closed_stdout_on_the_indexer_path_does_not_panic() {
+    if elevated_skip("closed_stdout_on_the_indexer_path_does_not_panic") {
+        return;
+    }
     let f = Fixture::new("ix-pipe");
     let many = f.root.0.join("banyak");
     std::fs::create_dir_all(&many).unwrap();
@@ -557,6 +616,9 @@ fn closed_stdout_on_the_indexer_path_does_not_panic() {
 
 #[test]
 fn cli_falls_back_when_indexer_killed() {
+    if elevated_skip("cli_falls_back_when_indexer_killed") {
+        return;
+    }
     let f = Fixture::new("ix-killed");
     let mut ix = f.start_indexer();
     assert_eq!(f.run("en", &["cari", "laporan"]).status.code(), Some(0));
@@ -582,6 +644,9 @@ fn cli_falls_back_when_indexer_killed() {
 
 #[test]
 fn json_identical_between_paths() {
+    if elevated_skip("json_identical_between_paths") {
+        return;
+    }
     let f = Fixture::new("ix-json");
     let args = ["cari", "laporan", "--json", "--sort", "path"];
     let via_indexer = {
@@ -606,6 +671,9 @@ fn json_identical_between_paths() {
 
 #[test]
 fn limit_pages_through_results() {
+    if elevated_skip("limit_pages_through_results") {
+        return;
+    }
     let f = Fixture::new("ix-limit");
     let many = f.root.0.join("banyak");
     std::fs::create_dir_all(&many).unwrap();
@@ -651,6 +719,9 @@ fn the_settings_language_wins_over_windows() {
 
 #[test]
 fn henti_stops_the_indexer_within_3s_and_it_saves() {
+    if elevated_skip("henti_stops_the_indexer_within_3s_and_it_saves") {
+        return;
+    }
     let f = Fixture::new("ix-henti");
     let mut ix = f.start_indexer();
     // A change the indexer sees live; only its save on stop keeps it.
@@ -681,6 +752,9 @@ fn henti_stops_the_indexer_within_3s_and_it_saves() {
 
 #[test]
 fn stop_is_the_english_name_and_speaks_malay_too() {
+    if elevated_skip("stop_is_the_english_name_and_speaks_malay_too") {
+        return;
+    }
     let f = Fixture::new("ix-stop");
     let mut ix = f.start_indexer();
     let o = f.run("ms", &["stop"]);
@@ -722,6 +796,9 @@ fn henti_refuses_a_pipe_that_is_not_the_cari_indexer() {
 
 #[test]
 fn loading_cleans_stale_temp_files_in_the_folder_it_writes_only() {
+    if elevated_skip("loading_cleans_stale_temp_files_in_the_folder_it_writes_only") {
+        return;
+    }
     let f = Fixture::new("stale-tmp");
     let also_read = f.data.0.join("indexer");
     std::fs::create_dir_all(&also_read).unwrap();
