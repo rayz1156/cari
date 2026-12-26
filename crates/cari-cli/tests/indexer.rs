@@ -23,6 +23,20 @@ use cari_update::swap::{read_installed_version, write_installed_version};
 use cari_update::testing::{FakeFetch, PAYLOAD, REPO, TEST_PUB};
 use cari_update::{Fetch, Outcome, STATE_FILE, UpdateConfig, UpdateError, Version};
 
+/// Whether this test process runs elevated. These tests point Cari at a
+/// temporary pipe and data folder through the CARI_* test hooks, which an
+/// elevated Cari ignores on purpose, so they can only run unelevated (an
+/// elevated CI runner such as GitHub's windows-latest skips them).
+fn elevated_skip(test: &str) -> bool {
+    if cari_win::is_elevated() {
+        eprintln!(
+            "{test}: skipped in an elevated process (the CARI_* test hooks are ignored there)"
+        );
+        return true;
+    }
+    false
+}
+
 const EXE: &str = env!("CARGO_BIN_EXE_cari");
 
 /// A unique temp directory, removed on drop.
@@ -238,6 +252,9 @@ fn shutdown(ix: &mut Indexer, c: &mut PipeConn) {
 
 #[test]
 fn indexer_answers_hello_and_search() {
+    if elevated_skip("indexer_answers_hello_and_search") {
+        return;
+    }
     let f = Fixture::new("hello");
     let mut ix = f.start();
     let mut c = connect(&f.pipe);
@@ -333,6 +350,9 @@ fn indexer_answers_hello_and_search() {
 
 #[test]
 fn second_indexer_exits_0_immediately() {
+    if elevated_skip("second_indexer_exits_0_immediately") {
+        return;
+    }
     let f = Fixture::new("second");
     let mut first = f.start();
     let mut c = connect(&f.pipe);
@@ -374,6 +394,9 @@ fn an_indexer_that_cannot_start_says_why_in_the_user_log() {
 
 #[test]
 fn shutdown_saves_and_exits() {
+    if elevated_skip("shutdown_saves_and_exits") {
+        return;
+    }
     let f = Fixture::new("shutdown");
     let mut ix = f.start();
     let mut c = connect(&f.pipe);
@@ -446,6 +469,9 @@ fn session_window(pid: u32) -> windows_sys::Win32::Foundation::HWND {
 
 #[test]
 fn session_end_saves_and_exits() {
+    if elevated_skip("session_end_saves_and_exits") {
+        return;
+    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SMTO_NORMAL, SendMessageTimeoutW, WM_ENDSESSION, WM_QUERYENDSESSION,
     };
@@ -491,6 +517,9 @@ fn session_end_saves_and_exits() {
 
 #[test]
 fn shutdown_behind_an_unwritable_answer_still_stops() {
+    if elevated_skip("shutdown_behind_an_unwritable_answer_still_stops") {
+        return;
+    }
     let f = Fixture::new("exitbusy");
     let mut ix = f.start();
     let mut c = connect(&f.pipe);
@@ -512,6 +541,9 @@ fn shutdown_behind_an_unwritable_answer_still_stops() {
 
 #[test]
 fn settings_invalid_file_uses_defaults_and_logs_warning() {
+    if elevated_skip("settings_invalid_file_uses_defaults_and_logs_warning") {
+        return;
+    }
     let f = Fixture::new("badsettings");
     std::fs::write(f.data.0.join("settings.toml"), "hotkey = = = [").unwrap();
     let mut ix = f.start();
@@ -544,6 +576,9 @@ fn excluding(f: &Fixture) -> String {
 
 #[test]
 fn settings_exclusions_apply_and_reindex_rereads_them() {
+    if elevated_skip("settings_exclusions_apply_and_reindex_rereads_them") {
+        return;
+    }
     let f = Fixture::new("exclude");
     std::fs::write(f.data.0.join("settings.toml"), excluding(&f)).unwrap();
     let mut ix = f.start();
@@ -569,6 +604,9 @@ fn settings_exclusions_apply_and_reindex_rereads_them() {
 
 #[test]
 fn garbage_frame_drops_only_that_connection() {
+    if elevated_skip("garbage_frame_drops_only_that_connection") {
+        return;
+    }
     use std::io::{Read, Write};
 
     let f = Fixture::new("garbage");
@@ -593,6 +631,9 @@ fn garbage_frame_drops_only_that_connection() {
 
 #[test]
 fn newer_search_answers_every_request() {
+    if elevated_skip("newer_search_answers_every_request") {
+        return;
+    }
     let f = Fixture::new("burst");
     let mut ix = f.start();
     let mut c = connect(&f.pipe);
@@ -633,6 +674,9 @@ fn hung_up(c: &mut PipeConn) -> bool {
 
 #[test]
 fn excluded_folder_stays_out_through_live_changes_even_with_show_all() {
+    if elevated_skip("excluded_folder_stays_out_through_live_changes_even_with_show_all") {
+        return;
+    }
     let f = Fixture::new("leak");
     let dokumen = f.root.0.join("Dokumen");
     std::fs::write(
@@ -672,6 +716,9 @@ fn excluded_folder_stays_out_through_live_changes_even_with_show_all() {
 
 #[test]
 fn first_request_must_be_hello() {
+    if elevated_skip("first_request_must_be_hello") {
+        return;
+    }
     let f = Fixture::new("nohello");
     let mut ix = f.start();
     let mut c = connect(&f.pipe);
@@ -687,6 +734,9 @@ fn first_request_must_be_hello() {
 
 #[test]
 fn shutdown_without_hello_stops_the_indexer() {
+    if elevated_skip("shutdown_without_hello_stops_the_indexer") {
+        return;
+    }
     // Any Cari, of whatever version, can stop this indexer: the frozen
     // Shutdown frame is accepted as the first message.
     let f = Fixture::new("stopfirst");
@@ -699,6 +749,9 @@ fn shutdown_without_hello_stops_the_indexer() {
 
 #[test]
 fn hello_with_another_version_is_refused() {
+    if elevated_skip("hello_with_another_version_is_refused") {
+        return;
+    }
     let f = Fixture::new("version");
     let mut ix = f.start();
     let mut c = connect(&f.pipe);
@@ -721,6 +774,9 @@ fn hello_with_another_version_is_refused() {
 
 #[test]
 fn connection_past_the_limit_is_closed_at_once() {
+    if elevated_skip("connection_past_the_limit_is_closed_at_once") {
+        return;
+    }
     let f = Fixture::new("limit");
     let mut ix = f.start();
     let mut held = Vec::new();
@@ -773,6 +829,9 @@ fn connection_past_the_limit_is_closed_at_once() {
 
 #[test]
 fn idle_connection_is_closed() {
+    if elevated_skip("idle_connection_is_closed") {
+        return;
+    }
     let f = Fixture::new("idle");
     let mut ix = f.start_with("CARI_TEST_IDLE_MS", "300");
     let mut c = connect(&f.pipe);
@@ -786,6 +845,9 @@ fn idle_connection_is_closed() {
 
 #[test]
 fn client_that_stops_reading_loses_its_connection() {
+    if elevated_skip("client_that_stops_reading_loses_its_connection") {
+        return;
+    }
     let f = Fixture::new("noread");
     let long = "x".repeat(150);
     for i in 0..300 {
@@ -1110,6 +1172,9 @@ fn missing_state_folder_is_not_created() {
 /// never logs anything else about updates.
 #[test]
 fn indexer_from_portable_path_never_checks() {
+    if elevated_skip("indexer_from_portable_path_never_checks") {
+        return;
+    }
     let f = Fixture::new("portable");
     let mut ix = f.start();
     let mut c = connect(&f.pipe);
