@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "cari-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "cari-engine",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "cari-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "fixedbitset",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "cari-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "cari-fallback",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "cari-fallback"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "rayon",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "cari-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "cari-update",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "cari-ntfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "cari-win",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "cari-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "cari-win",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "cari-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "cari-engine",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "cari-update"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "minisign-verify",
  "serde",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "cari-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cari-core",
  "windows-sys 0.59.0",
