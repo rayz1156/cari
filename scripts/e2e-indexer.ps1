@@ -16,8 +16,8 @@
       2. A file created on the VHD is found within 1 s (time measured).
       3. A rename and a delete are seen within 1 s each; deleting one name of
          a hard link keeps the other.
-      4. A client with a basic-user token (`runas /trustlevel:0x20000`,
-         medium integrity) gets results through the pipe: it connects to the
+      4. A client with a basic-user token (a one-off scheduled task for the
+         same logged-on user with RunLevel Limited, medium integrity) gets results through the pipe: it connects to the
          elevated indexer and its exe check passes across integrity levels.
       5. Privacy per client: Z:\$Recycle.Bin\S-1-5-21-1-2-3-1001\rahsia.txt
          is hidden from that client, and shown with --semua.
@@ -168,10 +168,12 @@ function Measure-Until($Since, [int]$LimitMs, [scriptblock]$Test) {
     return -1
 }
 
-# Runs cari.exe commands as a basic user: `runas /trustlevel:0x20000` gives
-# the same account a token without administrator rights, at medium
-# integrity. runas returns at once, so the commands write their output to
-# files and a last marker file. Returns Groups (whoami /groups) and Runs
+# Runs cari.exe commands as a basic user: a one-off scheduled task for the
+# same logged-on account with RunLevel Limited runs with that account's
+# token without administrator rights, at medium integrity. (`runas
+# /trustlevel:0x20000` no longer lowers the integrity level on Windows 11:
+# its process stays High.) The task returns at once, so the commands write
+# their output to files and a last marker file. Returns Groups (whoami /groups) and Runs
 # (Code, Out, Err per command).
 function Invoke-AsBasicUser([object[]]$Commands) {
     $dir = Join-Path $script:WorkDir ('basic-' + [guid]::NewGuid().ToString('N'))
@@ -193,9 +195,25 @@ function Invoke-AsBasicUser([object[]]$Commands) {
     $bat = Join-Path $dir 'client.cmd'
     [IO.File]::WriteAllLines($bat, $lines, [Text.Encoding]::ASCII)
 
-    $ra = Invoke-Tool "$env:SystemRoot\System32\runas.exe" @('/trustlevel:0x20000', "cmd.exe /c `"$bat`"")
+    $task = 'CariE2EBasic-' + [guid]::NewGuid().ToString('N')
+    $launch = "task $task"
     $done = Join-Path $dir 'done.txt'
-    for ($i = 0; $i -lt 1200 -and -not (Test-Path -LiteralPath $done); $i++) { Start-Sleep -Milliseconds 250 }
+    try {
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument "/c `"$bat`""
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+        Register-ScheduledTask -TaskName $task -TaskPath '\' -Action $action -Principal $principal `
+            -Settings $settings -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $task -TaskPath '\' -ErrorAction Stop
+        for ($i = 0; $i -lt 1200 -and -not (Test-Path -LiteralPath $done); $i++) { Start-Sleep -Milliseconds 250 }
+        $launch += ' started'
+    } catch {
+        $launch += " failed: $($_.Exception.Message)"
+    } finally {
+        try { Unregister-ScheduledTask -TaskName $task -TaskPath '\' -Confirm:$false -ErrorAction Stop } catch { }
+    }
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $runs = @()
     for ($i = 0; $i -lt $Commands.Count; $i++) {
@@ -210,7 +228,7 @@ function Invoke-AsBasicUser([object[]]$Commands) {
     if (Test-Path -LiteralPath "$dir\groups.txt") { $groups = [IO.File]::ReadAllText("$dir\groups.txt") }
     return [pscustomobject]@{
         Ran    = (Test-Path -LiteralPath $done)
-        Runas  = "runas exit $($ra.Code) $($ra.Out.Trim()) $($ra.Err.Trim())".Trim()
+        Launch = $launch
         Groups = $groups
         Runs   = $runs
     }
@@ -425,7 +443,7 @@ try {
     $ok = $basic.Ran -and ($il -eq 'Medium') -and ($runs[0].Code -eq 0) -and
         ($bFirst -eq 'indexer: running (fast)') -and ($runs[3].Code -eq 0) -and ($bHits -contains $renamed)
     Add-Result 'basic-user client (medium integrity) gets results from the elevated indexer through the pipe' $ok `
-        "ran $($basic.Ran), integrity $il, status '$bFirst' (exit $($runs[0].Code)), search exit $($runs[3].Code): $($bHits -join ', '); $($basic.Runas); stderr: $($runs[0].Err.Trim()) $($runs[3].Err.Trim())"
+        "ran $($basic.Ran), integrity $il, status '$bFirst' (exit $($runs[0].Code)), search exit $($runs[3].Code): $($bHits -join ', '); $($basic.Launch); stderr: $($runs[0].Err.Trim()) $($runs[3].Err.Trim())"
 
     $hidden = @()
     $shown = @()
