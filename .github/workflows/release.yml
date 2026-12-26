@@ -23,6 +23,9 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
+  # Newer rustup refuses a target tuple in rust-toolchain.toml's channel;
+  # the env override names the same gnu toolchain and takes precedence.
+  RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
 
 jobs:
   # No secrets in this job. No build cache either: a release is built from a
@@ -58,7 +61,7 @@ jobs:
       - name: Rust toolchain
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          rustup toolchain install
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
           rustup show
 
       - name: Tag matches the workspace version
