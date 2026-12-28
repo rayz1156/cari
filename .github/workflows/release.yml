@@ -102,6 +102,46 @@ jobs:
           cargo install cargo-about --version 0.9.3 --features cli --locked
           cargo about generate --locked --workspace --fail about.hbs -o dist\THIRD_PARTY_LICENSES.html
 
+      # Inno Setup 7 for the per-user installer, pinned like minisign below:
+      # the download must match the SHA256 and carry a valid Authenticode
+      # signature from its publisher.
+      - name: Install Inno Setup
+        env:
+          INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe
+          INNO_SHA256: 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'innosetup'
+          Invoke-WebRequest -Uri $env:INNO_URL -OutFile $exe
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $env:INNO_SHA256) { throw "Inno Setup SHA256 $hash, expected $env:INNO_SHA256" }
+          $sig = Get-AuthenticodeSignature -LiteralPath $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Pyrsys B\.V\.') { throw "Inno Setup signature: $($sig.Status) $($sig.SignerCertificate.Subject)" }
+          $p = Start-Process -FilePath $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1', "/DIR=$dir" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Inno Setup install exited with $($p.ExitCode)" }
+          $iscc = Join-Path $dir 'ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) { throw 'ISCC.exe missing after install' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "ISCC=$iscc"
+
+      # The portable zip and the installer, both holding the exe hashed above.
+      # Their hashes follow cari.exe's line in SHA256SUMS.txt (the sign job
+      # checks that first line).
+      - name: Portable zip and installer
+        run: |
+          $want = ((Get-Content -LiteralPath dist\SHA256SUMS.txt -TotalCount 1) -split '\s+')[0]
+          $have = (Get-FileHash -LiteralPath dist\cari.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($have -cne $want) { throw "dist\cari.exe changed since it was hashed" }
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Dist dist -Version $ver -Iscc $env:ISCC
+          if ($LASTEXITCODE -ne 0) { throw "package.ps1 exited with $LASTEXITCODE" }
+          $sums = [IO.File]::ReadAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'))
+          foreach ($name in @("Cari-Setup-$ver.exe", "Cari-$ver-portable.zip")) {
+            $h = (Get-FileHash -LiteralPath (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$h  $name`n"
+          }
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), $sums)
+          Get-Content -LiteralPath dist\SHA256SUMS.txt
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets
@@ -136,12 +176,21 @@ jobs:
           name: release-assets
           path: dist
 
-      - name: The exe is the one the build job hashed
+      - name: The files are the ones the build job hashed
         run: |
-          $line = (Get-Content -LiteralPath dist\SHA256SUMS.txt -TotalCount 1)
-          $want = ($line -split '\s+')[0]
-          $have = (Get-FileHash -LiteralPath dist\cari.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($have -cne $want) { throw "cari.exe hash $have does not match SHA256SUMS.txt ($want)" }
+          $lines = @(Get-Content -LiteralPath dist\SHA256SUMS.txt)
+          if (($lines[0] -split '\s+')[1] -cne 'cari.exe') { throw 'cari.exe is not the first line of SHA256SUMS.txt' }
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          $names = @()
+          foreach ($line in $lines) {
+            $want, $name = $line -split '\s+', 2
+            $have = (Get-FileHash -LiteralPath (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($have -cne $want) { throw "$name hash $have does not match SHA256SUMS.txt ($want)" }
+            $names += $name
+          }
+          foreach ($need in @('cari.exe', "Cari-Setup-$ver.exe", "Cari-$ver-portable.zip")) {
+            if ($names -cnotcontains $need) { throw "SHA256SUMS.txt lacks $need" }
+          }
 
       - name: Install minisign
         run: |
@@ -166,6 +215,11 @@ jobs:
           [IO.File]::WriteAllText($key, $env:MINISIGN_SECRET_KEY.Trim() + "`n")
           $ver = $env:GITHUB_REF_NAME.Substring(1)
           & $env:MINISIGN -S -s $key -m dist\cari.exe -x dist\cari.exe.minisig -t "cari $ver x86_64-pc-windows-gnu"
+          # The downloads for people get signatures too (checked by hand,
+          # never by Cari, which reads only cari.exe.minisig).
+          foreach ($name in @("Cari-Setup-$ver.exe", "Cari-$ver-portable.zip")) {
+            & $env:MINISIGN -S -s $key -m (Join-Path 'dist' $name) -x (Join-Path 'dist' "$name.minisig") -t "cari $ver $name"
+          }
 
       - name: Delete the key file
         if: always()
@@ -184,9 +238,17 @@ jobs:
           if ($sig.Count -lt 4 -or -not $sig[1].StartsWith('RU')) { throw 'the signature is not an Ed25519 prehashed minisign signature' }
           $ver = $env:GITHUB_REF_NAME.Substring(1)
           if ($sig[2] -cne "trusted comment: cari $ver x86_64-pc-windows-gnu") { throw "unexpected trusted comment: $($sig[2])" }
+          foreach ($name in @("Cari-Setup-$ver.exe", "Cari-$ver-portable.zip")) {
+            & $env:MINISIGN -V -p keys/minisign.pub -m (Join-Path 'dist' $name) -x (Join-Path 'dist' "$name.minisig")
+          }
 
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create $env:GITHUB_REF_NAME --draft --verify-tag --generate-notes dist\cari.exe dist\cari.exe.minisig dist\SHA256SUMS.txt dist\THIRD_PARTY_LICENSES.html
+        run: |
+          $ver = $env:GITHUB_REF_NAME.Substring(1)
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --generate-notes `
+            "dist\Cari-Setup-$ver.exe" "dist\Cari-Setup-$ver.exe.minisig" `
+            "dist\Cari-$ver-portable.zip" "dist\Cari-$ver-portable.zip.minisig" `
+            dist\cari.exe dist\cari.exe.minisig dist\SHA256SUMS.txt dist\THIRD_PARTY_LICENSES.html

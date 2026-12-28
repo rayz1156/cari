@@ -1,0 +1,51 @@
+Cari - carian fail pantas untuk Windows (versi portable)
+=========================================================
+
+Cara guna
+---------
+1. Keluarkan (Extract All) folder ini ke mana-mana tempat yang boleh anda
+   tulis: contohnya Documents, Desktop atau pemacu USB. Jangan jalankan
+   terus dari dalam fail zip.
+2. Klik dua kali cari.exe.
+3. Jika Windows memaparkan "Windows protected your PC", klik
+   "More info" kemudian "Run anyway". Cari percuma dan belum ditandatangani
+   dengan sijil berbayar; anda boleh menyemak muat turun dengan
+   SHA256SUMS.txt di halaman keluaran GitHub.
+
+Mod portable
+------------
+Fail cari.portable di sebelah cari.exe membuatkan Cari menyimpan tetapan dan
+indeks dalam folder ini sendiri, bukan dalam %LOCALAPPDATA%\Cari. Padam
+cari.portable jika anda mahu Cari memakai %LOCALAPPDATA%\Cari.
+
+Kemas kini
+----------
+Cari mengemas kini dirinya sendiri (disemak dengan tandatangan) selagi
+folder ini boleh ditulis. Matikan dalam Tetapan, "Kemas kini automatik".
+
+Buang
+-----
+Tutup Cari (ikon dulang, Keluar), kemudian padam folder ini. Jika anda
+pernah menanda "Mula bersama Windows", buang tandanya dahulu dalam Tetapan
+(atau tekan "Buang Cari dari komputer ini").
+
+Lebih lanjut: https://github.com/rayz1156/cari
+
+
+Cari - fast file search for Windows (portable)
+==============================================
+
+1. Extract this folder anywhere you can write to (Documents, Desktop, a USB
+   drive). Do not run it from inside the zip.
+2. Double-click cari.exe.
+3. If Windows shows "Windows protected your PC", click "More info", then
+   "Run anyway". Cari is free and not signed with a paid certificate; you
+   can check the download against SHA256SUMS.txt on the GitHub release page.
+
+The cari.portable file next to cari.exe keeps the settings and index in this
+folder. Delete it to use %LOCALAPPDATA%\Cari instead. Cari updates itself
+(signature checked) while this folder is writable; turn it off in Settings,
+"Automatic updates". To remove Cari, exit it from the tray icon and delete
+this folder (untick "Start with Windows" in Settings first if you ticked it).
+
+More: https://github.com/rayz1156/cari

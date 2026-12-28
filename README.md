@@ -11,6 +11,24 @@ cakera, jadi carian seterusnya hanya mengejar perubahan. Tiada telemetri,
 tiada kebergantungan masa jalan; satu-satunya akses rangkaian ialah semakan
 kemas kini sekali sehari yang boleh dimatikan (lihat **Kemas kini**).
 
+### Muat turun
+
+Dari [GitHub Releases](https://github.com/rayz1156/cari/releases/latest),
+pilih satu:
+
+- **`Cari-Setup-<versi>.exe`** (disyorkan untuk kebanyakan orang): klik dua
+  kali, tiada pentadbir. Cari dipasang ke
+  `%LOCALAPPDATA%\Programs\Cari`, dengan pintasan Start menu (dan desktop
+  jika ditanda), dan boleh dibuang dari Settings → Apps. Ia mengemas kini
+  dirinya sendiri.
+- **`Cari-<versi>-portable.zip`**: keluarkan folder `Cari` ke mana-mana
+  tempat yang boleh ditulis (contohnya pemacu USB) dan jalankan `cari.exe`.
+  Fail `cari.portable` di dalamnya menyimpan tetapan dan indeks dalam
+  folder itu sendiri. Untuk membuang, padam folder itu.
+- **`cari.exe`**: exe tunggal yang sama, tanpa folder atau pintasan.
+
+Ketiga-tiganya mengandungi `cari.exe` yang sama.
+
 ### Bina
 
 Laptop ini memakai rantai alat `x86_64-pc-windows-gnu` (tiada Visual Studio
@@ -215,6 +233,9 @@ baharu.
 
 ### Buang
 
+- Dipasang dengan `Cari-Setup`: Settings → Apps → **Cari** → Uninstall.
+  Jika mula bersama Windows dihidupkan, matikannya dalam Cari dahulu
+  (pemasang akan mengingatkan).
 - Tetapan → **Buang Cari dari komputer ini** (klik dua kali; satu UAC):
   membuang mula bersama Windows (tugas, nilai Run, salinan dalam Program
   Files) dan folder indeks dilindungi `indexer\`, yang tidak boleh dipadam
@@ -228,8 +249,10 @@ baharu.
 ### Sahkan muat turun
 
 Setiap keluaran di GitHub Releases mempunyai `cari.exe`,
-`cari.exe.minisig`, `SHA256SUMS.txt` dan `THIRD_PARTY_LICENSES.html`.
-Sahkan `cari.exe` dengan minisign (`winget install jedisct1.minisign`), dari
+`Cari-Setup-<versi>.exe`, `Cari-<versi>-portable.zip` (setiap satu dengan
+fail `.minisig`), `SHA256SUMS.txt` dan `THIRD_PARTY_LICENSES.html`.
+Tandatangan pemasang dan zip menamakan fail itu
+(`Trusted comment: cari <versi> <nama fail>`). Sahkan `cari.exe` dengan minisign (`winget install jedisct1.minisign`), dari
 folder muat turun:
 
 ```powershell
@@ -352,7 +375,9 @@ Ujian `#[ignore]` yang perlu pentadbir hanya berjalan melalui
 MIT; lihat [`LICENSE`](LICENSE). Lesen crate pihak ketiga yang dibina ke
 dalam `cari.exe` disertakan dalam setiap keluaran sebagai
 `THIRD_PARTY_LICENSES.html` (dijana oleh `cargo about` daripada `about.toml`
-dan `about.hbs`).
+dan `about.hbs`). Pemasang `Cari-Setup` dibina dengan
+[Inno Setup](https://jrsoftware.org/isinfo.php) daripada
+`installer/cari.iss` (`scripts/package.ps1`).
 
 ## English
 
@@ -362,6 +387,24 @@ administrator rights), slow mode walks the folders. The index is saved to
 disk, so later searches only catch up on changes. No telemetry, no runtime
 dependencies; the only network access is a once-a-day update check you can
 turn off (see **Updates**).
+
+### Download
+
+From [GitHub Releases](https://github.com/rayz1156/cari/releases/latest),
+pick one:
+
+- **`Cari-Setup-<version>.exe`** (recommended for most people):
+  double-click, no administrator. Cari is installed to
+  `%LOCALAPPDATA%\Programs\Cari`, with a Start menu shortcut (and a
+  desktop one if ticked), and can be removed from Settings → Apps. It
+  updates itself.
+- **`Cari-<version>-portable.zip`**: extract the `Cari` folder anywhere you
+  can write (a USB drive, for example) and run `cari.exe`. Its
+  `cari.portable` file keeps the settings and index in that folder. To
+  remove it, delete the folder.
+- **`cari.exe`**: the same single exe, with no folder or shortcut.
+
+All three hold the same `cari.exe`.
 
 ### Build
 
@@ -557,6 +600,9 @@ Nothing else is sent. HTTPS only, TLS 1.2 or newer.
 
 ### Uninstall
 
+- Installed with `Cari-Setup`: Windows Settings → Apps → **Cari** →
+  Uninstall. If start with Windows is on, turn it off in Cari first (the
+  uninstaller reminds you).
 - Settings → **Remove Cari from this computer** (click twice; one UAC):
   removes start with Windows (the task, the Run value, the Program Files
   copy) and the protected index folder `indexer\`, which a normal user
@@ -569,8 +615,11 @@ Nothing else is sent. HTTPS only, TLS 1.2 or newer.
 
 ### Verify a download
 
-Each release on GitHub Releases has `cari.exe`, `cari.exe.minisig`,
-`SHA256SUMS.txt` and `THIRD_PARTY_LICENSES.html`. Verify `cari.exe` with
+Each release on GitHub Releases has `cari.exe`,
+`Cari-Setup-<version>.exe`, `Cari-<version>-portable.zip` (each with a
+`.minisig` file), `SHA256SUMS.txt` and `THIRD_PARTY_LICENSES.html`. The
+installer's and the zip's signatures name the file
+(`Trusted comment: cari <version> <file name>`). Verify `cari.exe` with
 minisign (`winget install jedisct1.minisign`), from the download folder:
 
 ```powershell
@@ -671,4 +720,7 @@ through `scripts\semak-admin.ps1`.
 
 MIT; see [`LICENSE`](LICENSE). The licences of the third-party crates built
 into `cari.exe` ship with each release as `THIRD_PARTY_LICENSES.html`
-(generated by `cargo about` from `about.toml` and `about.hbs`).
+(generated by `cargo about` from `about.toml` and `about.hbs`). The
+`Cari-Setup` installer is built with
+[Inno Setup](https://jrsoftware.org/isinfo.php) from `installer/cari.iss`
+(`scripts/package.ps1`).
