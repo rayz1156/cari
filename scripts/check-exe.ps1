@@ -1,5 +1,5 @@
-# Checks a built cari.exe: at most 10 MiB, and no C runtime imported other than
-# msvcrt.dll. Needs binutils' objdump (on PATH, or from the WinLibs winget
+# Checks a built cari.exe: at most 10 MiB, no C runtime imported other than
+# msvcrt.dll, and the version information embedded by crates/cari-cli/build.rs. Needs binutils' objdump (on PATH, or from the WinLibs winget
 # package). Exit code 1 on failure.
 #
 #   powershell -File scripts\check-exe.ps1 [path\to\cari.exe]
@@ -36,7 +36,14 @@ Write-Host "check-exe: $exe"
 Write-Host "size: $size bytes (limit $maxBytes)"
 Write-Host "imports: $($dlls -join ', ')"
 
+$info = (Get-Item -LiteralPath $exe).VersionInfo
+Write-Host "version info: $($info.ProductName) $($info.ProductVersion), $($info.CompanyName), '$($info.FileDescription)'"
+
 if ($size -gt $maxBytes) { Stop-Check "larger than $maxBytes bytes" }
+if ($info.ProductName -cne 'Cari' -or $info.CompanyName -cne 'Dr Hariz' -or $info.OriginalFilename -cne 'cari.exe' -or
+    $info.ProductVersion -notmatch '^\d+\.\d+\.\d+') {
+    Stop-Check 'version information missing or wrong (crates/cari-cli/build.rs)'
+}
 $bad = @($dlls | Where-Object { $_ -match $forbidden })
 if ($bad.Count -gt 0) { Stop-Check "forbidden C runtime: $($bad -join ', ')" }
 Write-Host 'check-exe: OK'
