@@ -18,12 +18,16 @@
 # the real indexer itself.
 #
 # Untuk mengulang langkah tertentu sahaja / to repeat only some steps:
-#   ... semak-admin.ps1 -Only 'live_updates','e2e pengindeks'
+#   ... semak-admin.ps1 -Only live_updates,pengindeks
 # Langkah bina sentiasa berjalan / the build steps always run.
 #
 # Plain ASCII on purpose (Windows PowerShell 5.1 reads it with or without a BOM).
 
 param([string[]]$Only = @())
+
+# With `powershell -File`, -Only 'a','b c' arrives as literal pieces
+# ("'a','b" and "c'"): join them again, split on commas, drop quotes.
+$Only = @((($Only -join ' ') -split ',') | ForEach-Object { $_.Trim().Trim("'", '"').Trim() } | Where-Object { $_ })
 
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -179,6 +183,16 @@ Step 'cari ujian-cari (fail baharu di Desktop / new file on the Desktop)' {
     $global:LASTEXITCODE = $code
 }
 Remove-Item $test -ErrorAction SilentlyContinue
+
+# A filter that picked no test step must not read as a pass.
+if ($Only.Count -gt 0 -and @($results | Where-Object { $_.Langkah -notlike 'bina *' }).Count -eq 0) {
+    $script:results += [pscustomobject]@{
+        Langkah   = "-Only '$($Only -join "','")' tiada langkah sepadan / matched no step"
+        Keputusan = 'GAGAL'
+        Exit      = 1
+        Saat      = 0
+    }
+}
 
 Write-Host ''
 Write-Host '===== RINGKASAN / SUMMARY ====='
