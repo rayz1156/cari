@@ -268,8 +268,28 @@ minisign -Vm cari.exe -P <kunci dari keys/minisign.pub>
 Keluaran awal tidak ditandatangani dengan sijil tandatangan kod, jadi
 Windows SmartScreen mungkin memaparkan "Windows protected your PC" kali
 pertama `cari.exe` dijalankan. Sahkan muat turun dahulu (di atas), kemudian
-klik **More info** → **Run anyway**. Tandatangan kod mungkin ditambah
-apabila pengguna ramai.
+klik **More info** → **Run anyway**. Permohonan tandatangan kod percuma
+untuk projek sumber terbuka sedang dibuat (lihat **Dasar tandatangan kod**).
+
+### Dasar tandatangan kod
+
+Keluaran Windows dibina oleh GitHub Actions daripada kod dalam repo ini
+(`.github/workflows/release.yml`) dan tidak dibina pada komputer peribadi.
+Setiap keluaran perlu diluluskan secara manual (persekitaran `release`)
+sebelum ditandatangani dan diterbitkan. Fail yang ditandatangani hanyalah
+fail yang dibina daripada repo ini; pustaka pihak ketiga tidak ditandatangani
+secara berasingan.
+
+- Penulis (committer) dan penyemak: [rayz1156](https://github.com/rayz1156)
+- Pelulus keluaran: [rayz1156](https://github.com/rayz1156)
+- Setiap ahli memakai pengesahan dua faktor untuk GitHub.
+
+### Privasi
+
+Program ini tidak memindahkan sebarang maklumat ke sistem rangkaian lain
+kecuali semakan kemas kini yang diterangkan dalam **Kemas kini** (satu
+permintaan HTTPS ke GitHub tanpa data pengguna), yang boleh dimatikan
+dalam Tetapan. Indeks dan tetapan kekal pada komputer anda.
 
 ### Ujian hujung ke hujung
 
@@ -635,7 +655,28 @@ minisign -Vm cari.exe -P <key from keys/minisign.pub>
 Early releases are not signed with a code-signing certificate, so Windows
 SmartScreen may show "Windows protected your PC" the first time `cari.exe`
 runs. Verify the download first (above), then click **More info** →
-**Run anyway**. Code signing may be added once there are many users.
+**Run anyway**. An application for free open source code signing is in
+progress (see **Code signing policy**).
+
+### Code signing policy
+
+Windows releases are built by GitHub Actions from the source in this
+repository (`.github/workflows/release.yml`), never on a personal computer.
+Every release needs manual approval (the `release` environment) before it
+is signed and published. Only files built from this repository are signed;
+third-party libraries are not signed separately.
+
+- Committers and reviewers: [rayz1156](https://github.com/rayz1156)
+- Approvers: [rayz1156](https://github.com/rayz1156)
+- Every team member uses two-factor authentication on GitHub.
+
+### Privacy
+
+This program will not transfer any information to other networked systems
+unless specifically requested by the user, except for the update check
+described in **Updates** (one HTTPS request to GitHub carrying no user
+data), which can be turned off in Settings. The index and settings stay on
+your computer.
 
 ### End-to-end test
 
